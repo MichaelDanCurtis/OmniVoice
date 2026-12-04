@@ -180,7 +180,7 @@ enum OmniAIToolExecutor {
             )
             model.saveVoiceActionMacro(macro)
             if (args["open_studio"] as? Bool) == true {
-                VoiceFlowStudioWindowController.shared.show(model: model, initialMacroID: macro.id)
+                OmniFlowHandoff.openOrInstall()
             }
             return ToolOutcome(
                 toolName: call.name,
@@ -191,24 +191,13 @@ enum OmniAIToolExecutor {
             )
 
         case "open_voice_flow_studio":
-            let requested = (args["flow_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            let matchedID: String?
-            if !requested.isEmpty {
-                matchedID = model.preferences.nextGenVoice.voiceActionMacros.first(where: {
-                    $0.name.lowercased() == requested
-                        || $0.name.lowercased().contains(requested)
-                        || $0.id.lowercased() == requested
-                })?.id
-            } else {
-                matchedID = nil
-            }
-            VoiceFlowStudioWindowController.shared.show(model: model, initialMacroID: matchedID)
+            let opened = OmniFlowHandoff.openOrInstall()
             return ToolOutcome(
                 toolName: call.name,
                 isReadOnly: false,
                 succeeded: true,
-                userReceipt: "Opened Voice Flow Studio",
-                modelOutput: "Opened Voice Flow Studio window."
+                userReceipt: opened ? "Opened OmniFlow" : "Opened OmniFlow install page",
+                modelOutput: opened ? "Opened installed OmniFlow application." : "OmniFlow is not installed; opened OmniFlow install page."
             )
 
         case "create_note":

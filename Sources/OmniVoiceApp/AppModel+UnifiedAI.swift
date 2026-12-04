@@ -34,9 +34,36 @@ extension AppModel {
         concreteAIRouteLabel(resolvedUnifiedAIRoute())
     }
 
+    var effectiveCleanupAIRoute: UnifiedAIRoute {
+        if preferences.nextGenVoice.perTaskAIRoutingEnabled,
+           let override = preferences.nextGenVoice.cleanupAIRouteOverride {
+            return override
+        }
+        return preferences.defaultAIRoute
+    }
+
+    var effectiveDefaultAskAIRoute: UnifiedAIRoute {
+        if preferences.nextGenVoice.perTaskAIRoutingEnabled,
+           let override = preferences.nextGenVoice.askAIRouteOverride {
+            return override
+        }
+        return preferences.defaultAIRoute
+    }
+
+    var effectiveTranslationAIRoute: UnifiedAIRoute {
+        if preferences.nextGenVoice.perTaskAIRoutingEnabled,
+           let override = preferences.nextGenVoice.translationAIRouteOverride {
+            return override
+        }
+        return preferences.defaultAIRoute
+    }
+
+    var resolvedCleanupAILabel: String {
+        concreteAIRouteLabel(resolvedUnifiedAIRoute(override: effectiveCleanupAIRoute))
+    }
+
     func agentDisplayName(for agentID: String) -> String {
-        let registry = AgentRegistry(custom: preferences.customAgents)
-        return registry.all.first(where: { $0.id == agentID })?.displayName ?? agentID
+        cachedAgentRegistry.all.first(where: { $0.id == agentID })?.displayName ?? agentID
     }
 
     func concreteAIRouteLabel(_ route: UnifiedAIRoute) -> String {
@@ -83,8 +110,7 @@ extension AppModel {
         case .textLLM(let provider):
             return preferences.textLLMConfiguration(for: provider).isConfigured
         case .agent(let agentID):
-            let registry = AgentRegistry(custom: preferences.customAgents)
-            return registry.all.contains(where: { $0.id == agentID }) || !discoveredAgents.isEmpty
+            return cachedAgentRegistry.all.contains(where: { $0.id == agentID }) || !discoveredAgents.isEmpty
         case .localMLX:
             return true
         case .auto:
@@ -136,7 +162,7 @@ extension AppModel {
 
     /// Returns the descriptor for whichever agent will currently handle Dictation Cleanup, if any.
     func activeCleanupAgentDescriptor() -> AgentDescriptor? {
-        let registry = AgentRegistry(custom: preferences.customAgents)
+        let registry = cachedAgentRegistry
         if preferences.serviceMode.enabled {
             switch preferences.serviceMode.llmRoute {
             case .subscriptionAgent(let agentID):
@@ -147,17 +173,10 @@ extension AppModel {
                 break
             }
         }
-        switch preferences.llmCleanupBackend {
-        case .agent:
-            return registry.all.first(where: { $0.id == preferences.llmCleanupAgentID }) ?? discoveredAgents.first?.descriptor
-        case .aiConfiguration:
-            if case .agent(let agentID) = resolvedUnifiedAIRoute() {
-                return registry.all.first(where: { $0.id == agentID }) ?? discoveredAgents.first?.descriptor
-            }
-            return nil
-        case .localMLX, .textLLM:
-            return nil
+        if case .agent(let agentID) = resolvedUnifiedAIRoute(override: effectiveCleanupAIRoute) {
+            return registry.all.first(where: { $0.id == agentID }) ?? discoveredAgents.first?.descriptor
         }
+        return nil
     }
 
     /// True when Dictation Cleanup targets an ACP agent whose warm-up is not yet ready
@@ -175,7 +194,7 @@ extension AppModel {
     /// are currently selected in AI Configuration, Cleanup, or Service Mode, and shuts down
     /// unused ACP workers so idle background processes don't linger.
     func warmUpConfiguredACPAgents() {
-        let registry = AgentRegistry(custom: preferences.customAgents)
+        let registry = cachedAgentRegistry
         var cleanupDescriptor: AgentDescriptor?
         var interactiveDescriptor: AgentDescriptor?
 
@@ -184,7 +203,7 @@ extension AppModel {
                 cleanupDescriptor = desc
             }
         }
-        if case .agent(let agentID) = resolvedUnifiedAIRoute(),
+        if case .agent(let agentID) = resolvedUnifiedAIRoute(override: effectiveDefaultAskAIRoute),
            let desc = registry.all.first(where: { $0.id == agentID }) ?? discoveredAgents.first?.descriptor,
            desc.supportsACP {
             interactiveDescriptor = desc

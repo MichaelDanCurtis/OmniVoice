@@ -425,13 +425,15 @@ final class AppModel {
         self.selectedAskAIThreadID = selectedAskAIThreadID
         self.askAIPromptDraft = askAIPromptDraft
         self.isAskAISending = isAskAISending
-        EngineSupervisor.shared.preferredBackendMode = resolvedPreferences.engineBackendMode
-        if EngineSupervisor.shared.isRustBinaryAvailable
-            && !EngineSupervisor.shared.isPythonLauncherAvailable
-            && resolvedPreferences.engineBackendMode == .auto
-            && resolvedPreferences.asrProvider.requiresPythonLegacyRuntime {
+        // Native zero-Python runtime ("snake killer"): always run native Rust + CoreML ANE,
+        // automatically migrating any legacy Python ASR or backend preferences cleanly.
+        if self.preferences.engineBackendMode == .pythonLegacy {
+            self.preferences.engineBackendMode = .rustNative
+        }
+        if self.preferences.asrProvider.requiresPythonLegacyRuntime {
             self.preferences.asrProvider = .parakeetCoreMLANE
         }
+        EngineSupervisor.shared.preferredBackendMode = .rustNative
         EngineSupervisor.shared.selectedASRProvider = self.preferences.asrProvider
         self.cachedAgentRegistry = AgentRegistry(custom: self.preferences.customAgents)
         let configuredScrawlPath = self.preferences.nextGenVoice.scrawlCapturesDirectory
@@ -864,20 +866,25 @@ final class AppModel {
     func setPerTaskAIRoutingEnabled(_ enabled: Bool) {
         guard preferences.nextGenVoice.perTaskAIRoutingEnabled != enabled else { return }
         preferences.nextGenVoice.perTaskAIRoutingEnabled = enabled
+        preferences.llmCleanupBackend = .aiConfiguration
         _ = persistPreferences()
         statusText = enabled ? "Per-task AI routing enabled" : "Using single Default AI Engine everywhere"
+        warmUpConfiguredACPAgents()
     }
 
     func setCleanupAIRouteOverride(_ route: UnifiedAIRoute?) {
         guard preferences.nextGenVoice.cleanupAIRouteOverride != route else { return }
         preferences.nextGenVoice.cleanupAIRouteOverride = route
+        preferences.llmCleanupBackend = .aiConfiguration
         _ = persistPreferences()
+        warmUpConfiguredACPAgents()
     }
 
     func setAskAIRouteOverride(_ route: UnifiedAIRoute?) {
         guard preferences.nextGenVoice.askAIRouteOverride != route else { return }
         preferences.nextGenVoice.askAIRouteOverride = route
         _ = persistPreferences()
+        warmUpConfiguredACPAgents()
     }
 
     func setCommandModeAIRouteOverride(_ route: UnifiedAIRoute?) {
@@ -1365,79 +1372,15 @@ final class AppModel {
             )
         }
 
-        switch preferences.llmCleanupBackend {
-        case .aiConfiguration:
-            if let result = try await runDictationCleanup(
-                via: resolvedUnifiedAIRoute(),
-                rawTranscript: rawTranscript,
-                style: effectiveStyle,
-                appContext: effectiveContext,
-                dictionaryTerms: mergedDictionaryTerms
-            ) {
-                return result
-            }
-
-        case .agent:
-            if let result = try await runDictationCleanup(
-                via: .agent(agentID: preferences.llmCleanupAgentID),
-                rawTranscript: rawTranscript,
-                style: effectiveStyle,
-                appContext: effectiveContext,
-                dictionaryTerms: mergedDictionaryTerms
-            ) {
-                return result
-            }
-
-        case .localMLX:
-            do {
-                let cleaned = try await MLXLocalCleanupService.shared.cleanup(
-                    rawTranscript: rawTranscript,
-                    style: effectiveStyle,
-                    dictionaryTerms: mergedDictionaryTerms,
-                    appContext: effectiveContext,
-                    providerID: preferences.llmCleanupLocalModelID
-                )
-                return CleanupResult(
-                    text: cleaned,
-                    cleanupApplied: true,
-                    llmApplied: true,
-                    llmFallbackReason: nil
-                )
-            } catch {
-                if let fallback = try? await engineClient.cleanup(
-                    CleanupRequest(
-                        rawTranscript: rawTranscript,
-                        style: effectiveStyle,
-                        dictionaryTerms: mergedDictionaryTerms,
-                        dictionaryEntries: CleanupRequest.entries(from: preferences.dictionaryEntries),
-                        appContext: effectiveContext,
-                        llm: preferences.resolvedLLMCleanupConfig()
-                    )
-                ), fallback.llmApplied {
-                    return fallback
-                }
-                return CleanupResult(
-                    text: localOutcome.text,
-                    cleanupApplied: localOutcome.cleanupApplied,
-                    llmApplied: false,
-                    llmFallbackReason: "MLX-Swift: \(error.localizedDescription)"
-                )
-            }
-
-        case .textLLM:
-            if preferences.resolvedLLMCleanupConfig() == nil {
-                let unified = resolvedUnifiedAIRoute()
-                if case .agent = unified,
-                   let result = try await runDictationCleanup(
-                       via: unified,
-                       rawTranscript: rawTranscript,
-                       style: effectiveStyle,
-                       appContext: effectiveContext,
-                       dictionaryTerms: mergedDictionaryTerms
-                   ) {
-                    return result
-                }
-            }
+        // Unified AI single source of truth (honors Settings → AI Default Engine + Per-Task Cleanup override).
+        if let result = try await runDictationCleanup(
+            via: resolvedUnifiedAIRoute(override: effectiveCleanupAIRoute),
+            rawTranscript: rawTranscript,
+            style: effectiveStyle,
+            appContext: effectiveContext,
+            dictionaryTerms: mergedDictionaryTerms
+        ) {
+            return result
         }
 
         if let engineResult = try? await engineClient.cleanup(
@@ -1717,7 +1660,7 @@ final class AppModel {
         if let providerOverride = thread?.providerOverride {
             return .textLLM(provider: providerOverride)
         }
-        return preferences.defaultAIRoute
+        return effectiveDefaultAskAIRoute
     }
 
     var effectiveConversationAIRoute: UnifiedAIRoute {
@@ -3792,20 +3735,6 @@ final class AppModel {
         persistPreferences()
         onMouseShortcutsChanged?(preferences)
         statusText = "Transcript cache: \(binding.displayName)"
-    }
-
-    func setHotMenuAction(_ action: HotMenuAction, for direction: HotMenuDirection, slot: Int) {
-        guard slot >= 0, slot < HotMenuAction.visibleSlotCount else { return }
-
-        var actions = preferences.hotMenuActions(for: direction)
-        while actions.count < HotMenuAction.visibleSlotCount {
-            actions.append(.none)
-        }
-        actions[slot] = action
-        preferences.setHotMenuActions(actions, for: direction)
-
-        persistPreferences()
-        statusText = "\(direction.displayName) \(slot + 1): \(action.displayName)"
     }
 
     func setDictionaryTermsText(_ text: String) {

@@ -11,7 +11,7 @@ extension SettingsView {
                     Text("ASR Provider")
                         .font(.callout)
                     Spacer()
-                    Picker("ASR Provider", selection: providerBinding) {
+                    Picker("Speech Engine", selection: providerBinding) {
                         ForEach(providerOrder, id: \.self) { provider in
                             Text(model.label(for: provider)).tag(provider)
                         }
@@ -149,85 +149,37 @@ extension SettingsView {
                 VStack(alignment: .leading, spacing: 8) {
                     Toggle("Smart AI cleanup (LLM)", isOn: llmCleanupEnabledBinding)
                     if model.preferences.llmCleanupEnabled {
-                        Picker("Cleanup Source", selection: llmCleanupBackendBinding) {
-                            ForEach(CleanupLLMBackend.allCases, id: \.self) { backend in
-                                Text(backend.displayName).tag(backend)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        if model.preferences.llmCleanupBackend == .aiConfiguration {
-                            HStack(alignment: .center, spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "sparkles")
-                                            .foregroundStyle(Color(themeColor: model.activeTheme.accentColor))
-                                        Text("Using: \(model.resolvedUnifiedAILabel)")
-                                            .font(.callout.weight(.medium))
-                                    }
-                                    Text("Follows your Default AI Engine in Settings → AI (supports CLI Agents, API/OAuth providers, or Local MLX).")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .foregroundStyle(Color(themeColor: model.activeTheme.accentColor))
+                                    Text("Using: \(model.resolvedCleanupAILabel)")
+                                        .font(.callout.weight(.medium))
                                 }
-                                Spacer()
-                                Button("Configure in AI") {
-                                    withAnimation(.snappy(duration: 0.22)) {
-                                        selectedTab = .integrations
-                                    }
-                                }
-                                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                            }
-                            .padding(10)
-                            .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
-                        } else if model.preferences.llmCleanupBackend == .localMLX {
-                            Picker("Local Cleanup Model", selection: llmCleanupLocalModelBinding) {
-                                ForEach(CleanupModelRecommendation.allCases) { option in
-                                    Text("\(option.displayName) (\(option.badge))").tag(option.providerID)
-                                }
-                            }
-
-                            let selectedCleanupModel = CleanupModelRecommendation(providerID: model.preferences.llmCleanupLocalModelID)
-                            let cleanupStatus = model.modelStatus(forProviderID: selectedCleanupModel.providerID)
-                            let isDownloadingCleanup = cleanupStatus?.downloadState == "downloading"
-                                || (model.modelDownloadStatus?.providerID == selectedCleanupModel.providerID && model.modelDownloadStatus?.state == "downloading")
-                            HStack {
-                                if cleanupStatus?.installed == true {
-                                    Label("Installed locally", systemImage: "checkmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                    Spacer()
-                                    Button("Delete Model", role: .destructive) {
-                                        Task { await model.deleteModel(providerID: selectedCleanupModel.providerID) }
-                                    }
-                                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                                } else if isDownloadingCleanup {
-                                    ProgressView().controlSize(.small)
-                                    Text(cleanupStatus?.downloadMessage ?? model.modelDownloadStatus?.message ?? "Downloading \(selectedCleanupModel.displayName)…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                } else {
-                                    Button("Download \(selectedCleanupModel.displayName)") {
-                                        Task { await model.downloadSelectedCleanupModel() }
-                                    }
-                                    .buttonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small))
-                                    Spacer()
-                                    if let size = cleanupStatus?.size {
-                                        Text(size)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-
-                            Text(selectedCleanupModel.detail)
+                                Text(
+                                    model.preferences.nextGenVoice.perTaskAIRoutingEnabled && model.preferences.nextGenVoice.cleanupAIRouteOverride != nil
+                                        ? "Overridden via Settings → AI → Per-Task Routing."
+                                        : "Follows your Default AI Engine in Settings → AI (supports CLI Agents, API/OAuth providers, or Local MLX)."
+                                )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Change in AI…") {
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    selectedTab = .integrations
+                                }
+                            }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                        }
+                        .padding(10)
+                        .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
 
+                        if model.resolvedUnifiedAIRoute(override: model.effectiveCleanupAIRoute) == .localMLX {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Idle Auto-Cooldown")
+                                    Text("Local MLX Idle Auto-Cooldown")
                                         .font(.callout)
                                     Text("Automatically unloads local MLX GPU weights after inactivity to reclaim unified RAM.")
                                         .font(.caption2)
@@ -246,47 +198,6 @@ extension SettingsView {
                                 }
                                 .labelsHidden()
                                 .frame(maxWidth: 120)
-                            }
-                        } else if model.preferences.llmCleanupBackend == .agent {
-                            let registry = model.cachedAgentRegistry
-                            let discoveredIDs = Set(model.discoveredAgents.map(\.id))
-                            HStack(spacing: 8) {
-                                Picker("Cleanup AI Agent", selection: Binding(
-                                    get: { model.preferences.llmCleanupAgentID },
-                                    set: { model.setLLMCleanupAgentID($0) }
-                                )) {
-                                    ForEach(registry.all, id: \.id) { agent in
-                                        let badge = discoveredIDs.contains(agent.id) ? " ✓" : ""
-                                        Text("\(agent.displayName) (\(agent.binaryName))\(badge)").tag(agent.id)
-                                    }
-                                }
-
-                                Button(model.isScanningAgents ? "Scanning…" : "Rescan") {
-                                    Task { await model.discoverSystemAgents() }
-                                }
-                                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                                .disabled(model.isScanningAgents)
-                            }
-
-                            Text("Routes dictation cleanup through any installed CLI agent subscription on your Mac — no extra API key required.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Picker("Cleanup LLM Provider", selection: llmCleanupProviderBinding) {
-                                Text("Default (\(model.preferences.textLLMDefaultProvider.displayName))")
-                                    .tag(Optional<TextLLMProviderKind>.none)
-                                ForEach(TextLLMProviderKind.allCases, id: \.self) { provider in
-                                    Text(provider.displayName).tag(Optional(provider))
-                                }
-                            }
-                            if model.preferences.resolvedLLMCleanupConfig() == nil {
-                                Text("Configure the selected Text LLM provider in Settings → AI. Falls back to instant local polish when unavailable.")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            } else {
-                                Text("Polishes grammar, self-corrections, tone, and formatting for the active app. Falls back to instant local polish on timeout.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                             }
                         }
                     } else {
@@ -626,15 +537,7 @@ extension SettingsView {
                     ))
                     .font(.callout)
                     Spacer()
-                    InlineHotkeyRecorderPill(
-                        binding: nextGen.retroCaptureHotkey,
-                        theme: model.activeTheme,
-                        allowClear: false
-                    ) { newBinding in
-                        if let newBinding {
-                            model.setRetroCaptureHotkey(newBinding)
-                        }
-                    }
+                    shortcutBadgePill(nextGen.retroCaptureHotkey.displayName)
                 }
                 HStack(spacing: 8) {
                     Text("Opt-in, RAM-only circular buffer (never written to disk; auto-pauses during calls). Press \(nextGen.retroCaptureHotkey.displayName) to transcribe what you just said.")
@@ -722,15 +625,7 @@ extension SettingsView {
                             theme: model.activeTheme
                         )
                     }
-                    InlineHotkeyRecorderPill(
-                        binding: nextGen.targetLockHotkey,
-                        theme: model.activeTheme,
-                        allowClear: false
-                    ) { newBinding in
-                        if let newBinding {
-                            model.setTargetLockHotkey(newBinding)
-                        }
-                    }
+                    shortcutBadgePill(nextGen.targetLockHotkey.displayName)
                 }
                 Text("Click any text box and press \(nextGen.targetLockHotkey.displayName) (or a configured mouse button in Personalize → Mouse Controls) to pin voice-to-text onto that box until you press Enter or Esc.")
                     .font(.caption2)
@@ -740,7 +635,7 @@ extension SettingsView {
             .frame(maxWidth: .infinity, alignment: .leading)
             .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
 
-            // #6 Chained Voice Action Macros ("Pipeline Snippets") + Resizable Visual Flow Studio
+            // #6 Chained Voice Action Macros (Voice triggers in OmniCadence → OmniFlow handoff)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Toggle("Chained Voice Action Macros", isOn: Binding(
@@ -750,19 +645,19 @@ extension SettingsView {
                     .font(.callout)
                     Spacer()
                     Button {
-                        VoiceFlowStudioWindowController.shared.show(
-                            model: model,
-                            initialMacroID: nextGen.voiceActionMacros.first?.id
-                        )
+                        OmniFlowHandoff.openOrInstall()
                     } label: {
-                        Label("Flow Studio…", systemImage: "point.3.connected.trianglepath.dotted")
+                        Label(
+                            OmniFlowHandoff.buttonTitle,
+                            systemImage: OmniFlowHandoff.isInstalled ? "arrow.up.forward.app.fill" : "arrow.down.app"
+                        )
                     }
                     .buttonStyle(OmniProminentButtonStyle(
                         tint: Color(themeColor: activePalette.accentGraphic),
                         size: .mini
                     ))
                 }
-                Text("Spoken multi-step workflows that chain meeting summaries, active window context, AI, Notes, and Ember. Build or wire custom flows visually in Flow Studio, or bind a manual keyboard hotkey to any flow.")
+                Text("Spoken triggers stay right here in OmniCadence; build and wire multi-step action flows in OmniFlow.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
@@ -795,11 +690,8 @@ extension SettingsView {
                                     model.setVoiceActionMacroHotkey(id: macro.id, binding: newBinding)
                                 }
 
-                                Button("Edit Flow") {
-                                    VoiceFlowStudioWindowController.shared.show(
-                                        model: model,
-                                        initialMacroID: macro.id
-                                    )
+                                Button(OmniFlowHandoff.isInstalled ? "OmniFlow" : "Install OmniFlow") {
+                                    OmniFlowHandoff.openOrInstall()
                                 }
                                 .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
                             }
@@ -823,12 +715,10 @@ extension SettingsView {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    InlineHotkeyRecorderPill(
-                        binding: nextGen.walkieTalkieHotkey,
-                        theme: model.activeTheme,
-                        allowClear: true
-                    ) { newBinding in
-                        model.setWalkieTalkieHotkey(newBinding)
+                    if let hotkey = nextGen.walkieTalkieHotkey {
+                        shortcutBadgePill(hotkey.displayName)
+                    } else {
+                        shortcutBadgePill("Unassigned")
                     }
                     Button(model.isEmberWalkieTalkieActive ? "End Loop" : "Start Loop") {
                         model.onToggleEmberWalkieTalkie?()
@@ -914,6 +804,28 @@ extension SettingsView {
                 MicProfilerSheet(model: model)
             }
         }
+    }
+
+    @ViewBuilder
+    func shortcutBadgePill(_ shortcut: String) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.22)) {
+                selectedTab = .appearance
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(shortcut)
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                Image(systemName: "pencil")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .themeSurface(model.activeTheme, cornerRadius: 6, strong: false)
+        }
+        .buttonStyle(.plain)
+        .help("Edit shortcut in Personalize → Hotkeys")
     }
 }
 

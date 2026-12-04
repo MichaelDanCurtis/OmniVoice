@@ -488,27 +488,29 @@ extension SettingsView {
     }
 
     var modelSection: some View {
-        overviewCard("Speech Recognition Models", systemImage: "waveform") {
+        let nativeSpeechCards = SpeechModelRecommendation.allCases.filter {
+            !$0.providerKind.requiresPythonLegacyRuntime && !$0.providerKind.isLfm3OmniFamily
+        }
+        return overviewCard("Speech Recognition Models", systemImage: "waveform") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Picker("Active ASR Provider", selection: providerBinding) {
-                        ForEach(providerOrder, id: \.self) { provider in
-                            Text(model.label(for: provider)).tag(provider)
-                        }
-                    }
+                    Text("Native zero-Python speech-to-text models. Click Use on any card (or switch anytime in Dictation).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
                     OmniHelpPopoverButton(
                         title: "Speech Recognition (ASR) Models",
                         shortTip: "Converts your microphone audio to text on-device",
-                        detail: "Speech models transcribe your voice locally on your Mac. Parakeet TDT CoreML runs directly on the Apple Neural Engine (~66 MB RAM, zero Python required) and is the fastest daily driver.",
+                        detail: "Speech models transcribe your voice locally on your Mac with zero Python. Parakeet TDT CoreML runs directly on the Apple Neural Engine (~66 MB active RAM) and is the fastest daily driver, while LiquidAI LFM3 models live in the Multimodal Stack card above.",
                         bullets: [
-                            "Green \"Selected (ANE)\" or \"Installed\" means the model is ready right now.",
-                            "You only need one Speech model installed — switch anytime if you want multilingual Whisper/Qwen3."
+                            "Green \"Selected (ANE)\" or \"Ready (ANE)\" means the model is cached on-device.",
+                            "Switch between Parakeet ANE, LiquidAI LFM3, or built-in Apple Speech anytime."
                         ]
                     )
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(SpeechModelRecommendation.allCases) { recommendation in
+                    ForEach(nativeSpeechCards) { recommendation in
                         speechModelCard(recommendation)
                     }
                 }

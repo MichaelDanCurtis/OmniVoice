@@ -123,26 +123,13 @@ extension AppModel {
             }
         }
 
-        if selectedTranslationModelInstalled {
-            if let result = try? await engineClient.translate(
-                TranslationRequest(
-                    text: trimmed,
-                    provider: preferences.translationProvider,
-                    sourceLanguage: preferences.translationSourceLanguage,
-                    targetLanguage: targetLanguageCode,
-                    context: [trimmed],
-                    modelPath: effectiveTranslationModelPath()
-                )
-            ) {
-                let cleaned = TextInsertionEdit.sanitizedInsertionText(result.text)
-                if !cleaned.isEmpty { return cleaned }
-            }
-        }
+        let activeRoute = resolvedUnifiedAIRoute(override: effectiveTranslationAIRoute)
 
-        if preferences.defaultAIRoute != .auto, preferences.defaultAIRoute != .localMLX {
+        if activeRoute != .localMLX {
             if let result = await runUnifiedAIPrompt(
                 systemPrompt: "Translate the user's text into \(languageName). Output ONLY the translation with no commentary or quotes.",
-                userPrompt: trimmed
+                userPrompt: trimmed,
+                routeOverride: activeRoute
             ) {
                 let cleaned = TextInsertionEdit.sanitizedInsertionText(result)
                 if !cleaned.isEmpty { return cleaned }
@@ -158,19 +145,17 @@ extension AppModel {
             if !cleaned.isEmpty { return cleaned }
         }
 
-        if let result = await runUnifiedAIPrompt(
-            systemPrompt: "Translate the user's text into \(languageName). Output ONLY the translation with no commentary or quotes.",
-            userPrompt: trimmed
-        ) {
-            let cleaned = TextInsertionEdit.sanitizedInsertionText(result)
-            if !cleaned.isEmpty { return cleaned }
+        if activeRoute == .localMLX {
+            if let result = await runUnifiedAIPrompt(
+                systemPrompt: "Translate the user's text into \(languageName). Output ONLY the translation with no commentary or quotes.",
+                userPrompt: trimmed
+            ) {
+                let cleaned = TextInsertionEdit.sanitizedInsertionText(result)
+                if !cleaned.isEmpty { return cleaned }
+            }
         }
 
         return nil
-    }
-
-    private var selectedTranslationModelInstalled: Bool {
-        modelStatus(forProviderID: selectedTranslationModelProviderID())?.installed == true
     }
 
     /// Rewrites currently highlighted text according to a spoken instruction ("make this shorter", etc.).

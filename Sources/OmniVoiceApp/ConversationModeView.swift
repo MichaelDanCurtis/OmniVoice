@@ -155,6 +155,13 @@ struct ConversationModeView: View {
 
                 if let detail = model.selectedConversationDetail, !model.isConversationRecording {
                     Button {
+                        beginEditing(detail.session)
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    .help("Rename title, rename speakers, or fix lines in this transcript")
+
+                    Button {
                         model.archiveConversation(detail, revealInFinder: true)
                     } label: {
                         Label("Export Archive", systemImage: "archivebox")

@@ -50,13 +50,6 @@ extension SettingsView {
                     title: "Hot Menu",
                     binding: model.preferences.hotMenuHotkey,
                     theme: model.activeTheme,
-                    advancedTitle: "Advanced",
-                    advancedSystemImage: hotMenuAdvancedExpanded ? "chevron.up" : "slider.horizontal.3",
-                    onAdvanced: {
-                        withAnimation(.snappy(duration: 0.18)) {
-                            hotMenuAdvancedExpanded.toggle()
-                        }
-                    },
                     onChange: model.setHotMenuHotkey
                 )
 
@@ -66,25 +59,6 @@ extension SettingsView {
                     theme: model.activeTheme,
                     onChange: model.setTranscriptCacheHotkey
                 )
-
-                if hotMenuAdvancedExpanded {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Hot Menu Actions")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                            hotMenuActionRow(.up)
-                            hotMenuActionRow(.left)
-                            hotMenuActionRow(.right)
-                            hotMenuActionRow(.down)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
 
                 Divider().opacity(0.35)
 
@@ -291,52 +265,8 @@ extension SettingsView {
     }
 
     @ViewBuilder
-    func hotMenuActionRow(_ direction: HotMenuDirection) -> some View {
-        GridRow {
-            Label(direction.displayName, systemImage: direction.systemImage)
-                .frame(minWidth: 72, alignment: .leading)
-
-            HStack(spacing: 8) {
-                ForEach(0..<HotMenuAction.visibleSlotCount, id: \.self) { slot in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(slot + 1)")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.secondary)
-
-                        Picker(
-                            "\(direction.displayName) Slot \(slot + 1)",
-                            selection: hotMenuActionBinding(for: direction, slot: slot)
-                        ) {
-                            ForEach(HotMenuAction.configurationCases, id: \.self) { action in
-                                Text(action.displayName).tag(action)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 122)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     var recordingCueSection: some View {
         SettingsRecordingCuesCard(model: model)
     }
 
-}
-
-extension HotMenuDirection {
-    var systemImage: String {
-        switch self {
-        case .up:
-            "arrow.up"
-        case .left:
-            "arrow.left"
-        case .right:
-            "arrow.right"
-        case .down:
-            "arrow.down"
-        }
-    }
 }

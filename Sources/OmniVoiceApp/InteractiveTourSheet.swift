@@ -288,7 +288,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable {
                 SettingsTourOptionDetail(
                     "Translation Readiness Banner",
                     icon: "checkmark.seal.fill",
-                    "Shows at a glance which engine is powering translation (Apple Silicon MLX Qwen3, AI Engine, or TranslateGemma) and how many languages are ready — or jumps straight to Models if none is installed."
+                    "Shows at a glance which engine is powering translation (LiquidAI LFM3, Apple Silicon MLX Qwen3, or your AI Engine) and how many languages are ready — or jumps straight to Models if none is installed."
                 ),
                 SettingsTourOptionDetail(
                     "Translate dictated speech (Global Toggle)",
@@ -311,9 +311,9 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable {
                     "Customizes the 4 favorite languages shown inside your floating Crystal Quick Bar when you hold the Hot Menu shortcut."
                 ),
                 SettingsTourOptionDetail(
-                    "TranslateGemma (Advanced) & Test / Validate",
+                    "Test & Validate Translation",
                     icon: "wrench.and.screwdriver.fill",
-                    "Optional dedicated TranslateGemma Hugging Face model setup, plus Test Translation and Validate Languages buttons to live-check your active engine."
+                    "Run live Test Translation and Validate Languages checks against your active translation engine."
                 ),
             ]
 

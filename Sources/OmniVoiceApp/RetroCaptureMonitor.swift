@@ -215,7 +215,7 @@ final class RetroCaptureMonitor {
         var step: Float = ratio
         var lo: Float = 0
         var hi: Float = Float(max(0, input.count - 1))
-        var control = [Float](unsafeUninitializedCapacity: outputCount) { buffer, initializedCount in
+        let control = [Float](unsafeUninitializedCapacity: outputCount) { buffer, initializedCount in
             guard let ptr = buffer.baseAddress else { return }
             let n = vDSP_Length(outputCount)
             vDSP_vramp(&start, &step, ptr, 1, n)

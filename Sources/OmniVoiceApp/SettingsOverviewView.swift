@@ -182,20 +182,15 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                         Text("Engine Runtime")
                             .font(.caption.weight(.semibold))
                         Spacer()
-                        Picker("Engine Runtime", selection: Binding(
-                            get: { model.preferences.engineBackendMode },
-                            set: { model.setEngineBackendMode($0) }
-                        )) {
-                            ForEach(EngineBackendMode.allCases, id: \.self) { mode in
-                                Text(mode.shortLabel).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(maxWidth: 260)
+                        OmniStatusPill(
+                            title: "Native Rust + CoreML ANE",
+                            tint: .green,
+                            systemImage: "bolt.shield.fill",
+                            theme: theme
+                        )
                     }
 
-                    Text(model.preferences.engineBackendMode.detail)
+                    Text("100% native zero-Python stack: Rust engine, Apple Neural Engine (Parakeet & Sortformer), LiquidAI ONNX, and in-process Swift MLX.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

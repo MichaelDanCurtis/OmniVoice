@@ -17,7 +17,6 @@ struct SettingsView: View {
 
     @State var selectedTab: SettingsTab = .overview
     @State var selectedCapability: CapabilityInfo?
-    @State var hotMenuAdvancedExpanded = false
     @State var confirmClearConversations = false
     @State var confirmClearAIThreads = false
     @State var showMicProfilerSheet = false
@@ -30,9 +29,9 @@ struct SettingsView: View {
     @Namespace private var settingsTabNamespace
     @Environment(\.colorScheme) private var colorScheme
 
-    // Apple Speech is offered only where the SpeechAnalyzer runtime exists.
+    // Native zero-Python speech engines only (Apple Speech shown where SpeechAnalyzer exists).
     let providerOrder = ASRProviderKind.userSelectableCases.filter {
-        $0 != .appleSpeech || AppleSpeechAvailability.isSupported
+        !$0.requiresPythonLegacyRuntime && ($0 != .appleSpeech || AppleSpeechAvailability.isSupported)
     }
 
     var body: some View {
@@ -58,10 +57,7 @@ struct SettingsView: View {
                         case .dictationStylesAndRules:
                             showGrammarRulesSheet = true
                         case .powerWorkflowsAndStudio:
-                            VoiceFlowStudioWindowController.shared.show(
-                                model: model,
-                                initialMacroID: model.preferences.nextGenVoice.voiceActionMacros.first?.id
-                            )
+                            OmniFlowHandoff.openOrInstall()
                         default:
                             break
                         }
@@ -376,20 +372,6 @@ struct SettingsView: View {
         Binding(
             get: { model.preferences.transcriptCacheMouseEnabled },
             set: { model.setTranscriptCacheMouseEnabled($0) }
-        )
-    }
-
-
-    func hotMenuActionBinding(for direction: HotMenuDirection, slot: Int) -> Binding<HotMenuAction> {
-        Binding(
-            get: {
-                let actions = model.preferences.hotMenuActions(for: direction)
-                guard actions.indices.contains(slot) else {
-                    return .none
-                }
-                return actions[slot]
-            },
-            set: { model.setHotMenuAction($0, for: direction, slot: slot) }
         )
     }
 

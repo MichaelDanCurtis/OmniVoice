@@ -488,7 +488,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.commandModeController.updateTheme(model: model)
                 self?.emberWalkieTalkieController.updateTheme(model: model)
                 self?.learnedWordToast.updateTheme(theme, appearanceMode: appearanceMode)
-                VoiceFlowStudioWindowController.shared.applyAppearance(appearanceMode)
             }
         }
         model.onCaptionGlassOpacityChanged = { [weak self, weak model] opacity in
