@@ -15,13 +15,15 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(StyleProfile.professional.displayName, "Professional")
         XCTAssertEqual(StyleProfile.concise.displayName, "Concise")
         XCTAssertEqual(StyleProfile.expanded.displayName, "Expanded")
-        XCTAssertEqual(StyleProfile.raw.displayName, "Raw Dictation")
+        XCTAssertEqual(StyleProfile.raw.displayName, "Pure")
     }
 
     func testASRProviderRawValuesMatchEngineContract() {
         XCTAssertEqual(ASRProviderKind.fake.rawValue, "fake")
         XCTAssertEqual(ASRProviderKind.parakeetTDT.rawValue, "parakeet-tdt")
         XCTAssertEqual(ASRProviderKind.parakeetTDTMLX.rawValue, "parakeet-tdt-mlx")
+        XCTAssertEqual(ASRProviderKind.lfm3Omni2B.rawValue, "lfm3-omni-2b")
+        XCTAssertEqual(ASRProviderKind.lfm3Audio2B.rawValue, "lfm3-audio-2b")
         XCTAssertEqual(ASRProviderKind.whisperLargeV3TurboMLX6Bit.rawValue, "whisper-large-v3-turbo-mlx-6bit")
         XCTAssertEqual(ASRProviderKind.canaryQwen25B.rawValue, "canary-qwen-2.5b")
     }
@@ -29,10 +31,15 @@ final class ModelsTests: XCTestCase {
     func testASRProviderUserSelectableCasesUseProductionLocalModels() {
         XCTAssertEqual(
             ASRProviderKind.userSelectableCases,
-            [.parakeetTDTMLX, .parakeetCoreMLANE, .whisperLargeV3TurboMLX6Bit, .qwen3ASR17BMLX4Bit, .canaryQwen25B, .appleSpeech]
+            [.parakeetTDTMLX, .parakeetCoreMLANE, .lfm3Omni2B, .lfm3Audio2B, .whisperLargeV3TurboMLX6Bit, .qwen3ASR17BMLX4Bit, .canaryQwen25B, .appleSpeech]
         )
         XCTAssertFalse(ASRProviderKind.userSelectableCases.contains(.fake))
         XCTAssertFalse(ASRProviderKind.userSelectableCases.contains(.parakeetTDT))
+        XCTAssertFalse(ASRProviderKind.lfm3Omni2B.requiresPythonLegacyRuntime)
+        XCTAssertFalse(ASRProviderKind.lfm3Audio2B.requiresPythonLegacyRuntime)
+        XCTAssertTrue(ASRProviderKind.lfm3Omni2B.isEngineBacked)
+        XCTAssertTrue(ASRProviderKind.lfm3Audio2B.isEngineBacked)
+        XCTAssertTrue(ASRProviderKind.parakeetTDTMLX.requiresPythonLegacyRuntime)
     }
 
     func testSpeechModelRecommendationsExposeCuratedASRChoices() {
@@ -40,6 +47,8 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(SpeechModelRecommendation.allCases.map(\.providerID), [
             "parakeet-tdt-mlx",
             "parakeet-tdt-coreml-ane",
+            "lfm3-omni-2b",
+            "lfm3-audio-2b",
             "whisper-large-v3-turbo-mlx-6bit",
             "qwen3-asr-1.7b-mlx-4bit",
             "canary-qwen-2.5b",
@@ -48,6 +57,10 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(SpeechModelRecommendation.parakeetTDTMLX.badge, "Fast / Default")
         XCTAssertEqual(SpeechModelRecommendation.parakeetCoreMLANE.displayName, "Parakeet TDT CoreML (Neural Engine)")
         XCTAssertEqual(SpeechModelRecommendation.parakeetCoreMLANE.badge, "Neural Engine · Zero Python")
+        XCTAssertEqual(SpeechModelRecommendation.lfm3Omni2B.displayName, "LFM3-Omni-2B (Eyes + Ears + Mouth · ONNX)")
+        XCTAssertEqual(SpeechModelRecommendation.lfm3Omni2B.badge, "Eyes + Ears + Mouth · ONNX")
+        XCTAssertEqual(SpeechModelRecommendation.lfm3Audio2B.displayName, "LFM3-Audio-2B Omni (Rust ONNX)")
+        XCTAssertEqual(SpeechModelRecommendation.lfm3Audio2B.badge, "All-in-One Omni · Rust ONNX")
         XCTAssertEqual(SpeechModelRecommendation.whisperLargeV3TurboMLX6Bit.displayName, "Whisper Large v3 Turbo MLX 6-bit")
         XCTAssertEqual(SpeechModelRecommendation.whisperLargeV3TurboMLX6Bit.badge, "Multilingual")
         XCTAssertEqual(SpeechModelRecommendation.qwen3ASR17BMLX4Bit.displayName, "Qwen3-ASR 1.7B MLX 4-bit")
@@ -62,6 +75,8 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(ASRProviderKind.parakeetTDT.displayName, "Parakeet TDT")
         XCTAssertEqual(ASRProviderKind.parakeetTDTMLX.displayName, "Parakeet TDT MLX")
         XCTAssertEqual(ASRProviderKind.parakeetCoreMLANE.displayName, "Parakeet TDT CoreML (Neural Engine)")
+        XCTAssertEqual(ASRProviderKind.lfm3Omni2B.displayName, "LFM3-Omni-2B (Eyes + Ears + Mouth · ONNX)")
+        XCTAssertEqual(ASRProviderKind.lfm3Audio2B.displayName, "LFM3-Audio-2B Omni (Rust ONNX)")
         XCTAssertEqual(ASRProviderKind.whisperLargeV3TurboMLX6Bit.displayName, "Whisper Large v3 Turbo MLX 6-bit")
         XCTAssertEqual(ASRProviderKind.qwen3ASR17BMLX4Bit.displayName, "Qwen3-ASR 1.7B MLX 4-bit")
         XCTAssertEqual(ASRProviderKind.canaryQwen25B.displayName, "Canary-Qwen-2.5B")
@@ -76,7 +91,7 @@ final class ModelsTests: XCTestCase {
 
         XCTAssertEqual(
             EngineProviderContract.missingRequiredASRProviderIDs(in: staleProviders),
-            ["whisper-large-v3-turbo-mlx-6bit", "qwen3-asr-1.7b-mlx-4bit"]
+            ["lfm3-omni-2b", "lfm3-audio-2b", "whisper-large-v3-turbo-mlx-6bit", "qwen3-asr-1.7b-mlx-4bit"]
         )
 
         let currentProviders = ASRProviderKind.userSelectableCases.map {
@@ -285,6 +300,51 @@ final class ModelsTests: XCTestCase {
         XCTAssertTrue(HotkeyBinding(keyCode: 49, modifiers: 2_304).hasModifier)
         XCTAssertTrue(HotkeyBinding.modifierOnly(6_144).hasModifier)
         XCTAssertFalse(HotkeyBinding(keyCode: 49, modifiers: 0).hasModifier)
+        XCTAssertFalse(HotkeyBinding(keyCode: 49, modifiers: 0).isValidShortcut)
+    }
+
+    func testHotkeyBindingsSupportStandaloneAndExtendedFunctionKeysF1ThroughF35() throws {
+        // Standard Carbon F13–F20 work bare (without modifiers) and render readable names
+        let f13 = HotkeyBinding(keyCode: 105, modifiers: 0)
+        let f16 = HotkeyBinding(keyCode: 106, modifiers: 0)
+        let f19 = HotkeyBinding(keyCode: 80, modifiers: 0)
+        let f20 = HotkeyBinding(keyCode: 90, modifiers: 0)
+        let cmdF15 = HotkeyBinding(keyCode: 113, modifiers: HotkeyBinding.carbonModifiers(command: true))
+
+        XCTAssertTrue(f13.isFunctionKey)
+        XCTAssertTrue(f13.isValidShortcut)
+        XCTAssertEqual(f13.displayName, "F13")
+        XCTAssertEqual(f16.displayName, "F16")
+        XCTAssertEqual(f19.displayName, "F19")
+        XCTAssertEqual(f20.displayName, "F20")
+        XCTAssertEqual(cmdF15.displayName, "⌘F15")
+
+        // Extended Unicode function keys F21–F30 (Karabiner / QMK / Stream Deck)
+        let f24 = HotkeyBinding.unicodeFunctionKey(24)
+        let f30 = HotkeyBinding.unicodeFunctionKey(30, modifiers: HotkeyBinding.carbonModifiers(option: true))
+        XCTAssertTrue(f24.isUnicodeFunctionKey)
+        XCTAssertTrue(f24.isFunctionKey)
+        XCTAssertTrue(f24.isValidShortcut)
+        XCTAssertEqual(f24.displayName, "F24")
+        XCTAssertEqual(f24.functionKeyUnicodeScalar, 0xF71B)
+        XCTAssertEqual(f30.displayName, "⌥F30")
+        XCTAssertEqual(f30.functionKeyUnicodeScalar, 0xF721)
+
+        // Codable round-trip preserves keyLabel and stays compatible with legacy JSON without keyLabel
+        let encoded = try JSONEncoder().encode(f24)
+        let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
+        XCTAssertEqual(decoded, f24)
+
+        let legacyJSON = #"{"keyCode":105,"modifiers":0}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(HotkeyBinding.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy, f13)
+
+        // Additional dictation hotkeys preserve standalone function keys
+        let normalized = OmniVoicePreferences.normalizedAdditionalDictationHotkeys(
+            [f13, f24, HotkeyBinding(keyCode: 0, modifiers: 0)],
+            primary: .defaultDictation
+        )
+        XCTAssertEqual(normalized, [f13, f24])
     }
 
     func testMouseButtonBindingsPreferExtraButtons() {
@@ -522,6 +582,60 @@ final class ModelsTests: XCTestCase {
         let request = CleanupRequest(rawTranscript: "hello", style: .neutral)
 
         XCTAssertEqual(request.dictionaryTerms, [])
+    }
+
+    func testNextGenVoiceOmniRouterDefaultsAndCodableRoundTrip() throws {
+        let defaults = NextGenVoiceConfiguration.defaults
+        XCTAssertTrue(defaults.omniSmartRouterEnabled)
+        XCTAssertFalse(defaults.omniSpeakSimpleRepliesEnabled)
+
+        // Legacy payload missing new keys decodes cleanly with defaults
+        let legacyDecoded = try JSONDecoder().decode(NextGenVoiceConfiguration.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacyDecoded.omniSmartRouterEnabled)
+        XCTAssertFalse(legacyDecoded.omniSpeakSimpleRepliesEnabled)
+
+        var custom = defaults
+        custom.omniSmartRouterEnabled = false
+        custom.omniSpeakSimpleRepliesEnabled = true
+        let data = try JSONEncoder().encode(custom)
+        let roundTripped = try JSONDecoder().decode(NextGenVoiceConfiguration.self, from: data)
+        XCTAssertFalse(roundTripped.omniSmartRouterEnabled)
+        XCTAssertTrue(roundTripped.omniSpeakSimpleRepliesEnabled)
+    }
+
+    func testModularSystemGraphEvaluatesLogicTranslationMemoryAndComplexityRoutes() {
+        let graph = ModularSystemGraph.defaultCopilotGraph
+
+        let spanishPlan = ModularGraphEvaluator.evaluate(
+            text: "Say this in Spanish where is the train station",
+            graph: graph
+        )
+        XCTAssertEqual(spanishPlan.action, .translate)
+        XCTAssertEqual(spanishPlan.targetLanguage, "Spanish")
+        XCTAssertEqual(spanishPlan.payloadText, "where is the train station")
+        XCTAssertTrue(spanishPlan.sendToPaste)
+        XCTAssertTrue(spanishPlan.sendToMouth)
+        XCTAssertTrue(spanishPlan.traversedNodeIDs.contains("logic-spanish"))
+        XCTAssertTrue(spanishPlan.traversedNodeIDs.contains("translate-es"))
+        XCTAssertTrue(spanishPlan.traversedEdgeIDs.contains("e-spanish-trans"))
+
+        let rememberPlan = ModularGraphEvaluator.evaluate(
+            text: "Remember that my staging port is 8840",
+            graph: graph
+        )
+        XCTAssertEqual(rememberPlan.action, .saveMemory)
+        XCTAssertEqual(rememberPlan.payloadText, "my staging port is 8840")
+        XCTAssertTrue(rememberPlan.sendToMouth)
+        XCTAssertTrue(rememberPlan.traversedNodeIDs.contains("mem-save"))
+
+        let escalatePlan = ModularGraphEvaluator.evaluate(
+            text: "Ask Claude to debug this Rust Tokio deadlock",
+            graph: graph
+        )
+        XCTAssertEqual(escalatePlan.action, .tier2Escalate)
+        XCTAssertTrue(escalatePlan.useMemories)
+        XCTAssertTrue(escalatePlan.traversedNodeIDs.contains("gate-complexity"))
+        XCTAssertTrue(escalatePlan.traversedNodeIDs.contains("tier2-frontier"))
     }
 }
 

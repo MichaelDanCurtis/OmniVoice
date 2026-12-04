@@ -9,11 +9,11 @@ import OSLog
 import Tokenizers
 
 /// In-process Apple Silicon Metal LLM cleanup backed by `mlx-swift-lm`.
-/// Runs Qwen3 1.7B / 4B 4-bit MLX models natively inside `OmniSpeak.app` with zero Python.
+/// Runs Qwen3 1.7B / 4B 4-bit MLX models natively inside `OmniCadence.app` with zero Python.
 actor MLXLocalCleanupService {
     static let shared = MLXLocalCleanupService()
 
-    private let logger = Logger(subsystem: "com.omnispeak.OmniVoiceApp", category: "MLXCleanup")
+    private let logger = Logger(subsystem: "com.omnicadence.app", category: "MLXCleanup")
     private var loadedRepoID: String?
     private var loadedContainer: ModelContainer?
     private var didConfigureMetallib = false
@@ -269,7 +269,8 @@ actor MLXLocalCleanupService {
         var lines: [String] = [
             "You are a fast, faithful dictation post-processor.",
             styleInstruction,
-            "Resolve spoken self-corrections (e.g., 'going to the store, no wait, the house' -> 'going to the house').",
+            "Remove stutters and false starts (e.g., 'I, I've' -> 'I've'), fix spacing/punctuation, and resolve spoken self-corrections (e.g., 'going to the store, no wait, the house' -> 'going to the house').",
+            "Repair obvious phonetic speech-to-text mishearings when context or the custom vocabulary below makes the intended term clear.",
             "Output ONLY the cleaned text with no quotes, commentary, or explanations.",
         ]
 
@@ -277,7 +278,7 @@ actor MLXLocalCleanupService {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if !cleanedTerms.isEmpty {
-            lines.append("Preserve exact spelling for these terms when spoken: \(cleanedTerms.prefix(40).joined(separator: ", ")).")
+            lines.append("Custom vocabulary (prefer these exact spellings if phonetically misheard): \(cleanedTerms.prefix(50).joined(separator: ", ")).")
         }
 
         let trimmedContext = appContext.trimmingCharacters(in: .whitespacesAndNewlines)

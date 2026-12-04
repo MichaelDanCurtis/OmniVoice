@@ -81,6 +81,27 @@ final class TranscriptCacheOverlayWindow {
         installMonitors()
     }
 
+    func updateTranscripts(_ transcripts: [EngineTranscriptRecord]) {
+        guard isPresented, !transcripts.isEmpty else { return }
+        let previousSelectedID = selectionState.selected(from: state.transcripts)?.id
+        let newIDs = transcripts.map(\.id)
+        let currentIDs = state.transcripts.map(\.id)
+        guard newIDs != currentIDs else { return }
+
+        state.transcripts = transcripts
+        if let previousSelectedID,
+           let preservedIndex = transcripts.firstIndex(where: { $0.id == previousSelectedID }) {
+            let delta = preservedIndex - selectionState.selectedIndex
+            if delta != 0 {
+                selectionState.move(delta: delta, count: transcripts.count)
+            }
+            state.selectedIndex = selectionState.selectedIndex
+        } else {
+            selectionState = TranscriptCacheSelectionState()
+            state.selectedIndex = selectionState.selectedIndex
+        }
+    }
+
     func cancel() {
         tearDown()
         window?.orderOut(nil)
@@ -184,6 +205,15 @@ final class TranscriptCacheOverlayWindow {
             cancel()
             cancelHandler?()
             return true
+        case .keyDown where event.keyCode == 126: // Up arrow
+            moveSelection(delta: -1)
+            return true
+        case .keyDown where event.keyCode == 125: // Down arrow
+            moveSelection(delta: 1)
+            return true
+        case .keyDown where event.keyCode == 36 || event.keyCode == 76: // Return / Enter
+            insertSelected()
+            return true
         default:
             return false
         }
@@ -264,9 +294,9 @@ private struct TranscriptCacheOverlayView: View {
             Spacer()
 
             if let selectedTranscript {
-                Text(selectedTranscript.createdAt)
+                Text(OmniTimestampFormatter.relativeLabel(for: selectedTranscript.createdDate, fallback: selectedTranscript.createdAt))
                     .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
         }

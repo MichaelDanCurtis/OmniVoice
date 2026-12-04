@@ -48,7 +48,7 @@ final class EngineSecurityAndLLMCleanupTests: XCTestCase {
         let request = CleanupRequest(
             rawTranscript: "hello",
             style: .professional,
-            dictionaryTerms: ["OmniSpeak"],
+            dictionaryTerms: ["OmniCadence"],
             appContext: "Mail",
             llm: CleanupLLMConfig(
                 enabled: true,

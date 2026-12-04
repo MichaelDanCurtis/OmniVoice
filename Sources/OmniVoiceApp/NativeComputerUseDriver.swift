@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 import OmniVoiceCore
 
-/// Native in-process macOS Computer-Use Driver built directly into OmniSpeak.
+/// Native in-process macOS Computer-Use Driver built directly into OmniCadence.
 /// Uses macOS Accessibility (`AXUIElement`) for structured UI-element discovery &
 /// `AXPress` invocation, `CGEvent` (`.privateState`) for mouse/keyboard/scroll input,
 /// and `NSWorkspace` for app & URL launching — zero external MCP subprocesses, zero freezes.
@@ -22,6 +22,8 @@ final class NativeComputerUseDriver {
     /// Invoked whenever Command Mode clicks a UI element or screen coordinate, passing
     /// the Accessibility-space screen `CGRect` and label so the HUD can flash a Ghost Ring.
     var onVisualTarget: ((CGRect, String) -> Void)?
+    /// Optional hook wired by `CommandModeController` so Command Mode can trigger saved Voice Flows by name.
+    var onRunVoiceFlow: ((String, String) async -> String)?
 
     struct ToolDescriptor {
         let name: String
@@ -33,10 +35,11 @@ final class NativeComputerUseDriver {
         ToolDescriptor(name: "open_app", description: "Launch or focus a macOS app by name", schema: #"{"name": "Safari"}"#),
         ToolDescriptor(name: "open_url", description: "Open a URL in the default browser", schema: #"{"url": "https://example.com"}"#),
         ToolDescriptor(name: "click_element", description: "Click an interactive UI element by its element ID (e.g. e1) or visible label", schema: #"{"id": "e1", "label": "Send"}"#),
-        ToolDescriptor(name: "click_at", description: "Click exact screen coordinates", schema: #"{"x": 500, "y": 300, "double": false, "right": false}"#),
+        ToolDescriptor(name: "click_at", description: "Click exact screen coordinates (x, y) OR normalized screenshot coordinates (nx, ny in 0.0..1.0 where 0,0 is top-left)", schema: #"{"x": 500, "y": 300, "nx": 0.5, "ny": 0.25, "double": false, "right": false}"#),
         ToolDescriptor(name: "type_text", description: "Type text at the current cursor", schema: #"{"text": "hello", "press_enter": false}"#),
         ToolDescriptor(name: "press_key", description: "Press a key or keyboard shortcut", schema: #"{"key": "l", "modifiers": ["cmd"]}"#),
         ToolDescriptor(name: "scroll", description: "Scroll up, down, left, or right", schema: #"{"direction": "down", "amount": 6}"#),
+        ToolDescriptor(name: "run_voice_flow", description: "Run a saved OmniCadence Voice Flow by name (optionally with trailing input)", schema: #"{"name": "File a Bug", "input": "login button clipped"}"#),
         ToolDescriptor(name: "wait", description: "Pause briefly (seconds, max 3)", schema: #"{"seconds": 0.6}"#),
     ]
 
@@ -45,6 +48,8 @@ final class NativeComputerUseDriver {
     }
 
     private var lastNodes: [String: AccessibleNode] = [:]
+    /// Quartz display frame of the most recent vision screenshot (used to map normalized `nx`/`ny` clicks).
+    var lastVisionScreenFrame: CGRect?
 
     var isAccessibilityReady: Bool {
         AXIsProcessTrusted()
@@ -81,8 +86,14 @@ final class NativeComputerUseDriver {
             if let winTitle = Self.stringAttribute(kAXTitleAttribute, of: rootElement), !winTitle.isEmpty {
                 lines.append("Focused window: \(winTitle)")
             }
+            if let winFrame = Self.elementBounds(of: rootElement) {
+                lines.append("Focused window frame: x=\(Int(winFrame.origin.x)) y=\(Int(winFrame.origin.y)) w=\(Int(winFrame.width)) h=\(Int(winFrame.height))")
+            }
         } else {
             rootElement = appElement
+        }
+        if let mainBounds = CGDisplayBounds(CGMainDisplayID()) as CGRect? {
+            lines.append("Primary display bounds: \(Int(mainBounds.width))x\(Int(mainBounds.height))")
         }
 
         var collected: [AccessibleNode] = []
@@ -130,13 +141,26 @@ final class NativeComputerUseDriver {
             return clickElement(id: elementID, label: label)
 
         case "click_at", "click":
-            let x = Self.doubleValue(arguments["x"]) ?? 0
-            let y = Self.doubleValue(arguments["y"]) ?? 0
             let isDouble = (arguments["double"] as? Bool) ?? false
             let isRight = (arguments["right"] as? Bool) ?? false
-            onVisualTarget?(CGRect(x: x - 18, y: y - 18, width: 36, height: 36), "Click")
-            postMouseClick(at: CGPoint(x: x, y: y), rightButton: isRight, clickCount: isDouble ? 2 : 1)
-            return "Clicked (\(Int(x)), \(Int(y)))"
+            let point: CGPoint
+            if let nx = Self.doubleValue(arguments["nx"]),
+               let ny = Self.doubleValue(arguments["ny"]) {
+                let frame = lastVisionScreenFrame ?? CGDisplayBounds(CGMainDisplayID())
+                let clampedX = min(max(nx, 0.0), 1.0)
+                let clampedY = min(max(ny, 0.0), 1.0)
+                point = CGPoint(
+                    x: frame.origin.x + frame.width * clampedX,
+                    y: frame.origin.y + frame.height * clampedY
+                )
+            } else {
+                let x = Self.doubleValue(arguments["x"]) ?? 0
+                let y = Self.doubleValue(arguments["y"]) ?? 0
+                point = CGPoint(x: x, y: y)
+            }
+            onVisualTarget?(CGRect(x: point.x - 18, y: point.y - 18, width: 36, height: 36), "Click")
+            postMouseClick(at: point, rightButton: isRight, clickCount: isDouble ? 2 : 1)
+            return "Clicked (\(Int(point.x)), \(Int(point.y)))"
 
         case "type_text", "type":
             let text = (arguments["text"] as? String) ?? ""
@@ -162,6 +186,15 @@ final class NativeComputerUseDriver {
             let amount = Int(Self.doubleValue(arguments["amount"]) ?? 6)
             postScroll(direction: dir, amount: max(1, min(amount, 30)))
             return "Scrolled \(dir)"
+
+        case "run_voice_flow":
+            let name = (arguments["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let input = (arguments["input"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return "Missing Voice Flow name" }
+            if let handler = onRunVoiceFlow {
+                return await handler(name, input)
+            }
+            return "Voice Flow runner not attached"
 
         case "wait":
             let seconds = min(max(Self.doubleValue(arguments["seconds"]) ?? 0.5, 0.1), 3.0)
@@ -194,7 +227,6 @@ final class NativeComputerUseDriver {
             "finder": "Finder",
             "slack": "Slack",
             "safari": "Safari",
-            "inferno": "Inferno",
             "fuego": "Fuego Desktop",
             "ember": "Ember",
         ]

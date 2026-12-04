@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use harper_core::linting::{LintGroup, LintKind, Linter};
+use harper_core::linting::{FlatConfig, LintGroup, LintKind, Linter};
 use harper_core::spell::FstDictionary;
 use harper_core::{Dialect, Document};
 use regex::Regex;
@@ -11,6 +12,15 @@ pub struct GrammarCheckRequest {
     pub text: String,
     #[serde(default)]
     pub protected_terms: Vec<String>,
+    #[serde(default)]
+    pub rule_overrides: HashMap<String, bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrammarRuleInfo {
+    pub id: String,
+    pub description: String,
+    pub default_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +43,7 @@ pub struct GrammarCheckResponse {
 
 struct HarperRuntime {
     dictionary: Arc<FstDictionary>,
+    base_config: FlatConfig,
     linter: Mutex<LintGroup>,
 }
 
@@ -48,12 +59,33 @@ static PROTECTED_TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 fn harper() -> &'static HarperRuntime {
     HARPER_RUNTIME.get_or_init(|| {
         let dictionary = FstDictionary::curated();
-        let linter = LintGroup::new_curated(dictionary.clone(), Dialect::American);
+        let mut linter = LintGroup::new_curated(dictionary.clone(), Dialect::American);
+        // Never censor the user's dictated speech by default (can still be opted into per-rule).
+        linter.config.set_rule_enabled("AvoidCurses", false);
+        let base_config = linter.config.clone();
         HarperRuntime {
             dictionary,
+            base_config,
             linter: Mutex::new(linter),
         }
     })
+}
+
+/// Returns every curated Harper grammar/style rule along with its description and default state.
+pub fn list_harper_rules() -> Vec<GrammarRuleInfo> {
+    let runtime = harper();
+    let linter = runtime.linter.lock().expect("harper linter lock poisoned");
+    let mut rules: Vec<GrammarRuleInfo> = linter
+        .all_descriptions()
+        .into_iter()
+        .map(|(id, desc)| GrammarRuleInfo {
+            id: id.to_string(),
+            description: desc.to_string(),
+            default_enabled: runtime.base_config.is_rule_enabled(id),
+        })
+        .collect();
+    rules.sort_by(|a, b| a.id.cmp(&b.id));
+    rules
 }
 
 /// Runs Harper (`harper-core`) grammar & punctuation checking on dictated text in <1-3 ms.
@@ -64,6 +96,14 @@ pub fn check_and_correct_grammar(
     text: &str,
     protected_terms: &[String],
 ) -> GrammarCheckResponse {
+    check_and_correct_grammar_with_overrides(text, protected_terms, &HashMap::new())
+}
+
+pub fn check_and_correct_grammar_with_overrides(
+    text: &str,
+    protected_terms: &[String],
+    rule_overrides: &HashMap<String, bool>,
+) -> GrammarCheckResponse {
     if text.trim().is_empty() || text.chars().count() > 8_000 {
         return GrammarCheckResponse {
             text: text.to_string(),
@@ -73,11 +113,23 @@ pub fn check_and_correct_grammar(
         };
     }
 
+    let allow_curse_censoring = rule_overrides.get("AvoidCurses").copied().unwrap_or(false);
     let runtime = harper();
     let document = Document::new_plain_english(text, &*runtime.dictionary);
     let mut lints = {
         let mut linter = runtime.linter.lock().expect("harper linter lock poisoned");
-        linter.lint(&document)
+        if !rule_overrides.is_empty() {
+            let mut active = runtime.base_config.clone();
+            for (rule_id, enabled) in rule_overrides {
+                active.set_rule_enabled(rule_id, *enabled);
+            }
+            linter.config = active;
+        }
+        let result = linter.lint(&document);
+        if !rule_overrides.is_empty() {
+            linter.config = runtime.base_config.clone();
+        }
+        result
     };
 
     if lints.is_empty() {
@@ -123,6 +175,13 @@ pub fn check_and_correct_grammar(
             if original.chars().next().is_some_and(|c| c.is_uppercase()) && start > 0 {
                 continue;
             }
+        }
+        // Only apply profanity censoring when the user explicitly opted into AvoidCurses.
+        if !allow_curse_censoring
+            && (lint.message.to_ascii_lowercase().contains("offensive language")
+                || suggestion.to_string().contains("***"))
+        {
+            continue;
         }
         // Only auto-apply safe, high-signal dictation lint categories (skip stylistic preferences).
         if !is_safe_dictation_lint_kind(lint.lint_kind) {
@@ -245,10 +304,10 @@ mod tests {
     #[test]
     fn harper_fixes_repeated_words_and_preserves_protected_terms() {
         let res = check_and_correct_grammar(
-            "I opened the the OmniSpeak app to test NeroNook.",
-            &["OmniSpeak".to_string(), "NeroNook".to_string()],
+            "I opened the the OmniCadence app to test NeroNook.",
+            &["OmniCadence".to_string(), "NeroNook".to_string()],
         );
-        assert_eq!(res.text, "I opened the OmniSpeak app to test NeroNook.");
+        assert_eq!(res.text, "I opened the OmniCadence app to test NeroNook.");
     }
 
     #[test]
@@ -257,5 +316,23 @@ mod tests {
         let res = check_and_correct_grammar(clean, &[]);
         assert_eq!(res.text, clean);
         assert_eq!(res.applied_count, 0);
+    }
+
+    #[test]
+    fn harper_never_censors_profanity_by_default_but_honors_explicit_opt_in() {
+        let text = "Oh fuck yeah, that's way better than that shit.";
+        let default_res = check_and_correct_grammar(text, &[]);
+        assert_eq!(default_res.text, text);
+        assert!(!default_res.text.contains("****"));
+
+        let mut overrides = HashMap::new();
+        overrides.insert("AvoidCurses".to_string(), true);
+        let opted_in = check_and_correct_grammar_with_overrides(text, &[], &overrides);
+        assert!(opted_in.text.contains("****"));
+
+        let rules = list_harper_rules();
+        assert!(rules.len() > 20);
+        let avoid = rules.iter().find(|r| r.id == "AvoidCurses").expect("AvoidCurses rule present");
+        assert!(!avoid.default_enabled);
     }
 }

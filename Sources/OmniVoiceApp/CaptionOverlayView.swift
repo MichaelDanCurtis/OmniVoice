@@ -44,7 +44,8 @@ struct CaptionOverlayLiveHost: View {
             appearanceMode: state.appearanceMode,
             glassOpacity: state.glassOpacity,
             phase: state.phase,
-            appearanceToken: state.appearanceToken
+            appearanceToken: state.appearanceToken,
+            isVisible: state.isVisible
         )
     }
 }
@@ -59,6 +60,7 @@ struct CaptionOverlayView: View {
     let glassOpacity: Double
     let phase: CaptionOverlayPhase
     let appearanceToken: Int
+    var isVisible: Bool = true
 
     @State private var commitStarted = false
     @State private var drawProgress: CGFloat = 1
@@ -75,7 +77,8 @@ struct CaptionOverlayView: View {
         appearanceMode: AppAppearanceMode = .system,
         glassOpacity: Double = 0.05,
         phase: CaptionOverlayPhase = .live,
-        appearanceToken: Int = 0
+        appearanceToken: Int = 0,
+        isVisible: Bool = true
     ) {
         self.text = text
         self.styleName = styleName
@@ -86,6 +89,7 @@ struct CaptionOverlayView: View {
         self.glassOpacity = glassOpacity
         self.phase = phase
         self.appearanceToken = appearanceToken
+        self.isVisible = isVisible
     }
 
     var body: some View {
@@ -143,7 +147,8 @@ struct CaptionOverlayView: View {
                         level: level,
                         accent: accent,
                         secondary: secondary,
-                        muted: mutedTextColor
+                        muted: mutedTextColor,
+                        isActive: isVisible && !commitStarted
                     )
                     .opacity(commitStarted ? 0 : (bloomReady ? 1 : 0))
                     .scaleEffect(commitStarted ? 0.72 : (bloomReady ? 1 : 0.85))
@@ -725,6 +730,7 @@ private struct WaveformPreview: View {
     let accent: Color
     let secondary: Color
     let muted: Color
+    let isActive: Bool
 
     @State private var smoothedLevel: Double = 0.06
     @State private var peakHold: Double = 0.06
@@ -737,7 +743,7 @@ private struct WaveformPreview: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isActive)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let energy = max(0.05, smoothedLevel)
 

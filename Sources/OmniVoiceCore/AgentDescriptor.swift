@@ -9,6 +9,13 @@ public enum AgentInvocation: Equatable, Sendable {
     case stdin([String])   // fixed args; prompt written to stdin
 }
 
+public enum AgentWarmTransport: String, Codable, Equatable, Sendable {
+    /// Standard JSON-RPC 2.0 Agent Client Protocol over stdio (`initialize`, `session/new`, `session/prompt`).
+    case acpStdio
+    /// Claude Code persistent bidirectional NDJSON stdio pipe (`-p --input-format stream-json --output-format stream-json`).
+    case claudeStreamJSON
+}
+
 public struct AgentDescriptor: Identifiable, Equatable, Sendable {
     public let id: String
     public let displayName: String
@@ -17,31 +24,38 @@ public struct AgentDescriptor: Identifiable, Equatable, Sendable {
     public let binaryPath: String?
     public let invocation: AgentInvocation
     public let streamFormat: AgentStreamFormat
-    /// Arguments to launch this CLI as a persistent Agent Client Protocol (ACP) stdio server
-    /// (e.g. `["acp"]` or `["--acp"]`), or `nil` if the CLI only supports one-shot runs.
+    /// Arguments to launch this CLI as a persistent warm stdio worker
+    /// (e.g. `["acp"]` / `["--acp"]` for ACP, or `["-p", "--input-format", "stream-json", ...]` for Claude),
+    /// or `nil` if the CLI only supports one-shot runs.
     public let acpArgs: [String]?
-    /// Ordered substrings/IDs preferred when selecting a low-latency model on an ACP
-    /// cleanup session via `session/set_model`.
+    /// Ordered substrings/IDs preferred when selecting a low-latency model on a warm
+    /// cleanup session (via `session/set_model` for ACP or `--model` for Claude stream-json).
     public let acpFastModelPreference: [String]
+    /// Protocol used by `ACPAgentPool` to manage persistent warm workers for this agent.
+    public let warmTransport: AgentWarmTransport?
 
     public var primaryKeyword: String {
         keywords.first ?? id.lowercased()
     }
 
+    /// True when this agent can run inside `ACPAgentPool` as a persistent warm worker
+    /// (either native JSON-RPC 2.0 ACP or Claude Code bidirectional `stream-json`).
     public var supportsACP: Bool {
-        acpArgs != nil
+        warmTransport != nil && acpArgs != nil
     }
 
     public init(id: String, displayName: String, keywords: [String],
                 binaryName: String, binaryPath: String? = nil,
                 invocation: AgentInvocation, streamFormat: AgentStreamFormat,
                 acpArgs: [String]? = nil,
-                acpFastModelPreference: [String] = []) {
+                acpFastModelPreference: [String] = [],
+                warmTransport: AgentWarmTransport? = nil) {
         self.id = id; self.displayName = displayName; self.keywords = keywords
         self.binaryName = binaryName; self.binaryPath = binaryPath
         self.invocation = invocation; self.streamFormat = streamFormat
         self.acpArgs = acpArgs
         self.acpFastModelPreference = acpFastModelPreference
+        self.warmTransport = warmTransport ?? (acpArgs != nil ? .acpStdio : nil)
     }
 
     public func withBinaryPath(_ path: String) -> AgentDescriptor {
@@ -54,7 +68,8 @@ public struct AgentDescriptor: Identifiable, Equatable, Sendable {
             invocation: invocation,
             streamFormat: streamFormat,
             acpArgs: acpArgs,
-            acpFastModelPreference: acpFastModelPreference
+            acpFastModelPreference: acpFastModelPreference,
+            warmTransport: warmTransport
         )
     }
 

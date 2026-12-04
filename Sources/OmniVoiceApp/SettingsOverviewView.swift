@@ -212,35 +212,38 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button {
                         Task { await model.restartEngine(forceExternal: true) }
                     } label: {
                         Label("Restart Engine", systemImage: "power")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button {
                         openConversationMode()
                     } label: {
                         Label("Conversation", systemImage: "bubble.left.and.text.bubble.right")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button {
                         openEditor()
                     } label: {
                         Label("Editor", systemImage: "doc.richtext")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button {
                         openAskAI()
                     } label: {
                         Label("Ask AI", systemImage: "sparkles")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Spacer()
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
             }
         }
     }
@@ -297,11 +300,9 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         Button("Open Settings") { requestAccessibilityPermission() }
-                            .controlSize(.mini)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(OmniProminentButtonStyle(tint: Color(themeColor: theme.accentColor), size: .mini))
                         Button("Reset") { resetAccessibilityPermission() }
-                            .controlSize(.mini)
-                            .buttonStyle(.bordered)
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
                     }
                 }
             }
@@ -353,15 +354,13 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                     Button("Show Caption") {
                         showTestCaption()
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button("Open History") {
                         showConversationHistory()
                         Task { await model.refreshTranscripts() }
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                 }
 
                 if model.transcripts.isEmpty {
@@ -434,8 +433,7 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                     } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
                 }
 
                 HStack(spacing: 10) {

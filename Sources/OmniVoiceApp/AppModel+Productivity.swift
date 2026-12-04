@@ -4,7 +4,7 @@ import OmniVoiceCore
 /// Dictation productivity stats, Voice Snippets, Command Mode preferences/planning,
 /// Zero-Config Translation, Highlight & Transform (Voice Edit), and debounced slider writes.
 extension AppModel {
-    private static let dictationStatsDefaultsKey = "OmniSpeak.dictationStats.v1"
+    private static let dictationStatsDefaultsKey = "OmniCadence.dictationStats.v1"
 
     static func loadDictationStats() -> DictationStatsSnapshot {
         guard let data = UserDefaults.standard.data(forKey: dictationStatsDefaultsKey),
@@ -216,11 +216,67 @@ extension AppModel {
         return nil
     }
 
-    func planCommandModeTools(systemPrompt: String, userPrompt: String) async -> String? {
+    /// Effective AI route backing Command Mode's multi-step desktop tool planner.
+    var effectiveCommandModeAIRoute: UnifiedAIRoute {
+        if preferences.nextGenVoice.perTaskAIRoutingEnabled,
+           let override = preferences.nextGenVoice.commandModeAIRouteOverride {
+            return override
+        }
+        return preferences.defaultAIRoute
+    }
+
+    var resolvedCommandModePlannerLabel: String {
+        if preferences.serviceMode.enabled {
+            return "Service Mode (\(serviceModeStatusSummary))"
+        }
+        return concreteAIRouteLabel(resolvedUnifiedAIRoute(override: effectiveCommandModeAIRoute))
+    }
+
+    /// True when Command Mode would currently fall back to on-device Local MLX instead of a cloud/CLI planner.
+    var isCommandModePlannerUsingLocalMLX: Bool {
+        guard !preferences.serviceMode.enabled else { return false }
+        let resolved = resolvedUnifiedAIRoute(override: effectiveCommandModeAIRoute)
+        return resolved == .localMLX || resolved == .auto
+    }
+
+    /// Best available fast cloud/CLI planner for Command Mode (prefers configured API/OAuth providers,
+    /// then installed ACP/CLI agents like Gemini, Antigravity, Claude, or Codex).
+    var recommendedCommandModeFastRoute: UnifiedAIRoute? {
+        if let configured = configuredTextLLMConfiguration() {
+            return .textLLM(provider: configured.provider)
+        }
+        let preferredOrder = ["gemini", "antigravity", "claude", "codex", "copilot", "opencode"]
+        for id in preferredOrder {
+            if discoveredAgents.contains(where: { $0.id == id }) {
+                return .agent(agentID: id)
+            }
+        }
+        if let first = discoveredAgents.first {
+            return .agent(agentID: first.id)
+        }
+        return nil
+    }
+
+    func applyRecommendedCommandModePlanner() {
+        guard let route = recommendedCommandModeFastRoute else { return }
+        if !preferences.nextGenVoice.perTaskAIRoutingEnabled {
+            preferences.nextGenVoice.perTaskAIRoutingEnabled = true
+        }
+        preferences.nextGenVoice.commandModeAIRouteOverride = route
+        _ = persistPreferences()
+        statusText = "Command Mode planner → \(concreteAIRouteLabel(route))"
+    }
+
+    func planCommandModeTools(
+        systemPrompt: String,
+        userPrompt: String,
+        attachments: [AIChatAttachment] = []
+    ) async -> String? {
         if preferences.serviceMode.enabled,
            let servicePlan = await runServiceModeLLM(
                systemPrompt: systemPrompt,
                userPrompt: userPrompt,
+               attachments: attachments,
                sanitize: false,
                agentTimeoutSeconds: 18
            ) {
@@ -229,6 +285,8 @@ extension AppModel {
         if let unified = await runUnifiedAIPrompt(
             systemPrompt: systemPrompt,
             userPrompt: userPrompt,
+            attachments: attachments,
+            routeOverride: effectiveCommandModeAIRoute,
             agentTimeoutSeconds: 18,
             sanitize: false
         ) {

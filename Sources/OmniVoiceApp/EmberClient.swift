@@ -3,23 +3,35 @@ import Foundation
 import OmniVoiceCore
 
 struct EmberInfernoEnvironmentStatus: Equatable, Sendable {
-    var infernoBinaryPath: String?
-    var infernoAppPath: String?
     var fuegoDesktopAppPath: String?
     var emberAppPath: String?
     var emberEngineTokenPath: String?
     var fuegoRuntimeDetected: Bool = false
 
-    var isInfernoAvailable: Bool {
-        infernoBinaryPath != nil || infernoAppPath != nil
-    }
+    // Live auto-discovery telemetry from local Ember Engine (`discovery.json` / `:8780`)
+    var localEngineURL: String = EmberClient.defaultLocalEngineBaseURL
+    var localEngineRunning: Bool = false
+    var localEngineVersion: String?
+    var cloudConnected: Bool = false
+    var discoveredCloudURL: String?
+    var executionMode: String?
+    var connectedSurfaceLabels: [String] = []
+    var omniVoiceLinked: Bool = false
+    var discoverySource: String = "Default"
 
     var isLocalEmberEngineAvailable: Bool {
-        emberAppPath != nil || emberEngineTokenPath != nil
+        localEngineRunning || emberAppPath != nil || emberEngineTokenPath != nil
     }
 
     var isEmberOrFuegoDetectedLocally: Bool {
-        emberAppPath != nil || emberEngineTokenPath != nil || fuegoDesktopAppPath != nil || fuegoRuntimeDetected
+        localEngineRunning || emberAppPath != nil || emberEngineTokenPath != nil || fuegoDesktopAppPath != nil || fuegoRuntimeDetected
+    }
+
+    var discoveredCloudHost: String? {
+        guard let raw = discoveredCloudURL, let host = URL(string: raw)?.host, !host.isEmpty else {
+            return nil
+        }
+        return host
     }
 }
 
@@ -37,53 +49,114 @@ enum EmberClientError: LocalizedError {
     case httpError(Int, String)
     case turnFailed(String)
     case timedOut
-    case infernoUnavailable
 
     var errorDescription: String? {
         switch self {
         case .notConfigured:
-            "Configure Ember Server URL, Company ID, and Agent ID in Settings → AI → Ember & Inferno."
+            "Install Ember.app for zero-config auto-discovery, or enter a remote Ember Server URL, Company ID, and Agent ID in Settings → AI → Ember Integration."
         case .invalidEndpoint:
-            "Invalid Ember server URL. Check Settings → AI → Ember & Inferno."
+            "Invalid Ember server URL. Check Settings → AI → Ember Integration."
         case .httpError(let code, let detail):
             code == 401 || code == 403
-                ? "Ember authentication failed (HTTP \(code)). Add a valid Fuego API or session token in Settings → AI."
+                ? "Ember authentication failed (HTTP \(code)). Add a valid Ember/Fuego API or session token in Settings → AI → Ember Integration."
                 : "Ember returned HTTP \(code): \(detail)"
         case .turnFailed(let detail):
             "Ember turn failed: \(detail)"
         case .timedOut:
-            "Ember did not reply within 90 seconds. Check Fuego Desktop or your Ember server."
-        case .infernoUnavailable:
-            "Inferno CLI was not found on this Mac. Install Inferno or check ~/.local/bin/inferno."
+            "Ember did not reply within 90 seconds. Check Ember.app or your remote Ember server."
         }
     }
 }
 
-/// Async client for delegating Ask AI requests to Ember (Fuego Conversation API)
-/// and running agent sessions via the local Inferno (`orca`) CLI.
+/// Async client & zero-config auto-discovery for Ember (local `ember-engine`, `discovery.json`,
+/// Bonjour `_ember._tcp.`, and optional remote Fuego Cloud).
 enum EmberClient {
     static let standaloneBundleIdentifier = "com.ember.standalone"
-    static let localEngineBaseURL = "http://127.0.0.1:8780"
+    static let standaloneExpandNotification = Notification.Name("com.ember.standalone.expand")
+    static let defaultLocalEngineBaseURL = "http://127.0.0.1:8780"
+    static let bonjourServiceType = "_ember._tcp."
 
+    private final class DiscoveredEndpointCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bonjourURL: String?
+
+        func get() -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return bonjourURL
+        }
+
+        func set(_ url: String?) {
+            lock.lock()
+            bonjourURL = url
+            lock.unlock()
+        }
+    }
+
+    private static let bonjourCache = DiscoveredEndpointCache()
+
+    static func postStandaloneEmberExpandSignal() {
+        DistributedNotificationCenter.default().postNotificationName(
+            standaloneExpandNotification,
+            object: nil,
+            userInfo: ["source": "omnicadence"],
+            deliverImmediately: true
+        )
+    }
+
+    /// Resolves local Ember endpoint & token path via the standard auto-discovery cascade:
+    /// 1. `EMBER_ENGINE_URL` / `EMBER_ENGINE_TOKEN` env overrides
+    /// 2. Standard discovery manifest (`~/Library/Application Support/Ember/discovery.json` or `~/.ember/discovery.json`)
+    /// 3. Default local Ember Engine loopback endpoint (`http://127.0.0.1:8780`) + `engine-token`
+    static func resolveDiscoveryDescriptor() -> (engineURL: String, tokenPath: String, source: String) {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let defaultTokenPath = "\(home)/Library/Application Support/Ember/engine-token"
+
+        if let envURL = ProcessInfo.processInfo.environment["EMBER_ENGINE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envURL.isEmpty {
+            let trimmed = envURL.hasSuffix("/") ? String(envURL.dropLast()) : envURL
+            let tokenPath = ProcessInfo.processInfo.environment["EMBER_ENGINE_TOKEN_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed, (tokenPath?.isEmpty == false ? tokenPath! : defaultTokenPath), "Environment")
+        }
+
+        let manifestCandidates = [
+            "\(home)/Library/Application Support/Ember/discovery.json",
+            "\(home)/.ember/discovery.json",
+        ]
+        for path in manifestCandidates where fm.fileExists(atPath: path) {
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let rawURL = (json["engineUrl"] as? String)
+                    ?? (json["engine_url"] as? String)
+                    ?? (json["url"] as? String)
+                if let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let normalized = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+                    let tokenPath = (json["tokenPath"] as? String)
+                        ?? (json["token_path"] as? String)
+                        ?? defaultTokenPath
+                    return (normalized, tokenPath, "Discovery Manifest")
+                }
+            }
+        }
+
+        if let cachedBonjour = bonjourCache.get() {
+            return (cachedBonjour, defaultTokenPath, "Bonjour (_ember._tcp)")
+        }
+
+        return (defaultLocalEngineBaseURL, defaultTokenPath, "Local Loopback (:8780)")
+    }
+
+    static var localEngineBaseURL: String {
+        resolveDiscoveryDescriptor().engineURL
+    }
+
+    /// Fast synchronous filesystem + LaunchServices detection (used for quick UI checks).
     static func detectLocalInstallations() -> EmberInfernoEnvironmentStatus {
         let fm = FileManager.default
         let home = NSHomeDirectory()
-
-        let infernoBinaryCandidates = [
-            "\(home)/.local/bin/inferno",
-            "/usr/local/bin/inferno",
-            "/opt/homebrew/bin/inferno",
-        ]
-        let infernoBinary = infernoBinaryCandidates.first(where: { fm.isExecutableFile(atPath: $0) })
-            ?? AgentRegistry.defaultBuiltIns
-                .first(where: { $0.id == "inferno" })
-                .flatMap { ExecutableResolver.resolve($0) }
-
-        let infernoAppCandidates = [
-            "\(home)/Applications/Inferno.app",
-            "/Applications/Inferno.app",
-        ]
-        let infernoApp = infernoAppCandidates.first(where: { fm.fileExists(atPath: $0) })
+        let descriptor = resolveDiscoveryDescriptor()
 
         let fuegoAppCandidates = [
             "\(home)/Applications/Fuego Desktop.app",
@@ -98,25 +171,105 @@ enum EmberClient {
         let emberApp = emberAppCandidates.first(where: { fm.fileExists(atPath: $0) })
             ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: standaloneBundleIdentifier)?.path
 
-        let engineTokenCandidate = "\(home)/Library/Application Support/Ember/engine-token"
-        let engineTokenPath = fm.fileExists(atPath: engineTokenCandidate) ? engineTokenCandidate : nil
-
+        let engineTokenPath = fm.fileExists(atPath: descriptor.tokenPath) ? descriptor.tokenPath : nil
         let fuegoSupportDir = "\(home)/Library/Application Support/Fuego"
         let fuegoRuntime = fm.fileExists(atPath: fuegoSupportDir)
 
+        var discoveredCloudURL: String?
+        let cloudConfigPath = "\(home)/Library/Application Support/Ember/fuego-cloud.json"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: cloudConfigPath)),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let raw = (json["serverUrl"] as? String) ?? (json["server_url"] as? String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                discoveredCloudURL = trimmed
+            }
+        }
+
         return EmberInfernoEnvironmentStatus(
-            infernoBinaryPath: infernoBinary,
-            infernoAppPath: infernoApp,
             fuegoDesktopAppPath: fuegoApp,
             emberAppPath: emberApp,
             emberEngineTokenPath: engineTokenPath,
-            fuegoRuntimeDetected: fuegoRuntime
+            fuegoRuntimeDetected: fuegoRuntime,
+            localEngineURL: descriptor.engineURL,
+            discoveredCloudURL: discoveredCloudURL,
+            discoverySource: descriptor.source
         )
     }
 
+    /// Full async Ember auto-discovery: combines filesystem/manifest detection with live
+    /// `/health` and authenticated `/api/ember/status` probes against local `ember-engine`,
+    /// falling back to Bonjour mDNS (`_ember._tcp.`) if loopback is not running.
+    static func discoverEnvironment() async -> EmberInfernoEnvironmentStatus {
+        var status = detectLocalInstallations()
+
+        // Probe resolved local/manifest endpoint first
+        if let probed = await probeHealth(baseURL: status.localEngineURL) {
+            status.localEngineRunning = true
+            status.localEngineVersion = probed.version
+        } else {
+            // Clear stale Bonjour cache and try live Bonjour `_ember._tcp.` discovery
+            bonjourCache.set(nil)
+            if let bonjour = await EmberBonjourScanner.discoverFirst(serviceType: bonjourServiceType, timeoutSeconds: 1.2),
+               let probed = await probeHealth(baseURL: bonjour.baseURL) {
+                bonjourCache.set(bonjour.baseURL)
+                status.localEngineURL = bonjour.baseURL
+                status.discoverySource = "Bonjour (\(bonjour.serviceName))"
+                status.localEngineRunning = true
+                status.localEngineVersion = probed.version
+            }
+        }
+
+        let baseURL = status.localEngineURL
+        if status.localEngineRunning,
+           let token = readLocalEngineToken(),
+           let statusURL = URL(string: "\(baseURL)/api/ember/status"),
+           let (data, http) = try? await performLocalEngineRequest(
+               url: statusURL,
+               method: "GET",
+               body: nil,
+               engineToken: token,
+               timeoutSeconds: 1.5
+           ),
+           (200...299).contains(http.statusCode),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            status.cloudConnected = (root["cloudConnected"] as? Bool) == true
+            if let serverURL = (root["serverUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !serverURL.isEmpty {
+                status.discoveredCloudURL = serverURL
+            }
+            status.executionMode = root["executionMode"] as? String
+            status.omniVoiceLinked = (root["omniVoiceRunning"] as? Bool) == true
+            if let surfaces = root["surfaces"] as? [[String: Any]] {
+                status.connectedSurfaceLabels = surfaces.compactMap {
+                    ($0["label"] as? String) ?? ($0["id"] as? String)
+                }
+            }
+        }
+
+        return status
+    }
+
+    private static func probeHealth(baseURL: String) async -> (version: String?, activeSurfaces: Int?)? {
+        guard let healthURL = URL(string: "\(baseURL)/health") else { return nil }
+        var request = URLRequest(url: healthURL)
+        request.timeoutInterval = 1.0
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        return (json["version"] as? String, json["activeSurfaces"] as? Int)
+    }
+
     static func readLocalEngineToken() -> String? {
-        let tokenURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Ember/engine-token")
+        if let envToken = ProcessInfo.processInfo.environment["EMBER_ENGINE_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            return envToken
+        }
+        let descriptor = resolveDiscoveryDescriptor()
+        let tokenURL = URL(fileURLWithPath: descriptor.tokenPath)
         guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
@@ -152,13 +305,17 @@ enum EmberClient {
         let openConfig = NSWorkspace.OpenConfiguration()
         openConfig.activates = true
 
-        // 1. Focus already-running standalone Ember.app (bringing it forward across Spaces)
+        // 1. Focus already-running standalone Ember.app (bringing it forward across Spaces
+        //    and expanding out of docked notch-pill mode into focused chat input)
         if let running = NSWorkspace.shared.runningApplications.first(where: {
             $0.bundleIdentifier == standaloneBundleIdentifier
                 || ($0.activationPolicy == .regular && ($0.localizedName ?? "").lowercased() == "ember")
         }) {
+            postStandaloneEmberExpandSignal()
             running.activate(options: [.activateAllWindows])
-            if let bundleURL = running.bundleURL ?? env.emberAppPath.map({ URL(fileURLWithPath: $0) }) {
+            if let openURL = URL(string: "ember://open") {
+                NSWorkspace.shared.open(openURL)
+            } else if let bundleURL = running.bundleURL ?? env.emberAppPath.map({ URL(fileURLWithPath: $0) }) {
                 _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: openConfig)
             }
             return .focusedStandaloneEmber
@@ -168,6 +325,7 @@ enum EmberClient {
         if let appPath = env.emberAppPath {
             let url = URL(fileURLWithPath: appPath)
             _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: openConfig)
+            postStandaloneEmberExpandSignal()
             return .launchedStandaloneEmber
         }
 
@@ -328,63 +486,6 @@ enum EmberClient {
         throw EmberClientError.timedOut
     }
 
-    // MARK: - Local Inferno CLI Integration
-
-    static func fetchInfernoInstalledAgents(binaryPath: String) async -> [InfernoInstalledAgent] {
-        guard FileManager.default.isExecutableFile(atPath: binaryPath) else { return [] }
-        do {
-            let data = try await runCLI(binaryPath: binaryPath, arguments: ["agent", "installed", "--json"], timeoutSeconds: 8)
-            return InfernoCLIParser.parseInstalledAgents(from: data)
-        } catch {
-            return []
-        }
-    }
-
-    /// Launches a prompt via local `inferno agent launch --agent <agentID> --prompt <prompt> --json`
-    /// and polls `inferno agent read <sessionId> --json` until the agent responds (or returns launch receipt).
-    static func runInfernoPrompt(
-        binaryPath: String,
-        agentID: String,
-        prompt: String,
-        onStatus: (@Sendable (String) -> Void)? = nil
-    ) async throws -> String {
-        guard FileManager.default.isExecutableFile(atPath: binaryPath) else {
-            throw EmberClientError.infernoUnavailable
-        }
-        onStatus?("Launching Inferno (\(agentID))…")
-        let launchData = try await runCLI(
-            binaryPath: binaryPath,
-            arguments: ["agent", "launch", "--agent", agentID, "--prompt", prompt, "--json"],
-            timeoutSeconds: 20
-        )
-        let receipt = InfernoCLIParser.parseLaunchReceipt(from: launchData)
-        guard let sessionID = receipt?.sessionID, !sessionID.isEmpty else {
-            if let immediate = InfernoCLIParser.parseReadOutput(from: launchData) {
-                return immediate
-            }
-            let detail = receipt?.detail ?? String(data: launchData, encoding: .utf8) ?? "Session launched in Inferno."
-            return detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        onStatus?("Waiting for Inferno (\(agentID))…")
-        let deadline = Date().addingTimeInterval(60)
-        while Date() < deadline {
-            try Task.checkCancellation()
-            try await Task.sleep(for: .milliseconds(1_200))
-            try Task.checkCancellation()
-
-            if let readData = try? await runCLI(
-                binaryPath: binaryPath,
-                arguments: ["agent", "read", sessionID, "--json"],
-                timeoutSeconds: 10
-            ), let reply = InfernoCLIParser.parseReadOutput(from: readData) {
-                return reply
-            }
-        }
-
-        return "Inferno session \(sessionID) is running in Inferno. Switch to Inferno to continue."
-    }
-
     // MARK: - Local Ember Engine (:8780)
 
     static func sendToLocalEngine(
@@ -414,6 +515,9 @@ enum EmberClient {
             throw EmberClientError.httpError(http.statusCode, preview)
         }
         if let err = EmberResponseParser.parseError(from: data) {
+            if err.lowercased().contains("error sending request for url") {
+                throw EmberClientError.turnFailed("Local ember-engine timed out or failed contacting its Ember server (\(err)). EmberEngine's HTTP client currently uses a 6-second timeout on chat requests.")
+            }
             throw EmberClientError.turnFailed(err)
         }
         if let reply = EmberResponseParser.parseImmediateReply(from: data) {
@@ -481,38 +585,74 @@ enum EmberClient {
         }
         return (data, http)
     }
+}
 
-    private static func runCLI(binaryPath: String, arguments: [String], timeoutSeconds: Double) async throws -> Data {
-        try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: binaryPath)
-            process.arguments = arguments
-            var env = ProcessInfo.processInfo.environment
-            let home = NSHomeDirectory()
-            let extra = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            env["PATH"] = env["PATH"].map { "\($0):\(extra)" } ?? extra
-            process.environment = env
+/// Lightweight Bonjour mDNS scanner for `_ember._tcp.` services on local/LAN networks.
+private final class EmberBonjourScanner: NSObject, NetServiceBrowserDelegate, NetServiceDelegate, @unchecked Sendable {
+    struct Match: Sendable {
+        let baseURL: String
+        let serviceName: String
+    }
 
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
+    private let browser = NetServiceBrowser()
+    private var pendingServices: [NetService] = []
+    private var continuation: CheckedContinuation<Match?, Never>?
+    private var finished = false
+    private var timeoutWorkItem: DispatchWorkItem?
 
-            try process.run()
-            let deadline = Date().addingTimeInterval(timeoutSeconds)
-            while process.isRunning && Date() < deadline {
-                try await Task.sleep(for: .milliseconds(50))
+    static func discoverFirst(serviceType: String, timeoutSeconds: Double = 1.2) async -> Match? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.main.async {
+                let scanner = EmberBonjourScanner()
+                scanner.start(serviceType: serviceType, timeoutSeconds: timeoutSeconds, continuation: cont)
             }
-            if process.isRunning {
-                process.terminate()
-                throw EmberClientError.timedOut
-            }
-            let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-            if process.terminationStatus != 0 && outData.isEmpty {
-                let errText = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "exit \(process.terminationStatus)"
-                throw EmberClientError.turnFailed(errText.trimmingCharacters(in: .whitespacesAndNewlines))
-            }
-            return outData
-        }.value
+        }
+    }
+
+    private func start(serviceType: String, timeoutSeconds: Double, continuation: CheckedContinuation<Match?, Never>) {
+        self.continuation = continuation
+        browser.delegate = self
+        browser.searchForServices(ofType: serviceType, inDomain: "local.")
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.finish(with: nil)
+        }
+        timeoutWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: work)
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        guard !finished else { return }
+        pendingServices.append(service)
+        service.delegate = self
+        service.resolve(withTimeout: 1.0)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard !finished else { return }
+        let rawHost = sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        guard !rawHost.isEmpty, sender.port > 0 else { return }
+        finish(with: Match(baseURL: "http://\(rawHost):\(sender.port)", serviceName: sender.name))
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+        finish(with: nil)
+    }
+
+    private func finish(with match: Match?) {
+        guard !finished else { return }
+        finished = true
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        browser.stop()
+        browser.delegate = nil
+        for service in pendingServices {
+            service.stop()
+            service.delegate = nil
+        }
+        pendingServices.removeAll()
+        let cont = continuation
+        continuation = nil
+        cont?.resume(returning: match)
     }
 }

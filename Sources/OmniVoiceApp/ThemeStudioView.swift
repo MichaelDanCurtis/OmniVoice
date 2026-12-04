@@ -304,6 +304,58 @@ struct ThemeStudioView: View {
                     }
                 }
 
+                if model.preferences.commitAnimationMode != .none {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text("Trail Size")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Text("\(Int((model.preferences.nextGenVoice.commitTrailSize * 100).rounded()))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { model.preferences.nextGenVoice.commitTrailSize },
+                                        set: { model.setCommitTrailSize($0) }
+                                    ),
+                                    in: 0.4...1.8,
+                                    step: 0.05
+                                )
+                            }
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text("Trail Speed")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Text(String(format: "%.1f×", model.preferences.nextGenVoice.commitTrailSpeed))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { model.preferences.nextGenVoice.commitTrailSpeed },
+                                        set: { model.setCommitTrailSpeed($0) }
+                                    ),
+                                    in: 0.5...2.5,
+                                    step: 0.1
+                                )
+                            }
+
+                            Button("Preview") {
+                                model.onPreviewCommitTrail?()
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(10)
+                    .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+                }
+
                 Divider().opacity(0.35)
 
                 VStack(alignment: .leading, spacing: 6) {

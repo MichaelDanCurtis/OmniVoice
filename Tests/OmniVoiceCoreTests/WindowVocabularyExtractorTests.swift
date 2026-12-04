@@ -7,14 +7,14 @@ final class WindowVocabularyExtractorTests: XCTestCase {
         let texts = [
             "Google Chrome",
             "NeroNook — Dashboard | Settings · Inbox",
-            "Working on OmniSpeak and FuegoDev inside CoreMLPunctuationService.swift with SwiftUI on macOS and iPhone. Using OmniVault, Parakeet, and Sortformer for Untitled Document Window Search in Safari and Finder from Apple and Google.",
+            "Working on OmniCadence and FuegoDev inside CoreMLPunctuationService.swift with SwiftUI on macOS and iPhone. Using OmniVault, Parakeet, and Sortformer for Untitled Document Window Search in Safari and Finder from Apple and Google.",
         ]
 
         let extracted = WindowVocabularyExtractor.extractTerms(from: texts)
         let extractedSet = Set(extracted)
 
         // Brand / CamelCase / PascalCase / distinctive proper nouns must be extracted
-        for expected in ["NeroNook", "OmniSpeak", "FuegoDev", "CoreMLPunctuationService", "SwiftUI", "macOS", "iPhone", "OmniVault", "Parakeet", "Sortformer"] {
+        for expected in ["NeroNook", "OmniCadence", "FuegoDev", "CoreMLPunctuationService", "SwiftUI", "macOS", "iPhone", "OmniVault", "Parakeet", "Sortformer"] {
             XCTAssertTrue(extractedSet.contains(expected), "Expected '\(expected)' in \(extracted)")
         }
 
@@ -25,7 +25,7 @@ final class WindowVocabularyExtractorTests: XCTestCase {
     }
 
     func testDeduplicatesCaseInsensitivelyAndCapsAtFortyTerms() {
-        var chunks: [String] = ["NeroNook neronook NERONOOK OmniSpeak omnispeak"]
+        var chunks: [String] = ["NeroNook neronook NERONOOK OmniCadence omnicadence"]
         for idx in 1...60 {
             chunks.append("CustomBrand\(idx)Service")
         }
@@ -36,16 +36,16 @@ final class WindowVocabularyExtractorTests: XCTestCase {
         let lowercased = extracted.map { $0.lowercased() }
         XCTAssertEqual(lowercased.count, Set(lowercased).count, "Extracted terms must be deduplicated case-insensitively")
         XCTAssertTrue(extracted.contains("NeroNook"))
-        XCTAssertTrue(extracted.contains("OmniSpeak"))
+        XCTAssertTrue(extracted.contains("OmniCadence"))
     }
 
     func testEphemeralWindowTermsSpellMisheardBrandOnFirstTry() {
         let ephemeralTerms = WindowVocabularyExtractor.extractTerms(from: [
             "NeroNook — Workspace",
-            "Building OmniSpeak and FuegoDev integrations.",
+            "Building OmniCadence and FuegoDev integrations.",
         ])
         XCTAssertTrue(ephemeralTerms.contains("NeroNook"))
-        XCTAssertTrue(ephemeralTerms.contains("OmniSpeak"))
+        XCTAssertTrue(ephemeralTerms.contains("OmniCadence"))
         XCTAssertTrue(ephemeralTerms.contains("FuegoDev"))
 
         // Zero prior learned entries: ephemeral active-window vocabulary alone fixes first-try ASR mishearings
@@ -60,11 +60,11 @@ final class WindowVocabularyExtractorTests: XCTestCase {
 
         XCTAssertEqual(
             DictionaryMatcher.apply(
-                to: "Ship omni speak with fuego dev today.",
+                to: "Ship omni cadence with fuego dev today.",
                 dictionaryTerms: ephemeralTerms,
                 dictionaryEntries: []
             ),
-            "Ship OmniSpeak with FuegoDev today."
+            "Ship OmniCadence with FuegoDev today."
         )
 
         // Normal English words remain untouched

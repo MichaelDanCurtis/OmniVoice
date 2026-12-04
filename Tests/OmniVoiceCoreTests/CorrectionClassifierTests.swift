@@ -121,4 +121,31 @@ final class CorrectionClassifierTests: XCTestCase {
             "Read a new book near the nook."
         )
     }
+
+    func testURLsSearchQueriesAndAddressBarDomainsAreNeverAutoLearned() {
+        let beforeSearch = "Omni speak"
+        let afterSearch = "google.com/search?q=omnispoke&sca_esv=2988de7988bf50d5&oq=omnispoke"
+        XCTAssertNil(
+            CorrectionClassifier.classify(
+                before: beforeSearch,
+                after: afterSearch,
+                insertedRange: range(of: beforeSearch, in: beforeSearch)
+            )
+        )
+
+        let beforeDomain = "OmniVoice"
+        let afterDomain = "omnivoice.app"
+        XCTAssertNil(
+            CorrectionClassifier.classify(
+                before: beforeDomain,
+                after: afterDomain,
+                insertedRange: range(of: beforeDomain, in: beforeDomain)
+            )
+        )
+
+        XCTAssertTrue(CorrectionClassifier.looksLikeURLOrDomain("https://omnicadence.app/docs"))
+        XCTAssertTrue(CorrectionClassifier.looksLikeURLOrDomain("user@omnicadence.app"))
+        XCTAssertFalse(CorrectionClassifier.looksLikeURLOrDomain("OmniCadence"))
+        XCTAssertTrue(CorrectionClassifier.isLikelyVocabulary("OmniCadence"))
+    }
 }

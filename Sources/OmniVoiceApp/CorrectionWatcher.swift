@@ -2,7 +2,7 @@ import ApplicationServices
 import AppKit
 import OmniVoiceCore
 
-/// After OmniSpeak inserts dictated text, watches that field via Accessibility for the user
+/// After OmniCadence inserts dictated text, watches that field via Accessibility for the user
 /// manually correcting a misheard word (e.g. "Neuron" -> "NeroNook") and automatically adds
 /// it to the Personal Dictionary via `onLearn` (or refines an in-session learn via `onRefine`).
 ///
@@ -231,6 +231,8 @@ final class CorrectionWatcher {
         currentReceipt.baseline = settledText
         currentReceipt.insertedRange = newLower..<newUpper
         currentReceipt.lastNonEmptyEditedText = nil
+        // Step back down from 100 ms fast-poll once an edit settles.
+        setPollInterval(0.35, fast: false)
     }
 
     private func flushPendingEditAndStop() {
@@ -250,7 +252,6 @@ final class CorrectionWatcher {
         guard AXObserverCreate(pid, callback, &created) == .success, let observer = created else { return }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         _ = AXObserverAddNotification(observer, element, kAXValueChangedNotification as CFString, refcon)
-        _ = AXObserverAddNotification(observer, element, kAXSelectedTextChangedNotification as CFString, refcon)
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
         self.observer = observer
         self.observedElement = element
@@ -321,13 +322,16 @@ final class CorrectionWatcher {
         }
 
         // 3. ContentEditable child AXStaticText aggregation (Claude, Antigravity, Slack, Notion, Teams)
+        // Bounded to 80 total AX nodes visited so huge Electron DOM trees can never stall @MainActor.
         var childrenRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
            let children = childrenRef as? [AXUIElement], !children.isEmpty, children.count <= 40
         {
             var fragments: [String] = []
+            var visitedNodes = 0
             for child in children {
-                if let fragment = collectStaticText(from: child, depth: 0), !fragment.isEmpty {
+                guard visitedNodes < 80 else { break }
+                if let fragment = collectStaticText(from: child, depth: 0, visitedNodes: &visitedNodes), !fragment.isEmpty {
                     fragments.append(fragment)
                 }
             }
@@ -342,8 +346,9 @@ final class CorrectionWatcher {
         return nil
     }
 
-    private static func collectStaticText(from element: AXUIElement, depth: Int) -> String? {
-        guard depth <= 2 else { return nil }
+    private static func collectStaticText(from element: AXUIElement, depth: Int, visitedNodes: inout Int) -> String? {
+        guard depth <= 2, visitedNodes < 80 else { return nil }
+        visitedNodes += 1
         var roleRef: CFTypeRef?
         _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef)
         let role = roleRef as? String ?? ""
@@ -361,7 +366,13 @@ final class CorrectionWatcher {
               let children = childrenRef as? [AXUIElement], !children.isEmpty, children.count <= 30 else {
             return nil
         }
-        let nested = children.compactMap { collectStaticText(from: $0, depth: depth + 1) }.filter { !$0.isEmpty }
+        var nested: [String] = []
+        for child in children {
+            guard visitedNodes < 80 else { break }
+            if let text = collectStaticText(from: child, depth: depth + 1, visitedNodes: &visitedNodes), !text.isEmpty {
+                nested.append(text)
+            }
+        }
         return nested.isEmpty ? nil : nested.joined(separator: " ")
     }
 

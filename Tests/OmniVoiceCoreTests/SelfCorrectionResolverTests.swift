@@ -91,6 +91,51 @@ final class SelfCorrectionResolverTests: XCTestCase {
         XCTAssertTrue(result.needsLLMEscalation)
     }
 
+    func testNaturalOhNoSorryAndConversationalRepairs() {
+        let userExample = SelfCorrectionResolver.resolve(
+            "Hey, let's go to the house. Oh no, sorry, the other house"
+        )
+        XCTAssertEqual(userExample.text, "Hey, let's go to the other house.")
+        XCTAssertEqual(userExample.kind, .anchorSplice)
+        XCTAssertFalse(userExample.needsLLMEscalation)
+
+        let rawUnpunctuated = SelfCorrectionResolver.resolve(
+            "Hey let's go to the house oh no sorry the other house"
+        )
+        XCTAssertEqual(rawUnpunctuated.text, "Hey let's go to the other house")
+        XCTAssertEqual(rawUnpunctuated.kind, .anchorSplice)
+
+        let noSorry = SelfCorrectionResolver.resolve(
+            "Hey, let's go to the house, no, sorry, another house."
+        )
+        XCTAssertEqual(noSorry.text, "Hey, let's go to another house.")
+        XCTAssertEqual(noSorry.kind, .anchorSplice)
+
+        let expandedNounPhrase = SelfCorrectionResolver.resolve(
+            "Let's go to the house. Oh wait, the big blue house."
+        )
+        XCTAssertEqual(expandedNounPhrase.text, "Let's go to the big blue house.")
+        XCTAssertEqual(expandedNounPhrase.kind, .anchorSplice)
+
+        let colorSwap = SelfCorrectionResolver.resolve(
+            "Use the red button. Oh no, sorry, blue."
+        )
+        XCTAssertEqual(colorSwap.text, "Use the blue button.")
+        XCTAssertEqual(colorSwap.kind, .typedSlotSwap)
+
+        let properNounSwap = SelfCorrectionResolver.resolve(
+            "Send it to Bob. Oh no, sorry, Alice."
+        )
+        XCTAssertEqual(properNounSwap.text, "Send it to Alice.")
+        XCTAssertEqual(properNounSwap.kind, .typedSlotSwap)
+
+        let toggleSwap = SelfCorrectionResolver.resolve(
+            "We should enable dark mode. My bad, disable."
+        )
+        XCTAssertEqual(toggleSwap.text, "We should disable dark mode.")
+        XCTAssertEqual(toggleSwap.kind, .typedSlotSwap)
+    }
+
     func testNormalProseDoesNotFalselyTriggerSelfCorrection() {
         let samples = [
             "I mean it works great.",
@@ -98,6 +143,8 @@ final class SelfCorrectionResolverTests: XCTestCase {
             "I'm sorry about the delay.",
             "Please wait for the build to finish.",
             "There is no correction needed here.",
+            "We saw a movie. Oh no, it was raining.",
+            "We are ready. Wait, did you lock the door?",
         ]
         for sample in samples {
             let result = SelfCorrectionResolver.resolve(sample)
@@ -105,5 +152,24 @@ final class SelfCorrectionResolverTests: XCTestCase {
             XCTAssertEqual(result.kind, .none, "Unexpected cue match for: \(sample)")
             XCTAssertFalse(result.needsLLMEscalation, "Unexpected LLM escalation for: \(sample)")
         }
+    }
+
+    func testResolvesWaitAndSubjectAnchorSelfCorrections() {
+        let lambToCow = SelfCorrectionResolver.resolve(
+            "I had a little lamb. Wait, I had a little cow."
+        )
+        XCTAssertEqual(lambToCow.text, "I had a little cow.")
+        XCTAssertEqual(lambToCow.kind, .anchorSplice)
+
+        let barryWait = SelfCorrectionResolver.resolve(
+            "Barry married a flu Harry. Wait, Barry had a blueberry."
+        )
+        XCTAssertEqual(barryWait.text, "Barry had a blueberry.")
+        XCTAssertEqual(barryWait.kind, .anchorSplice)
+
+        let barryNoWait = SelfCorrectionResolver.resolve(
+            "Barry married a flu Harry, no wait, Barry had a blueberry."
+        )
+        XCTAssertEqual(barryNoWait.text, "Barry had a blueberry.")
     }
 }

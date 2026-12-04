@@ -42,6 +42,17 @@ extension AppAppearanceMode {
             .light
         }
     }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system:
+            nil
+        case .dark:
+            NSAppearance(named: .darkAqua)
+        case .light:
+            NSAppearance(named: .aqua)
+        }
+    }
 }
 
 extension ThemeLook {
@@ -1082,7 +1093,7 @@ private final class PassthroughWindowConfigView: NSView {
     }
 }
 
-/// Bespoke ambient canvas art layers for OmniSpeak's 5 wild signature themes
+/// Bespoke ambient canvas art layers for OmniCadence's 5 wild signature themes
 /// (Synthwave Sunset, Bioluminescent Reef, Tokyo Neon Rain, Kintsugi Gold, Architect Blueprint).
 private struct WildThemeArtBackdrop: View {
     let theme: OmniVoiceTheme

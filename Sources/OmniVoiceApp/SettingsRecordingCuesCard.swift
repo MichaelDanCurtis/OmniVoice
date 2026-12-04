@@ -56,27 +56,28 @@ struct SettingsRecordingCuesCard: View {
                 }
                 .disabled(!model.preferences.recordingSoundCuesEnabled)
 
-                HStack {
+                HStack(spacing: 8) {
                     Button {
                         model.previewRecordingCue(.start)
                     } label: {
                         Label("Preview Start", systemImage: "record.circle")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button {
                         model.previewRecordingCue(.stop)
                     } label: {
                         Label("Preview Stop", systemImage: "stop.circle")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                     Button {
                         model.previewRecordingCue(.empty)
                     } label: {
                         Label("Preview Empty", systemImage: "waveform.slash")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
                 .disabled(!model.preferences.recordingSoundCuesEnabled)
             }
         }

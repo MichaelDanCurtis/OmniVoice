@@ -85,6 +85,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
     public var serviceMode: ServiceModeConfiguration
     public var emberDelegation: EmberDelegationConfiguration
     public var localStreamPolish: LocalStreamPolishConfiguration
+    public var nextGenVoice: NextGenVoiceConfiguration
     public var recordingSoundCuesEnabled: Bool
     public var recordingStartCueEnabled: Bool
     public var recordingStopCueEnabled: Bool
@@ -291,6 +292,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         serviceMode: ServiceModeConfiguration = .defaults,
         emberDelegation: EmberDelegationConfiguration = .defaults,
         localStreamPolish: LocalStreamPolishConfiguration = .defaults,
+        nextGenVoice: NextGenVoiceConfiguration = .defaults,
         recordingSoundCuesEnabled: Bool = true,
         recordingStartCueEnabled: Bool = true,
         recordingStopCueEnabled: Bool = true,
@@ -402,6 +404,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         self.serviceMode = serviceMode
         self.emberDelegation = emberDelegation
         self.localStreamPolish = localStreamPolish
+        self.nextGenVoice = nextGenVoice
         self.recordingSoundCuesEnabled = recordingSoundCuesEnabled
         self.recordingStartCueEnabled = recordingStartCueEnabled
         self.recordingStopCueEnabled = recordingStopCueEnabled
@@ -557,6 +560,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
             serviceMode: try container.decodeIfPresent(ServiceModeConfiguration.self, forKey: .serviceMode) ?? .defaults,
             emberDelegation: try container.decodeIfPresent(EmberDelegationConfiguration.self, forKey: .emberDelegation) ?? .defaults,
             localStreamPolish: try container.decodeIfPresent(LocalStreamPolishConfiguration.self, forKey: .localStreamPolish) ?? .defaults,
+            nextGenVoice: try container.decodeIfPresent(NextGenVoiceConfiguration.self, forKey: .nextGenVoice) ?? .defaults,
             recordingSoundCuesEnabled: try container.decodeIfPresent(Bool.self, forKey: .recordingSoundCuesEnabled) ?? true,
             recordingStartCueEnabled: try container.decodeIfPresent(Bool.self, forKey: .recordingStartCueEnabled) ?? true,
             recordingStopCueEnabled: try container.decodeIfPresent(Bool.self, forKey: .recordingStopCueEnabled) ?? true,
@@ -672,6 +676,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
             serviceMode: try container.decodeIfPresent(ServiceModeConfiguration.self, forKey: .serviceMode) ?? .defaults,
             emberDelegation: try container.decodeIfPresent(EmberDelegationConfiguration.self, forKey: .emberDelegation) ?? .defaults,
             localStreamPolish: try container.decodeIfPresent(LocalStreamPolishConfiguration.self, forKey: .localStreamPolish) ?? .defaults,
+            nextGenVoice: try container.decodeIfPresent(NextGenVoiceConfiguration.self, forKey: .nextGenVoice) ?? .defaults,
             recordingSoundCuesEnabled: try container.decodeIfPresent(Bool.self, forKey: .recordingSoundCuesEnabled) ?? true,
             recordingStartCueEnabled: try container.decodeIfPresent(Bool.self, forKey: .recordingStartCueEnabled) ?? true,
             recordingStopCueEnabled: try container.decodeIfPresent(Bool.self, forKey: .recordingStopCueEnabled) ?? true,
@@ -690,7 +695,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         case .pythonLegacy:
             return false
         case .auto:
-            return rustBinaryAvailable && !asrProvider.isEngineBacked
+            return rustBinaryAvailable && !asrProvider.requiresPythonLegacyRuntime
         }
     }
 
@@ -703,6 +708,10 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         case .parakeetTDTMLX:
             asrProvider = .parakeetCoreMLANE
         case .parakeetCoreMLANE:
+            asrProvider = .lfm3Omni2B
+        case .lfm3Omni2B:
+            asrProvider = .lfm3Audio2B
+        case .lfm3Audio2B:
             asrProvider = .whisperLargeV3TurboMLX6Bit
         case .whisperLargeV3TurboMLX6Bit:
             asrProvider = .qwen3ASR17BMLX4Bit
@@ -1065,6 +1074,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         case serviceMode = "service_mode"
         case emberDelegation = "ember_delegation"
         case localStreamPolish = "local_stream_polish"
+        case nextGenVoice = "next_gen_voice"
         case recordingSoundCuesEnabled = "recording_sound_cues_enabled"
         case recordingStartCueEnabled = "recording_start_cue_enabled"
         case recordingStopCueEnabled = "recording_stop_cue_enabled"
@@ -1149,6 +1159,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         case serviceMode
         case emberDelegation
         case localStreamPolish
+        case nextGenVoice
         case recordingSoundCuesEnabled
         case recordingStartCueEnabled
         case recordingStopCueEnabled
@@ -1239,7 +1250,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
     ) -> [HotkeyBinding] {
         var seen: Set<HotkeyBinding> = [primary]
         return hotkeys
-            .filter { $0.hasModifier }
+            .filter { $0.isValidShortcut }
             .filter { seen.insert($0).inserted }
             .prefix(maxAdditionalDictationHotkeys)
             .map { $0 }
@@ -1253,22 +1264,43 @@ public struct PreferencesStore {
 
     private let userDefaults: UserDefaults
     private let key: String
+    private let legacyKey = "omnispeak.preferences"
+    private let legacySuiteName = "com.omnispeak.OmniVoiceApp"
 
     public init(
         userDefaults: UserDefaults = .standard,
-        key: String = "omnispeak.preferences"
+        key: String = "omnicadence.preferences"
     ) {
         self.userDefaults = userDefaults
         self.key = key
     }
 
     public func load() throws -> OmniVoicePreferences {
-        guard let data = userDefaults.data(forKey: key) else {
+        if let data = userDefaults.data(forKey: key) {
+            do {
+                return try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: data)
+            } catch {
+                throw StoreError.decodingFailed
+            }
+        }
+
+        // One-time seamless migration from legacy OmniSpeak preferences (same defaults or legacy suite).
+        let legacyData = userDefaults.data(forKey: legacyKey)
+            ?? (userDefaults === UserDefaults.standard
+                ? UserDefaults(suiteName: legacySuiteName)?.data(forKey: legacyKey)
+                : nil)
+        guard let legacyData else {
             return .defaults
         }
 
         do {
-            return try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: data)
+            var migrated = try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: legacyData)
+            // Scrub any browser address-bar URLs/domains that were accidentally auto-learned.
+            migrated.dictionaryEntries.removeAll { entry in
+                entry.source == .learned && CorrectionClassifier.looksLikeURLOrDomain(entry.canonical)
+            }
+            try? save(migrated)
+            return migrated
         } catch {
             throw StoreError.decodingFailed
         }

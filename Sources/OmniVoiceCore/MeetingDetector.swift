@@ -113,6 +113,7 @@ public enum MeetingAppMatcher {
     ]
 
     private static let nonCallAudioBundleIDs: Set<String> = [
+        "com.omnicadence.app",
         "com.omnispeak.omnivoiceapp",
         "com.apple.logic10",
         "com.apple.garageband10",
@@ -120,26 +121,133 @@ public enum MeetingAppMatcher {
         "com.apple.voicememos",
         "com.obsproject.obs-studio",
         "com.loom.desktop",
+        "com.spotify.client",
+        "com.apple.music",
+        "com.apple.tv",
+        "com.apple.podcasts",
+        "org.videolan.vlc",
+        "com.apple.finder",
+        "com.apple.dt.xcode",
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "com.todesktop.230313mzl4w4u92",
     ]
+
+    private static let nonCallAudioBundlePrefixes: [String] = [
+        "com.omnicadence.",
+        "com.omnispeak.",
+        "com.openai.",
+        "com.anthropic.",
+        "com.google.antigravity",
+        "com.microsoft.vscode",
+        "dev.warp.",
+        "com.wispr.",
+        "com.electron.wispr",
+        "com.goodsnooze.macwhisper",
+        "com.superwhisper",
+        "com.apple.speech",
+        "com.apple.siri",
+        "com.apple.accessibility",
+        "com.apple.coreaudio",
+        "com.apple.audio",
+    ]
+
+    public static func isNonCallAudioBundle(_ bundleID: String) -> Bool {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if nonCallAudioBundleIDs.contains(lower) { return true }
+        return nonCallAudioBundlePrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    public static func audioFamilyKey(for bundleID: String) -> String {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "com.apple.safari" || lower.hasPrefix("com.apple.webkit.") {
+            return "com.apple.safari"
+        }
+        if lower == "com.google.chrome" || lower.hasPrefix("com.google.chrome.") {
+            return "com.google.chrome"
+        }
+        if lower == "com.microsoft.edgemac" || lower.hasPrefix("com.microsoft.edgemac.") {
+            return "com.microsoft.edgemac"
+        }
+        if lower == "com.brave.browser" || lower.hasPrefix("com.brave.browser.") {
+            return "com.brave.browser"
+        }
+        if lower == "company.thebrowser.browser" || lower.hasPrefix("company.thebrowser.") {
+            return "company.thebrowser.browser"
+        }
+        if lower == "org.mozilla.firefox" || lower.hasPrefix("org.mozilla.firefox.") {
+            return "org.mozilla.firefox"
+        }
+        if lower == "com.microsoft.teams2" || lower == "com.microsoft.teams" || lower.hasPrefix("com.microsoft.teams.") {
+            return "com.microsoft.teams"
+        }
+        if lower == "us.zoom.xos" || lower.hasPrefix("us.zoom.") {
+            return "us.zoom.xos"
+        }
+        if lower == "com.hnc.discord" || lower.hasPrefix("com.hnc.discord.") {
+            return "com.hnc.discord"
+        }
+        if lower == "com.tinyspeck.slackmacgap" || lower.hasPrefix("com.tinyspeck.slackmacgap.") {
+            return "com.tinyspeck.slackmacgap"
+        }
+        if lower == "com.apple.facetime"
+            || lower == "com.apple.phone"
+            || lower == "com.apple.mobilephone"
+            || lower == "com.apple.callservicesd"
+            || lower == "com.apple.avconferenced" {
+            return "com.apple.facetime"
+        }
+        for suffix in [".helper.renderer", ".helper.gpu", ".helper.plugin", ".helper", ".renderer", ".gpu", ".xpc"] {
+            if lower.hasSuffix(suffix) {
+                return String(lower.dropLast(suffix.count))
+            }
+        }
+        return lower
+    }
 
     public static func detect(
         runningBundleIDs: Set<String>,
         windows: [RunningWindowSnapshot],
         microphoneActive: Bool,
         systemAudioActive: Bool = false,
-        frontmostBundleID: String? = nil
+        frontmostBundleID: String? = nil,
+        activeInputBundleIDs: Set<String>? = nil,
+        activeOutputBundleIDs: Set<String>? = nil
     ) -> DetectedMeetingEvent? {
         let lowerBundles = Set(runningBundleIDs.map { $0.lowercased() })
+        let filteredInputBundles: Set<String>? = activeInputBundleIDs.map { bundles in
+            Set(bundles.map { $0.lowercased() }.filter { !isNonCallAudioBundle($0) })
+        }
+        let filteredOutputBundles: Set<String>? = activeOutputBundleIDs.map { bundles in
+            Set(bundles.map { $0.lowercased() }.filter { !isNonCallAudioBundle($0) })
+        }
+        let inputFamilies: Set<String>? = filteredInputBundles.map { Set($0.map(audioFamilyKey(for:))) }
+        let outputFamilies: Set<String>? = filteredOutputBundles.map { Set($0.map(audioFamilyKey(for:))) }
+
+        func micActive(forBundleIDs candidateIDs: [String]) -> Bool {
+            guard microphoneActive else { return false }
+            guard let inputFamilies else { return true }
+            return candidateIDs.contains { inputFamilies.contains(audioFamilyKey(for: $0)) }
+        }
 
         // 1. FaceTime / Continuity iPhone Phone Call
+        let facetimeMicActive = micActive(forBundleIDs: [
+            "com.apple.facetime",
+            "com.apple.phone",
+            "com.apple.mobilephone",
+            "com.apple.callservicesd",
+            "com.apple.avconferenced",
+        ])
         if lowerBundles.contains("com.apple.facetime") {
             let ftWindow = windows.first { $0.bundleIdentifier.lowercased() == "com.apple.facetime" }
             let title = ftWindow?.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowerTitle = title?.lowercased() ?? ""
             let looksLikeCallWindow = !lowerTitle.isEmpty && lowerTitle != "facetime"
-            if microphoneActive || looksLikeCallWindow {
+            if facetimeMicActive || looksLikeCallWindow {
                 let isPhone = lowerTitle.contains("phone") || lowerTitle.contains("call")
-                let isPreJoin = !microphoneActive && (lowerTitle.contains("incoming") || lowerTitle.contains("ringing") || lowerTitle.contains("join"))
+                let isPreJoin = !facetimeMicActive && (lowerTitle.contains("incoming") || lowerTitle.contains("ringing") || lowerTitle.contains("join"))
                 return DetectedMeetingEvent(
                     app: isPhone ? .phoneCall : .facetime,
                     bundleIdentifier: "com.apple.FaceTime",
@@ -149,7 +257,7 @@ public enum MeetingAppMatcher {
             }
         }
         // Continuity / macOS Phone call via CallServices / Phone app when mic is active
-        if microphoneActive && (
+        if facetimeMicActive && (
             lowerBundles.contains("com.apple.phone")
                 || lowerBundles.contains("com.apple.mobilephone")
                 || lowerBundles.contains("com.apple.callservicesd")
@@ -166,6 +274,9 @@ public enum MeetingAppMatcher {
         let hasTeamsApp = lowerBundles.contains("com.microsoft.teams2")
             || lowerBundles.contains("com.microsoft.teams")
             || !teamsWindows.isEmpty
+        let teamsMicActive = micActive(
+            forBundleIDs: ["com.microsoft.teams2", "com.microsoft.teams"] + teamsWindows.map(\.bundleIdentifier)
+        )
 
         if hasTeamsApp {
             // 2a. Explicit Teams pre-join lobby or meeting/call window title (works even before mic turns on!)
@@ -174,7 +285,7 @@ public enum MeetingAppMatcher {
                     app: .teams,
                     bundleIdentifier: meetingWindow.bundleIdentifier,
                     windowTitle: meetingWindow.windowTitle,
-                    isPreJoin: !microphoneActive && isPreJoinTitle(meetingWindow.windowTitle)
+                    isPreJoin: !teamsMicActive && isPreJoinTitle(meetingWindow.windowTitle)
                 )
             }
 
@@ -194,12 +305,12 @@ public enum MeetingAppMatcher {
                     app: .teams,
                     bundleIdentifier: poppedWindow.bundleIdentifier,
                     windowTitle: poppedWindow.windowTitle,
-                    isPreJoin: !microphoneActive
+                    isPreJoin: !teamsMicActive
                 )
             }
 
             // 2c. Active mic while Teams native/PWA is running
-            if microphoneActive {
+            if teamsMicActive {
                 let primaryTeamsBundle = lowerBundles.contains("com.microsoft.teams2")
                     ? "com.microsoft.teams2"
                     : (lowerBundles.contains("com.microsoft.teams")
@@ -216,6 +327,7 @@ public enum MeetingAppMatcher {
 
         // 3. Zoom (active or pre-join waiting room)
         if lowerBundles.contains("us.zoom.xos") {
+            let zoomMicActive = micActive(forBundleIDs: ["us.zoom.xos"])
             let zoomMeeting = windows.first {
                 let lowerTitle = $0.windowTitle.lowercased()
                 return $0.bundleIdentifier.lowercased() == "us.zoom.xos"
@@ -229,16 +341,17 @@ public enum MeetingAppMatcher {
                     app: .zoom,
                     bundleIdentifier: zoomMeeting.bundleIdentifier,
                     windowTitle: zoomMeeting.windowTitle,
-                    isPreJoin: !microphoneActive && isPreJoinTitle(zoomMeeting.windowTitle)
+                    isPreJoin: !zoomMicActive && isPreJoinTitle(zoomMeeting.windowTitle)
                 )
             }
-            if microphoneActive {
+            if zoomMicActive {
                 return DetectedMeetingEvent(app: .zoom, bundleIdentifier: "us.zoom.xos", windowTitle: "Zoom Meeting")
             }
         }
 
         // 4. Webex
         for webexID in ["cisco-systems.spark", "com.webex.meetingmanager"] where lowerBundles.contains(webexID) {
+            let webexMicActive = micActive(forBundleIDs: [webexID])
             let preJoinWindow = windows.first {
                 $0.bundleIdentifier.lowercased() == webexID && isPreJoinTitle($0.windowTitle)
             }
@@ -247,10 +360,10 @@ public enum MeetingAppMatcher {
                     app: .webex,
                     bundleIdentifier: preJoinWindow.bundleIdentifier,
                     windowTitle: preJoinWindow.windowTitle,
-                    isPreJoin: !microphoneActive
+                    isPreJoin: !webexMicActive
                 )
             }
-            if microphoneActive {
+            if webexMicActive {
                 let title = windows.first { $0.bundleIdentifier.lowercased() == webexID }?.windowTitle
                 return DetectedMeetingEvent(app: .webex, bundleIdentifier: webexID, windowTitle: title)
             }
@@ -258,16 +371,17 @@ public enum MeetingAppMatcher {
 
         // 5. Slack Huddle (active mic OR open Huddle window)
         if lowerBundles.contains("com.tinyspeck.slackmacgap") {
+            let slackMicActive = micActive(forBundleIDs: ["com.tinyspeck.slackmacgap"])
             let huddleWindow = windows.first {
                 $0.bundleIdentifier.lowercased() == "com.tinyspeck.slackmacgap"
                     && $0.windowTitle.lowercased().contains("huddle")
             }
-            if let huddleWindow, microphoneActive || isPreJoinTitle(huddleWindow.windowTitle) {
+            if let huddleWindow, slackMicActive || isPreJoinTitle(huddleWindow.windowTitle) {
                 return DetectedMeetingEvent(
                     app: .slackHuddle,
                     bundleIdentifier: huddleWindow.bundleIdentifier,
                     windowTitle: huddleWindow.windowTitle,
-                    isPreJoin: !microphoneActive
+                    isPreJoin: !slackMicActive
                 )
             }
         }
@@ -275,6 +389,7 @@ public enum MeetingAppMatcher {
         // 6. Browser-based Teams Web / Google Meet / Zoom Web / browser calling apps
         for window in windows where isBrowserOrWebApp(window.bundleIdentifier) {
             let lowerTitle = window.windowTitle.lowercased()
+            let browserMicActive = micActive(forBundleIDs: [window.bundleIdentifier])
 
             // Teams Web: detect pre-join lobby EVEN BEFORE mic activates, and any Teams tab when mic is active
             let isTeamsTab = lowerTitle.contains("microsoft teams")
@@ -286,10 +401,10 @@ public enum MeetingAppMatcher {
                         app: .teams,
                         bundleIdentifier: window.bundleIdentifier,
                         windowTitle: window.windowTitle,
-                        isPreJoin: !microphoneActive
+                        isPreJoin: !browserMicActive
                     )
                 }
-                if microphoneActive {
+                if browserMicActive {
                     return DetectedMeetingEvent(
                         app: .teams,
                         bundleIdentifier: window.bundleIdentifier,
@@ -303,7 +418,7 @@ public enum MeetingAppMatcher {
                 || lowerTitle.contains("google meet")
                 || lowerTitle.contains("meet.google.com")
             if isMeetTab {
-                if !microphoneActive && (lowerTitle.contains("ready to join") || lowerTitle.contains("getting ready")) {
+                if !browserMicActive && (lowerTitle.contains("ready to join") || lowerTitle.contains("getting ready")) {
                     return DetectedMeetingEvent(
                         app: .googleMeet,
                         bundleIdentifier: window.bundleIdentifier,
@@ -311,7 +426,7 @@ public enum MeetingAppMatcher {
                         isPreJoin: true
                     )
                 }
-                if microphoneActive {
+                if browserMicActive {
                     return DetectedMeetingEvent(
                         app: .googleMeet,
                         bundleIdentifier: window.bundleIdentifier,
@@ -321,7 +436,7 @@ public enum MeetingAppMatcher {
             }
 
             // Zoom Web / Whereby / Jitsi / Dialpad / RingCentral / Google Voice in browser when mic is active
-            if microphoneActive {
+            if browserMicActive {
                 if lowerTitle.contains("zoom") && (lowerTitle.contains("meeting") || lowerTitle.contains("join")) {
                     return DetectedMeetingEvent(app: .zoom, bundleIdentifier: window.bundleIdentifier, windowTitle: window.windowTitle)
                 }
@@ -349,6 +464,7 @@ public enum MeetingAppMatcher {
         ]
         for entry in commsApps {
             if let matchedID = entry.bundleIDs.first(where: { lowerBundles.contains($0) }) {
+                let appMicActive = micActive(forBundleIDs: entry.bundleIDs)
                 let callWindow = windows.first {
                     $0.bundleIdentifier.lowercased() == matchedID && isGenericCallTitle($0.windowTitle)
                 }
@@ -357,28 +473,67 @@ public enum MeetingAppMatcher {
                         app: entry.app,
                         bundleIdentifier: callWindow.bundleIdentifier,
                         windowTitle: callWindow.windowTitle,
-                        isPreJoin: !microphoneActive
+                        isPreJoin: !appMicActive
                     )
                 }
-                if microphoneActive {
+                if appMicActive {
                     let title = windows.first { $0.bundleIdentifier.lowercased() == matchedID }?.windowTitle
                     return DetectedMeetingEvent(app: entry.app, bundleIdentifier: matchedID, windowTitle: title)
                 }
             }
         }
 
-        // 8. Generic Two-Way Call Fallback (ANY app with BOTH microphone + system audio output active!)
-        if microphoneActive && systemAudioActive {
+        // 8. Generic Two-Way Call Fallback
+        // When per-process CoreAudio attribution is available (macOS 14.2+), require true
+        // same-app / same-family duplex audio (BOTH input AND output on the same non-ignored app)
+        // so unrelated pairs like ChatGPT mic + Safari video never falsely trigger a call.
+        if let inputFamilies, let outputFamilies {
+            let duplexFamilies = inputFamilies.intersection(outputFamilies)
+            guard !duplexFamilies.isEmpty else { return nil }
+
+            let chosenWindow: RunningWindowSnapshot? = {
+                if let front = frontmostBundleID?.lowercased(),
+                   !isNonCallAudioBundle(front),
+                   duplexFamilies.contains(audioFamilyKey(for: front)),
+                   let frontWin = windows.first(where: { $0.bundleIdentifier.lowercased() == front }) {
+                    return frontWin
+                }
+                return windows.first(where: {
+                    let bid = $0.bundleIdentifier.lowercased()
+                    return !isNonCallAudioBundle(bid) && duplexFamilies.contains(audioFamilyKey(for: bid))
+                })
+            }()
+
+            let bundle = chosenWindow?.bundleIdentifier
+                ?? filteredInputBundles?.first(where: { duplexFamilies.contains(audioFamilyKey(for: $0)) })
+                ?? "system.two-way-call"
+            guard !isNonCallAudioBundle(bundle) else { return nil }
+
+            let appLabel = chosenWindow?.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title: String?
+            if let winTitle = chosenWindow?.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines), !winTitle.isEmpty {
+                title = winTitle
+            } else if let appLabel, !appLabel.isEmpty {
+                title = "Active call in \(appLabel)"
+            } else {
+                title = "Two-Way Audio Active"
+            }
+            return DetectedMeetingEvent(
+                app: .twoWayCall,
+                bundleIdentifier: bundle,
+                windowTitle: title
+            )
+        } else if microphoneActive && systemAudioActive {
             let candidateBundle = frontmostBundleID?.lowercased()
             let chosenWindow: RunningWindowSnapshot? = {
-                if let candidateBundle, !nonCallAudioBundleIDs.contains(candidateBundle),
+                if let candidateBundle, !isNonCallAudioBundle(candidateBundle),
                    let frontWin = windows.first(where: { $0.bundleIdentifier.lowercased() == candidateBundle }) {
                     return frontWin
                 }
-                return windows.first(where: { !nonCallAudioBundleIDs.contains($0.bundleIdentifier.lowercased()) })
+                return windows.first(where: { !isNonCallAudioBundle($0.bundleIdentifier) })
             }()
             let bundle = chosenWindow?.bundleIdentifier ?? frontmostBundleID ?? "system.two-way-call"
-            guard !nonCallAudioBundleIDs.contains(bundle.lowercased()) else { return nil }
+            guard !isNonCallAudioBundle(bundle) else { return nil }
             let appLabel = chosenWindow?.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
             let title: String?
             if let winTitle = chosenWindow?.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines), !winTitle.isEmpty {

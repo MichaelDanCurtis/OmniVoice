@@ -16,6 +16,62 @@ enum ActiveWindowContextReader {
     private static let maxStaticTextNodes = 40
     private static let maxStaticTextDepth = 3
 
+    struct WindowSnapshot {
+        let appName: String?
+        let bundleIdentifier: String?
+        let windowTitle: String?
+        let visibleText: String?
+
+        var formattedSummary: String {
+            var parts: [String] = []
+            if let appName, !appName.isEmpty {
+                parts.append("App: \(appName)")
+            }
+            if let windowTitle, !windowTitle.isEmpty {
+                parts.append("Window: \(windowTitle)")
+            }
+            if let visibleText, !visibleText.isEmpty {
+                parts.append("Visible text:\n\(String(visibleText.prefix(1_200)))")
+            }
+            return parts.joined(separator: "\n")
+        }
+    }
+
+    /// Fast metadata-only snapshot (app name, bundle ID, window title) that skips the
+    /// multi-node `boundedVisibleText` AX tree walk — ideal for Code Speak repo resolution.
+    static func captureWindowMetadata(for target: TextInsertionService.Target?) -> WindowSnapshot {
+        let application = target?.application ?? NSWorkspace.shared.frontmostApplication
+        let appName = application?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleID = application?.bundleIdentifier
+
+        guard AXIsProcessTrusted() else {
+            return WindowSnapshot(appName: appName, bundleIdentifier: bundleID, windowTitle: nil, visibleText: nil)
+        }
+
+        let focusedElement = target?.focusedElement ?? systemFocusedElement()
+        let title = focusedWindowTitle(for: application, focusedElement: focusedElement)
+        return WindowSnapshot(appName: appName, bundleIdentifier: bundleID, windowTitle: title, visibleText: nil)
+    }
+
+    static func captureWindowSnapshot(for target: TextInsertionService.Target?) -> WindowSnapshot {
+        let application = target?.application ?? NSWorkspace.shared.frontmostApplication
+        let appName = application?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundleID = application?.bundleIdentifier
+
+        guard AXIsProcessTrusted() else {
+            return WindowSnapshot(appName: appName, bundleIdentifier: bundleID, windowTitle: nil, visibleText: nil)
+        }
+
+        let focusedElement = target?.focusedElement ?? systemFocusedElement()
+        if let focusedElement, isSecureElement(focusedElement) {
+            return WindowSnapshot(appName: appName, bundleIdentifier: bundleID, windowTitle: nil, visibleText: nil)
+        }
+
+        let title = focusedWindowTitle(for: application, focusedElement: focusedElement)
+        let visible = boundedVisibleText(for: target, focusedElement: focusedElement)
+        return WindowSnapshot(appName: appName, bundleIdentifier: bundleID, windowTitle: title, visibleText: visible)
+    }
+
     static func captureEphemeralVocabulary(for target: TextInsertionService.Target?) -> [String] {
         guard AXIsProcessTrusted() else { return [] }
 

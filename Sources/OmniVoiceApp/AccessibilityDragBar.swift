@@ -3,7 +3,7 @@ import SwiftUI
 import OmniVoiceCore
 
 /// Persistent bottom action bar shown while macOS Accessibility permission is not yet granted.
-/// Provides a draggable `OmniSpeak.app` tile that users can drag directly into
+/// Provides a draggable `OmniCadence.app` tile that users can drag directly into
 /// System Settings → Privacy & Security → Accessibility, alongside one-click Settings & Reset buttons.
 struct AccessibilityDragBar: View {
     let theme: OmniVoiceTheme
@@ -40,7 +40,7 @@ struct AccessibilityDragBar: View {
                         .fontDesign(theme.look.headerFontDesign)
                 }
 
-                Text("Click Open Settings, then drag the OmniSpeak tile on the left straight into the Accessibility list.")
+                Text("Click Open Settings, then drag the OmniCadence tile on the left straight into the Accessibility list.")
                     .font(.caption)
                     .fontDesign(theme.look.bodyFontDesign)
                     .foregroundStyle(.secondary)
@@ -99,7 +99,7 @@ struct AccessibilityDragBar: View {
                 .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("OmniSpeak")
+                Text("OmniCadence")
                     .font(.caption.weight(.bold))
                     .fontDesign(theme.look.headerFontDesign)
                     .foregroundStyle(.primary)
@@ -133,7 +133,7 @@ struct AccessibilityDragBar: View {
                     .resizable()
                     .frame(width: 28, height: 28)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text("OmniSpeak.app")
+                Text("OmniCadence.app")
                     .font(.caption.weight(.semibold))
             }
             .padding(.horizontal, 10)
@@ -154,6 +154,6 @@ struct AccessibilityDragBar: View {
                 NSCursor.pop()
             }
         }
-        .help("Drag and drop OmniSpeak onto System Settings → Privacy & Security → Accessibility")
+        .help("Drag and drop OmniCadence onto System Settings → Privacy & Security → Accessibility")
     }
 }

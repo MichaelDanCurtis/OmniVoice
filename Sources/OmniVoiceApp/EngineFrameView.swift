@@ -4,7 +4,7 @@ import OmniVoiceCore
 
 /// Hosts the exterior sticking-out Transcript History pull-tab and its floating drawer
 /// as borderless child `NSPanel`s attached cleanly outside the left or right edge of the
-/// main OmniSpeak window — leaving 100% of the window interior unobstructed.
+/// main OmniCadence window — leaving 100% of the window interior unobstructed.
 struct EngineFrameView: View {
     static let drawerWidth: CGFloat = 410
     static let handleHeight: CGFloat = 82
@@ -52,7 +52,7 @@ struct EngineFrameView: View {
 }
 
 /// Attaches the tactile exterior pull-tab as a child `NSPanel` flush against the outside
-/// left or right edge of the main OmniSpeak window so it physically sticks out past the
+/// left or right edge of the main OmniCadence window so it physically sticks out past the
 /// window frame, moves 1:1 with the window, and never overlaps any card inside.
 struct EngineFrameHandleFloatingPanelBridge: NSViewRepresentable {
     @Bindable var model: AppModel

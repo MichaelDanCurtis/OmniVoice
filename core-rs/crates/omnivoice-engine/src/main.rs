@@ -42,6 +42,16 @@ async fn main() {
         }
     }
     let state = Arc::new(AppState::with_model_root(store, auth_token, model_root));
+    let idle_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            if idle_state.lfm3_audio.maybe_unload_if_idle() {
+                tracing::info!("Unloaded idle LFM3-Audio-2B ONNX sessions after 15m inactivity");
+            }
+        }
+    });
     let app = build_router(state);
 
     let addr = format!("127.0.0.1:{port}");

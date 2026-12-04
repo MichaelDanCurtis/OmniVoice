@@ -157,4 +157,27 @@ final class ServiceModeTests: XCTestCase {
         let migrated = try JSONDecoder().decode(OmniVoicePreferences.self, from: strippedData)
         XCTAssertEqual(migrated.defaultAIRoute, .agent(agentID: "claude"))
     }
+
+    func testDeepgramNova3KeytermAndNova2KeywordURLs() throws {
+        var nova3Config = ServiceModeConfiguration.defaults
+        nova3Config.deepgramModel = .nova3
+        let url3 = try XCTUnwrap(DeepgramAPIHelper.streamingListenURL(
+            config: nova3Config,
+            sampleRate: 16_000,
+            keyterms: ["Nero Flow", "OmniCadence", "nero flow", "x", "NeroNook"]
+        ))
+        let items3 = URLComponents(url: url3, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let keyterms = items3.filter { $0.name == "keyterm" }.compactMap(\.value)
+        XCTAssertEqual(keyterms, ["Nero Flow", "OmniCadence", "NeroNook"])
+
+        var nova2Config = ServiceModeConfiguration.defaults
+        nova2Config.deepgramModel = .nova2
+        let url2 = try XCTUnwrap(DeepgramAPIHelper.restListenURL(
+            config: nova2Config,
+            keyterms: ["Nero Flow", "OmniCadence", "NeroNook"]
+        ))
+        let items2 = URLComponents(url: url2, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let keywords = items2.filter { $0.name == "keywords" }.compactMap(\.value)
+        XCTAssertEqual(keywords, ["OmniCadence:2", "NeroNook:2"])
+    }
 }

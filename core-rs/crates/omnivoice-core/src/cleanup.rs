@@ -82,7 +82,7 @@ fn default_transport() -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CleanupRequest {
     pub raw_transcript: String,
-    #[serde(default = "default_style_str")]
+    #[serde(default)]
     pub style: String,
     #[serde(default)]
     pub dictionary_terms: Vec<String>,
@@ -92,10 +92,6 @@ pub struct CleanupRequest {
     pub app_context: String,
     #[serde(default)]
     pub llm: Option<CleanupLlmConfig>,
-}
-
-fn default_style_str() -> String {
-    "neutral".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,8 +188,8 @@ static UI_PLACEHOLDER_SUFFIXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 
 static QUOTE_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r"(?i)\bopen quote\s+(.+?)\s+close quote\b",
-        r"(?i)\bquote\s+(.+?)\s+quote\b",
+        r"(?i)\b(?:open|begin|start)\s+(?:double\s+)?quotes?[,.;:\s]+(.+?)[,;\s]*(?:(?:close|end)\s+(?:double\s+)?quotes?|unquote)\b",
+        r"(?i)\bquote[,.;:\s]+(.+?)[,;\s]*(?:(?:close|end)\s+quotes?|unquote|quote)\b",
     ]
     .into_iter()
     .map(|p| Regex::new(p).expect("valid quote regex"))
@@ -253,7 +249,8 @@ pub fn clean_transcript(request: &CleanupRequest) -> CleanupResponse {
         };
     }
 
-    let mut text = apply_clause_corrections(&raw);
+    let mut text = crate::self_correction::resolve_self_corrections(&raw);
+    text = apply_clause_corrections(&text);
     text = apply_inline_replacements(&text);
     text = apply_spoken_text_commands(&text);
     match style {
@@ -655,15 +652,15 @@ mod tests {
     #[test]
     fn sanitize_strips_think_blocks_quotes_and_applies_dictionary() {
         let out = sanitize_llm_cleanup_output(
-            "<think>internal</think>\n\"Ship fig ma with omnispeak.\"",
-            "ship fig ma with omnispeak",
-            &["OmniSpeak".to_string()],
+            "<think>internal</think>\n\"Ship fig ma with omnicadence.\"",
+            "ship fig ma with omnicadence",
+            &["OmniCadence".to_string()],
             &[DictionaryEntryInput {
                 canonical: "Figma".to_string(),
                 aliases: vec!["fig ma".to_string()],
                 enabled: true,
             }],
         );
-        assert_eq!(out, "Ship Figma with OmniSpeak.");
+        assert_eq!(out, "Ship Figma with OmniCadence.");
     }
 }

@@ -5,7 +5,7 @@ import OSLog
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let permissionLogger = Logger(subsystem: "com.omnispeak.OmniVoiceApp", category: "Permissions")
+    private let permissionLogger = Logger(subsystem: "com.omnicadence.app", category: "Permissions")
     private weak var model: AppModel?
     private let overlay = CaptionOverlayWindow()
     private let hotMenuOverlay = HotMenuOverlayWindow()
@@ -15,6 +15,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let meetingCopilotOverlay = MeetingCopilotOverlayWindow()
     private let meetingWrapUpWindow = MeetingWrapUpWindow()
     private let commandModeController = CommandModeController()
+    private let retroCaptureMonitor = RetroCaptureMonitor()
+    private let codeSpeakContext = CodeSpeakContextService()
+    private let voiceMacroExecutor = VoiceMacroExecutor()
+    private let emberWalkieTalkieController = EmberWalkieTalkieController()
+    private let scrawlQuickHUD = ScrawlQuickHUDController()
+    private let scrawlRegionSelector = ScrawlRegionSelectorController()
+    private let scrawlCaptureService = ScrawlCaptureService()
+    private var scrawlPendingTargetApp: NSRunningApplication?
+    private var scrawlPendingFocusedElement: AXUIElement?
     private let hotkeys = HotkeyController()
     private let mouseShortcuts = MouseShortcutController()
     private let audioCapture = AudioCaptureService()
@@ -25,6 +34,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let correctionWatcher = CorrectionWatcher()
     private let learnedWordToast = LearnedWordToast()
     private let teachCorrectionWindow = TeachCorrectionWindow()
+    private let targetLockOverlay = TargetLockOverlayWindow()
+    private var lockedInsertionTarget: TextInsertionService.Target?
+    private var targetLockGlobalKeyMonitor: Any?
+    private var targetLockLocalKeyMonitor: Any?
     private let authLogin = AuthLoginController()
     private let paywallWindow = PaywallWindow()
     private var lastLearnableInsertion: String?
@@ -37,20 +50,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var insertionTarget: TextInsertionService.Target?
     private var liveDraft: TextInsertionService.LiveDraft?
     private var activeSessionEphemeralVocabulary: [String] = []
+    private var activeSessionCodeSnapshot: RepoCodeSnapshot?
+    private var silentUpgradeTask: Task<Void, Never>?
     // AppleSpeechTranscriber on macOS 26+; stored as Any because stored
     // properties cannot be availability-gated.
     private var appleSpeechSession: Any?
     private var activeDictationUsesAppleSpeech = false
-    private let coreMLParakeet = CoreMLParakeetTranscriber()
+    private let coreMLParakeet = CoreMLParakeetTranscriber.shared
+    private let localVoiceBridge = LocalVoiceBridgeServer()
+    private let deckDictationStatus = DeckDictationStatusPublisher()
     private var activeDictationUsesCoreMLParakeet = false
     private var coreMLPartialTask: Task<Void, Never>?
+    private var lastCoreMLPartialRawText = ""
+    private var lastCoreMLPartialSampleCount16kHz = 0
     private var deepgramStreamingSession: DeepgramStreamingSession?
     private var activeDictationUsesDeepgram = false
+    private var activeDictationUsesLfm3Omni = false
+    private var activeDictationLfm3AlreadyPolished = false
+    private var activeDictationLfm3AlreadyTranslated = false
     private var pendingAudioCaptureStartTask: Task<Void, Never>?
     private var dictationCaptureGeneration: UInt64 = 0
     private var dictationSessionID: UInt64 = 0
     private var activeFinishDictationTask: Task<Void, Never>?
-    private var audioCaptureHasStartedForSession = false
+    private var audioCaptureHasStartedForSession = false {
+        didSet { if oldValue != audioCaptureHasStartedForSession { refreshDeckDictationStatus() } }
+    }
+    private var transcribingDictationSessionID: UInt64?
     private var didPromptForAccessibility = false
     private var permissionRefreshTimer: Timer?
     private var overlayAutoHideTask: Task<Void, Never>?
@@ -58,17 +83,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastLoggedMicStatus: AVAuthorizationStatus?
     private var lastLoggedAccessibilityEnabled: Bool?
     private var hotMenuTriggerState = HotMenuTriggerState()
+    private var hotMenuPressedAt: TimeInterval = 0
+    private var activeHotkeyRecorderCount = 0
+    private var hotkeyRecordingObserver: NSObjectProtocol?
     private var dictationTriggerState = DictationTriggerState()
     private var pendingDictationFinishTask: Task<Void, Never>?
     private var mousePushToTalkActive = false
+    private var isAttached = false
+    private var windowObserverTokens: [NSObjectProtocol] = []
     var onOpenConversationMode: (() -> Void)?
     var onOpenEditor: (() -> Void)?
     var onOpenEditorNotes: (() -> Void)?
     var onOpenAskAI: (() -> Void)?
     var onOpenControlPanel: (() -> Void)?
+    var onOpenDataPath: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Menu-bar-only by default: no Dock icon while OmniSpeak is just listening
+        // Enforce single running instance: if OmniCadence is already open, bring the existing
+        // instance to front instead of starting a second copy or spawning a duplicate window.
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            let otherInstances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != myPID && !$0.isTerminated }
+            if let existing = otherInstances.first {
+                existing.activate(options: [.activateAllWindows])
+                NSApplication.shared.terminate(nil)
+                return
+            }
+        }
+
+        migrateLegacyApplicationSupportIfNeeded()
+        deckDictationStatus.start()
+        refreshDeckDictationStatus()
+        // Menu-bar-only by default: no Dock icon while OmniCadence is just listening
         // in the status bar. A Dock icon (and Cmd-Tab entry) appears only while a
         // real window is open, and disappears when every window is closed or
         // minimized. The caption / hot-menu / transcript overlays are borderless
@@ -76,6 +123,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.setActivationPolicy(.accessory)
         observeWindowPresence()
         syncActivationPolicy()
+    }
+
+    private func migrateLegacyApplicationSupportIfNeeded() {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let targetDir = appSupport.appendingPathComponent("OmniCadence", isDirectory: true)
+        let legacyDir = appSupport.appendingPathComponent("OmniSpeak", isDirectory: true)
+        guard !fm.fileExists(atPath: targetDir.path),
+              fm.fileExists(atPath: legacyDir.path) else {
+            return
+        }
+        try? fm.copyItem(at: legacyDir, to: targetDir)
     }
 
     private func observeWindowPresence() {
@@ -86,10 +147,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWindow.didDeminiaturizeNotification,
         ]
         for name in names {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let token = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 // willClose fires before the window leaves the list; recompute next tick.
                 DispatchQueue.main.async { self?.syncActivationPolicy() }
             }
+            windowObserverTokens.append(token)
         }
     }
 
@@ -113,10 +175,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        // Clicking OmniCadence in Spotlight, Finder, Launchpad, or the Dock should always focus
+        // the existing window (or open the single main window if none is open), never spawn a second one.
+        let titledWindows = sender.windows.filter { $0.styleMask.contains(.titled) }
+        if let mainWindow = titledWindows.first(where: {
+            $0.identifier?.rawValue.contains("control-panel") == true || $0.title == "OmniCadence"
+        }) ?? titledWindows.first(where: { $0.isVisible || $0.isMiniaturized }) {
+            if mainWindow.isMiniaturized {
+                mainWindow.deminiaturize(nil)
+            }
+            mainWindow.makeKeyAndOrderFront(nil)
+            sender.activate(ignoringOtherApps: true)
+            syncActivationPolicy()
+            return false
+        }
+
+        onOpenControlPanel?()
+        sender.activate(ignoringOtherApps: true)
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        deckDictationStatus.stop()
+        for token in windowObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        windowObserverTokens.removeAll()
+        if let hotkeyRecordingObserver {
+            NotificationCenter.default.removeObserver(hotkeyRecordingObserver)
+            self.hotkeyRecordingObserver = nil
+        }
         permissionRefreshTimer?.invalidate()
         hotkeys.unregister()
         mouseShortcuts.stop()
+        releaseTargetLock(finishActiveDictation: false)
         transcriptCacheOverlay.cancel()
         meetingDetector.stop()
         model?.stopPreMeetingBriefMonitor()
@@ -124,6 +217,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         meetingCopilotOverlay.endSession(keepPinnedModals: false)
         meetingWrapUpWindow.hide()
         commandModeController.shutdown()
+        silentUpgradeTask?.cancel()
+        silentUpgradeTask = nil
+        retroCaptureMonitor.shutdown()
+        voiceMacroExecutor.stopSpeaking()
+        emberWalkieTalkieController.shutdown()
+        scrawlCaptureService.cancelCapture()
+        scrawlRegionSelector.cancel()
+        scrawlQuickHUD.dismiss()
+        localVoiceBridge.stop()
         backgroundAudioMuter.endDictationMute()
         ACPAgentPool.shared.shutdownAllSynchronously()
         EngineSupervisor.shared.stopStartedProcess()
@@ -135,7 +237,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func attach(model: AppModel) {
+        guard !isAttached else { return }
+        isAttached = true
         self.model = model
+        model.onDictationSessionStateChange = { [weak self] in self?.refreshDeckDictationStatus() }
         updatePermissionStatus()
         model.hydrateAndMigrateLLMSecrets()
         if model.preferencesLoadFailed {
@@ -161,8 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         configureMeetingCopilot(model: model)
         commandModeController.attach(model: model)
-        commandModeController.onActiveStateChanged = { [weak model] active in
+        commandModeController.onActiveStateChanged = { [weak self, weak model] active in
             model?.isCommandModeActive = active
+            self?.retroCaptureMonitor.setPaused(active, reason: .commandMode)
         }
         model.onToggleCommandMode = { [weak self, weak model] in
             guard let self, let model else { return }
@@ -174,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        commandModeController.onTranscribeAudio = { [weak self, weak model] wavData in
+        let sharedHandsFreeTranscribe: (Data) async throws -> String = { [weak self, weak model] wavData in
             guard let self, let model else { return "" }
             if model.isServiceModeReady {
                 return try await DeepgramClient.transcribe(
@@ -200,6 +306,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 throw error
             }
         }
+        commandModeController.onTranscribeAudio = sharedHandsFreeTranscribe
+
+        // #7 Continuous Hands-Free Ember Walkie-Talkie Controller
+        emberWalkieTalkieController.attach(model: model)
+        emberWalkieTalkieController.onActiveStateChanged = { [weak self, weak model] active in
+            model?.isEmberWalkieTalkieActive = active
+            self?.retroCaptureMonitor.setPaused(active, reason: .walkieTalkie)
+        }
+        emberWalkieTalkieController.onTranscribeAudio = sharedHandsFreeTranscribe
+        model.onToggleEmberWalkieTalkie = { [weak self, weak model] in
+            guard let self, let model else { return }
+            if self.emberWalkieTalkieController.isActive {
+                self.emberWalkieTalkieController.stop(model: model)
+            } else {
+                Task { @MainActor in
+                    await self.emberWalkieTalkieController.start(model: model)
+                }
+            }
+        }
+        model.onOpenDataPath = { [weak self] in
+            self?.onOpenDataPath?()
+        }
+
+        // #2 Opt-in 15-Second Time Machine Retro-Capture Ring Buffer
+        model.onRetroCaptureConfigChanged = { [weak self] enabled, deviceUID in
+            self?.retroCaptureMonitor.setConfiguration(enabled: enabled, deviceUID: deviceUID)
+        }
+        model.onConversationRecordingChanged = { [weak self] isRecording in
+            self?.retroCaptureMonitor.setPaused(isRecording, reason: .conversation)
+        }
+        model.onTriggerRetroCapture = { [weak self, weak model] in
+            guard let self, let model else { return }
+            Task { @MainActor in
+                await self.triggerRetroCapture(model: model)
+            }
+        }
+        retroCaptureMonitor.setConfiguration(
+            enabled: model.preferences.nextGenVoice.retroCaptureEnabled,
+            deviceUID: model.preferences.microphoneID
+        )
         hotMenuOverlay.onExecuteCommand = { [weak self, weak model] command in
             guard let self, let model else { return }
             self.hotMenuTriggerState.finish()
@@ -217,8 +363,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let model else { return }
             _ = self.commitLearnedCorrection(correction, model: model)
         }
-        learnedWordToast.onUndo = { [weak model] id in
-            model?.removeDictionaryEntry(id: id)
+        learnedWordToast.onUndo = { [weak model] id, previousEntry in
+            model?.undoDictionaryEntry(id: id, restoring: previousEntry)
+        }
+        model.onDictionaryEntryAdded = { [weak self, weak model] entry in
+            guard let self, let model else { return }
+            self.learnedWordToast.showAddedWord(
+                entry.canonical,
+                entryID: entry.id,
+                theme: model.activeTheme,
+                appearanceMode: model.preferences.appearanceMode
+            )
+        }
+        model.onPreviewCommitTrail = { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.showOverlay(
+                text: "\(model.preferences.commitAnimationMode.displayName) preview",
+                styleName: model.preferences.style.displayName,
+                level: 0.35,
+                theme: model.activeTheme
+            )
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(320))
+                self?.commitOverlayAnimation(committedText: "OmniCadence")
+            }
         }
         model.onCustomAgentsChanged = { [weak self, weak model] _ in
             guard let model else { return }
@@ -253,6 +421,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, let model else { return }
             self.showTranscriptCache(model: model)
         }
+        mouseShortcuts.onTargetLockPressed = { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.toggleTargetLock(model: model)
+        }
+        mouseShortcuts.onRetroCapturePressed = { [weak self, weak model] in
+            guard let self, let model else { return }
+            Task { @MainActor in
+                await self.triggerRetroCapture(model: model)
+            }
+        }
+        mouseShortcuts.onWalkieTalkiePressed = { [weak model] in
+            model?.onToggleEmberWalkieTalkie?()
+        }
+        mouseShortcuts.onScrawlPressed = { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.triggerScrawlHUD(model: model)
+        }
+        model.onTriggerScrawlHUD = { [weak self, weak model] in
+            guard let self, let model else { return }
+            self.triggerScrawlHUD(model: model)
+        }
+        configureScrawlControllers(model: model)
+        startLocalVoiceBridge()
+        hotkeyRecordingObserver = NotificationCenter.default.addObserver(
+            forName: .omniCadenceHotkeyRecordingChanged,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            let recording = (note.userInfo?["isRecording"] as? Bool) ?? false
+            let apply: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                if recording {
+                    self.activeHotkeyRecorderCount += 1
+                    self.hotkeys.unregister()
+                } else {
+                    self.activeHotkeyRecorderCount = max(0, self.activeHotkeyRecorderCount - 1)
+                    if self.activeHotkeyRecorderCount == 0, let model = self.model {
+                        self.applyHotkeys(preferences: model.preferences)
+                    }
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { apply() }
+            } else {
+                Task { @MainActor in apply() }
+            }
+        }
+        targetLockOverlay.onUnlock = { [weak self] in
+            self?.releaseTargetLock(finishActiveDictation: true)
+        }
         model.onMouseShortcutsChanged = { [weak self] preferences in
             self?.applyMouseShortcuts(preferences: preferences)
         }
@@ -267,6 +485,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     stealthMode: model.preferences.meetingStealthModeEnabled
                 )
                 self?.commandModeController.updateTheme(model: model)
+                self?.emberWalkieTalkieController.updateTheme(model: model)
+                self?.learnedWordToast.updateTheme(theme, appearanceMode: appearanceMode)
+                VoiceFlowStudioWindowController.shared.applyAppearance(appearanceMode)
             }
         }
         model.onCaptionGlassOpacityChanged = { [weak self, weak model] opacity in
@@ -290,7 +511,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         wireEntitlement(model: model)
 
-        startPermissionRefreshTimer()
         applyHotkeys(preferences: model.preferences)
         applyMouseShortcuts(preferences: model.preferences)
         dockIconController.apply(theme: model.activeTheme, appearanceMode: model.preferences.appearanceMode)
@@ -306,13 +526,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model?.isConversationRecording ?? false
         }
         meetingDetector.isDictating = { [weak self, weak model] in
-            model?.session.state == .listening || self?.commandModeController.isActive == true
+            model?.session.state == .listening
+                || self?.commandModeController.isActive == true
+                || self?.emberWalkieTalkieController.isActive == true
+                || self?.retroCaptureMonitor.isCapturing == true
         }
         meetingDetector.upcomingMeetingSoon = { [weak model] in
             model?.upcomingMeetingSoonForBanner()
         }
         meetingDetector.onMeetingDetected = { [weak self, weak model] event in
             guard let self, let model else { return }
+            self.retroCaptureMonitor.setPaused(true, reason: .meetingActive)
             guard !model.isConversationRecording else { return }
             if model.preferences.meetingAutoStartWithoutPrompt && !event.isPreJoin {
                 Task { @MainActor in
@@ -332,6 +556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         meetingDetector.onMeetingEnded = { [weak self, weak model] _ in
+            self?.retroCaptureMonitor.setPaused(false, reason: .meetingActive)
             self?.meetingDetectedBanner.hide()
             Task { @MainActor in
                 await model?.handleDetectedCallEnded()
@@ -523,24 +748,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func resetAccessibilityPermission() {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        process.arguments = [
-            "reset",
-            "Accessibility",
-            Bundle.main.bundleIdentifier ?? "com.omnispeak.OmniVoiceApp",
-        ]
-
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            permissionLogger.error("Failed to reset Accessibility with tccutil: \(error.localizedDescription, privacy: .public)")
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.omnicadence.app"
+        let logger = permissionLogger
+        Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            process.arguments = ["reset", "Accessibility", bundleID]
+            do {
+                try process.run()
+                process.waitUntilExit()
+            } catch {
+                logger.error("Failed to reset Accessibility with tccutil: \(error.localizedDescription, privacy: .public)")
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.didPromptForAccessibility = false
+                self.updatePermissionStatus()
+                self.requestAccessibilityPermission()
+            }
         }
-
-        didPromptForAccessibility = false
-        updatePermissionStatus()
-        requestAccessibilityPermission()
     }
 
     func showOverlay(
@@ -585,8 +811,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func commitOverlayAnimation() {
-        overlay.commitAndHide(mode: model?.activeTheme.commitAnimationMode ?? .magicPoof)
+    func commitOverlayAnimation(
+        target: TextInsertionService.Target? = nil,
+        committedText: String = ""
+    ) {
+        let cursorPoint = insertionService.resolveCursorPoint(for: target)
+        let nextGen = model?.preferences.nextGenVoice ?? .defaults
+        overlay.commitAndHide(
+            mode: model?.activeTheme.commitAnimationMode ?? .magicPoof,
+            targetPoint: cursorPoint,
+            sizeScale: nextGen.commitTrailSize,
+            speedMultiplier: nextGen.commitTrailSpeed,
+            committedText: committedText
+        )
     }
 
     func insertTextAtCurrentCursor(_ text: String) async {
@@ -617,7 +854,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyHotkeys(preferences: OmniVoicePreferences) {
-        guard let model else { return }
+        guard let model, activeHotkeyRecorderCount == 0 else { return }
+        let macroBindings: [(id: String, binding: HotkeyBinding)] = preferences.nextGenVoice.voiceActionMacros
+            .compactMap { macro in
+                guard macro.enabled, let hotkey = macro.hotkey else { return nil }
+                return (id: macro.id, binding: hotkey)
+            }
         do {
             hotkeys.unregister()
             try hotkeys.register(
@@ -625,7 +867,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 additionalDictation: preferences.additionalDictationHotkeys,
                 style: preferences.styleHotkey,
                 hotMenu: preferences.hotMenuHotkey,
-                transcriptCache: preferences.transcriptCacheHotkey
+                transcriptCache: preferences.transcriptCacheHotkey,
+                retroCapture: preferences.nextGenVoice.retroCaptureHotkey,
+                targetLock: preferences.nextGenVoice.targetLockHotkey,
+                walkieTalkie: preferences.nextGenVoice.walkieTalkieHotkey,
+                commandMode: preferences.nextGenVoice.commandModeHotkey,
+                scrawl: preferences.nextGenVoice.scrawlHotkey,
+                voiceMacros: macroBindings
             )
         } catch {
             model.statusText = "Hotkey registration failed"
@@ -651,6 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         logPermissionStatus(micStatus: micStatus, accessibilityEnabled: accessibilityEnabled)
         model?.microphoneAuthorized = micStatus == .authorized
         model?.accessibilityTrusted = accessibilityEnabled
+        refreshDeckDictationStatus()
         if accessibilityEnabled {
             didPromptForAccessibility = false
         }
@@ -736,6 +985,272 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let last = lastLearnableInsertion {
                 teachCorrectionWindow.show(originalText: last)
             }
+        case .retroCapturePressed:
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.triggerRetroCapture(model: model)
+            }
+        case .targetLockPressed:
+            toggleTargetLock(model: model)
+        case .walkieTalkiePressed:
+            model.onToggleEmberWalkieTalkie?()
+        case .commandModePressed:
+            model.onToggleCommandMode?()
+        case .scrawlPressed:
+            triggerScrawlHUD(model: model)
+        case .voiceMacroPressed(let macroID):
+            guard let macro = model.preferences.nextGenVoice.voiceActionMacros.first(where: { $0.id == macroID && $0.enabled }) else {
+                return
+            }
+            let target = insertionService.captureTarget()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.showOverlay(
+                    text: "Running \(macro.name)…",
+                    styleName: "Voice Macro",
+                    level: 0,
+                    anchorFrame: target.caretFrame
+                )
+                let outcome = await self.voiceMacroExecutor.execute(
+                    MatchedVoiceMacro(macro: macro, trailingInput: nil),
+                    target: target,
+                    insertionService: self.insertionService,
+                    model: model
+                ) { [weak self] stepStatus in
+                    guard let self else { return }
+                    self.showOverlay(
+                        text: stepStatus,
+                        styleName: macro.name,
+                        level: 0,
+                        anchorFrame: target.caretFrame
+                    )
+                }
+                model.statusText = outcome.summary
+                self.showOverlay(
+                    text: outcome.summary,
+                    styleName: outcome.failed ? "Macro Failed" : "Macro Done",
+                    level: 0,
+                    anchorFrame: target.caretFrame
+                )
+                self.scheduleOverlayAutoHide(after: outcome.failed ? 2.6 : 1.8)
+            }
+        }
+    }
+
+    // MARK: - Target-Locked Dictation Mode (Pin Voice-to-Text to a Text Box Until Enter)
+
+    private func toggleTargetLock(model: AppModel) {
+        if lockedInsertionTarget != nil {
+            releaseTargetLock(finishActiveDictation: true)
+        } else {
+            activateTargetLock(model: model)
+        }
+    }
+
+    private func activateTargetLock(model: AppModel) {
+        let target = insertionService.captureTarget()
+        lockedInsertionTarget = target
+
+        let appName = target.application?.localizedName
+            ?? target.application?.bundleIdentifier
+            ?? "Active Text Box"
+        model.isTargetLocked = true
+        model.lockedTargetAppName = appName
+        model.statusText = "Locked to \(appName) (press Enter to finish & unlock)"
+
+        targetLockOverlay.show(
+            appName: appName,
+            targetFieldFrame: target.caretFrame,
+            theme: model.activeTheme,
+            appearanceMode: model.preferences.appearanceMode
+        )
+
+        installTargetLockKeyMonitors()
+
+        // Immediately start hands-free latched dictation into the locked box if idle.
+        if model.session.state == .idle {
+            pendingDictationFinishTask?.cancel()
+            pendingDictationFinishTask = nil
+            dictationTriggerState.cancel()
+            startDictation(model: model)
+            // Keep listening continuously until Enter / Esc / ⌃⌥L
+            let now = Date.timeIntervalSinceReferenceDate
+            _ = dictationTriggerState.press(at: now)
+            _ = dictationTriggerState.release(at: now)
+            _ = dictationTriggerState.press(at: now + 0.05)
+        }
+    }
+
+    private func releaseTargetLock(finishActiveDictation: Bool) {
+        removeTargetLockKeyMonitors()
+        let hadLock = lockedInsertionTarget != nil
+        let shouldFinish = finishActiveDictation && model?.session.state == .listening
+        if shouldFinish {
+            pendingDictationFinishTask?.cancel()
+            pendingDictationFinishTask = nil
+            dictationTriggerState.cancel()
+            finishDictationNow()
+        }
+        lockedInsertionTarget = nil
+        targetLockOverlay.hide()
+        model?.isTargetLocked = false
+        model?.lockedTargetAppName = nil
+        if hadLock && !shouldFinish {
+            model?.statusText = "Target lock released"
+        }
+    }
+
+    private func installTargetLockKeyMonitors() {
+        removeTargetLockKeyMonitors()
+        targetLockLocalKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            self?.handleTargetLockKeyEvent(event)
+            return event
+        }
+        targetLockGlobalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleTargetLockKeyEvent(event)
+            }
+        }
+    }
+
+    private func removeTargetLockKeyMonitors() {
+        if let monitor = targetLockLocalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            targetLockLocalKeyMonitor = nil
+        }
+        if let monitor = targetLockGlobalKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            targetLockGlobalKeyMonitor = nil
+        }
+    }
+
+    private func handleTargetLockKeyEvent(_ event: NSEvent) {
+        guard lockedInsertionTarget != nil else { return }
+        let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+
+        // Plain Return / Enter (no Shift/Option/Cmd/Ctrl so Shift+Enter keeps multiline lock active)
+        if (event.keyCode == 36 || event.keyCode == 76), modifiers.isEmpty {
+            releaseTargetLock(finishActiveDictation: true)
+            return
+        }
+
+        // Escape cancels Target Lock cleanly
+        if event.keyCode == 53, modifiers.isEmpty {
+            if let model, model.session.state == .listening {
+                abortDictationForBubbleAction(model: model)
+            }
+            releaseTargetLock(finishActiveDictation: false)
+        }
+    }
+
+    /// #2: 15-Second "Time Machine" Retro-Capture — snapshots the RAM-only circular buffer,
+    /// transcribes what the user just said before pressing dictation, polishes, and inserts at cursor.
+    private func triggerRetroCapture(model: AppModel) async {
+        guard model.preferences.nextGenVoice.retroCaptureEnabled else {
+            let shortcutLabel = model.preferences.nextGenVoice.retroCaptureHotkey.displayName
+            showOverlay(
+                text: "Enable Time Machine Retro-Capture in Settings → Dictation to use \(shortcutLabel).",
+                styleName: "Retro-Capture Off",
+                theme: model.activeTheme
+            )
+            scheduleOverlayAutoHide(after: 2.2)
+            return
+        }
+
+        let target = insertionService.captureTarget()
+        let snapshot = retroCaptureMonitor.captureSnapshot(lastSeconds: 15.0)
+        guard !snapshot.wavData.isEmpty, snapshot.durationSeconds >= 0.35 else {
+            showOverlay(
+                text: "No recent audio buffered yet.",
+                styleName: "Retro-Capture",
+                theme: model.activeTheme
+            )
+            scheduleOverlayAutoHide(after: 1.5)
+            return
+        }
+
+        let secondsLabel = String(format: "%.1fs", snapshot.durationSeconds)
+        model.statusText = "Transcribing last \(secondsLabel)…"
+        showOverlay(
+            text: "Rewinding last \(secondsLabel)…",
+            styleName: "Time Machine",
+            theme: model.activeTheme
+        )
+
+        do {
+            let rawText: String
+            if model.isServiceModeReady {
+                rawText = try await DeepgramClient.transcribe(
+                    wavData: snapshot.wavData,
+                    config: model.preferences.serviceMode,
+                    apiKey: model.effectiveDeepgramAPIKey,
+                    keyterms: model.preferences.dictionaryTerms
+                )
+            } else if model.preferences.asrProvider == .parakeetCoreMLANE {
+                rawText = try await coreMLParakeet.transcribe(wavData: snapshot.wavData)
+            } else {
+                let provider: ASRProviderKind = model.preferences.asrProvider.isEngineBacked
+                    ? model.preferences.asrProvider
+                    : .parakeetTDTMLX
+                do {
+                    rawText = try await engineClient.transcribe(audio: snapshot.wavData, provider: provider).text
+                } catch {
+                    rawText = try await coreMLParakeet.transcribe(wavData: snapshot.wavData)
+                }
+            }
+
+            let sanitizedRaw = TextInsertionEdit.sanitizedInsertionText(rawText)
+            guard !sanitizedRaw.isEmpty else {
+                showOverlay(text: "No speech found in last \(secondsLabel).", styleName: "Time Machine", theme: model.activeTheme)
+                scheduleOverlayAutoHide(after: 1.6)
+                return
+            }
+
+            let prosodyEnabled = model.preferences.nextGenVoice.prosodyPunctuationEnabled
+            let activeMicProfile = model.activeMicVoiceProfile
+            let retroSamples = snapshot.samples16kHz
+            let prosody: ProsodyAnalysis? = prosodyEnabled
+                ? await Task.detached(priority: .userInitiated) {
+                    ProsodyAnalyzer.analyze(samples16kHz: retroSamples, profile: activeMicProfile)
+                }.value
+                : nil
+            let codeSnap = model.preferences.nextGenVoice.codeSpeakEnabled
+                ? await codeSpeakContext.currentSnapshot(for: target)
+                : nil
+            let ephemeralVocab = model.preferences.localStreamPolish.activeWindowVocabularyEnabled
+                ? ActiveWindowContextReader.captureEphemeralVocabulary(for: target)
+                : []
+            let cleaned = await model.performLocalFastCleanup(
+                rawTranscript: sanitizedRaw,
+                style: model.preferences.style,
+                ephemeralVocabulary: ephemeralVocab,
+                prosodyAnalysis: prosody,
+                codeSnapshot: codeSnap
+            )
+            let finalText = TextInsertionEdit.sanitizedInsertionText(cleaned.text)
+            guard !finalText.isEmpty else {
+                hideOverlay()
+                return
+            }
+
+            retroCaptureMonitor.clearBuffer()
+            try await insertionService.insert(finalText, target: target)
+            model.statusText = "Retro-captured last \(secondsLabel)"
+            commitOverlayAnimation(target: target, committedText: finalText)
+            await model.recordDictationTranscript(
+                rawText: sanitizedRaw,
+                cleanedText: finalText,
+                source: "retro_capture",
+                durationMs: Int((snapshot.durationSeconds * 1000).rounded())
+            )
+        } catch {
+            model.statusText = "Retro-capture failed"
+            showOverlay(
+                text: "Retro-capture failed: \(error.localizedDescription)",
+                styleName: "Time Machine",
+                theme: model.activeTheme
+            )
+            scheduleOverlayAutoHide(after: 2.2)
         }
     }
 
@@ -763,6 +1278,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         insertionTarget = nil
         hideOverlay()
         commandModeController.resumeOpenMicIfActive()
+        emberWalkieTalkieController.resumeAfterManualDictation()
+        retroCaptureMonitor.setPaused(false, reason: .dictation)
     }
 
     private func handleDictationPressed(model: AppModel) {
@@ -867,9 +1384,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let anchor = NSEvent.mouseLocation
         let showPicker: ([EngineTranscriptRecord]) -> Void = { [weak self, weak model] transcripts in
             guard let self, let model else { return }
-            let usableTranscripts = transcripts
+            let usableTranscripts = EngineTranscriptRecord.sortedNewestFirst(transcripts)
                 .filter { !$0.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                .prefix(16)
+                .prefix(24)
 
             guard !usableTranscripts.isEmpty else {
                 model.statusText = "No recent transcripts"
@@ -910,14 +1427,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             showPicker(model.transcripts)
+            // Silently refresh from engine in background without resetting the user's current selection.
+            Task { @MainActor [weak self, weak model] in
+                guard let self, let model else { return }
+                await model.refreshTranscripts(updateStatus: false)
+                if self.transcriptCacheOverlay.isPresented {
+                    let latest = EngineTranscriptRecord.sortedNewestFirst(model.transcripts)
+                        .filter { !$0.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        .prefix(24)
+                    self.transcriptCacheOverlay.updateTranscripts(Array(latest))
+                }
+            }
         }
     }
 
     private func showHotMenu(model: AppModel) {
         guard model.session.state == .idle else { return }
-        guard hotMenuTriggerState.mode != .latched else { return }
+        if hotMenuTriggerState.mode == .latched, hotMenuOverlay.isPresented {
+            cancelHotMenu(model: model, clearTriggerState: true)
+            return
+        }
+        if !hotMenuOverlay.isPresented, hotMenuTriggerState.mode != nil {
+            hotMenuTriggerState.finish()
+        }
 
-        let mode = hotMenuTriggerState.press(at: Date.timeIntervalSinceReferenceDate)
+        let now = Date.timeIntervalSinceReferenceDate
+        hotMenuPressedAt = now
+        let mode = hotMenuTriggerState.press(at: now)
         hotMenuOverlay.show(
             center: NSEvent.mouseLocation,
             theme: model.activeTheme,
@@ -948,7 +1484,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func releaseHotMenu(model: AppModel) {
-        guard hotMenuTriggerState.release(at: Date.timeIntervalSinceReferenceDate) else {
+        let now = Date.timeIntervalSinceReferenceDate
+        // Quick tap (< 0.24s) on a single-key hotkey (like F13 or a macro button) latches the
+        // Hot Menu open so it doesn't vanish immediately on key-up; holding >= 0.24s still acts
+        // as hold-and-release radial selection.
+        if !model.preferences.hotMenuHotkey.isModifierOnly,
+           hotMenuTriggerState.mode == .momentary,
+           now - hotMenuPressedAt < 0.24 {
+            hotMenuTriggerState.latch()
+            model.statusText = "Hot menu latched"
+            return
+        }
+
+        guard hotMenuTriggerState.release(at: now) else {
             if hotMenuTriggerState.mode == .latched {
                 model.statusText = "Hot menu latched"
             }
@@ -1008,7 +1556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .setEmberDelegationEnabled(let enabled):
             model.setEmberDelegationEnabled(enabled)
             showOverlay(
-                text: enabled ? "Ask AI → Ember" : "Ask AI → OmniSpeak (\(model.resolvedUnifiedAILabel))",
+                text: enabled ? "Ask AI → Ember" : "Ask AI → OmniCadence (\(model.resolvedUnifiedAILabel))",
                 styleName: enabled ? "Ember" : "Ask AI",
                 theme: model.activeTheme
             )
@@ -1217,7 +1765,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Final transcript for the just-finished dictation: Deepgram (Service Mode),
     /// native Apple Speech, CoreML ANE Parakeet, or the local engine.
-    private func transcribeFinishedDictation(audio: Data, model: AppModel) async throws -> TranscribeResult {
+    private func transcribeFinishedDictation(
+        audio: Data,
+        samples16kHz: [Float],
+        model: AppModel
+    ) async throws -> TranscribeResult {
         if activeDictationUsesDeepgram {
             let session = deepgramStreamingSession
             deepgramStreamingSession = nil
@@ -1231,7 +1783,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let restText = try await DeepgramClient.transcribe(
                 wavData: audio,
                 config: model.preferences.serviceMode,
-                apiKey: model.effectiveDeepgramAPIKey
+                apiKey: model.effectiveDeepgramAPIKey,
+                keyterms: model.preferences.dictionaryTerms + activeSessionEphemeralVocabulary
             )
             return TranscribeResult(text: restText, provider: model.preferences.asrProvider)
         }
@@ -1247,27 +1800,123 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if activeDictationUsesCoreMLParakeet {
             defer {
                 activeDictationUsesCoreMLParakeet = false
+                lastCoreMLPartialRawText = ""
+                lastCoreMLPartialSampleCount16kHz = 0
             }
-            let text = try await coreMLParakeet.transcribe(wavData: audio)
+            // Fast 0 ms path: if the live partial loop already transcribed through the end of speech
+            // (trailing audio after the last partial is < 0.16s or pure silence), reuse it directly
+            // instead of queueing a redundant full-audio ANE pass.
+            let cachedPartial = lastCoreMLPartialRawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cachedPartial.isEmpty, lastCoreMLPartialSampleCount16kHz > 0, samples16kHz.count >= lastCoreMLPartialSampleCount16kHz {
+                let trailingCount = samples16kHz.count - lastCoreMLPartialSampleCount16kHz
+                let trailingHasSpeech: Bool
+                if trailingCount < 2_560 { // < 0.16s
+                    trailingHasSpeech = false
+                } else {
+                    var trailingPeak: Float = 0
+                    for idx in lastCoreMLPartialSampleCount16kHz..<samples16kHz.count {
+                        let mag = abs(samples16kHz[idx])
+                        if mag > trailingPeak { trailingPeak = mag }
+                    }
+                    trailingHasSpeech = trailingPeak >= 0.015
+                }
+                if !trailingHasSpeech {
+                    return TranscribeResult(text: cachedPartial, provider: .parakeetCoreMLANE)
+                }
+            }
+
+            let text: String
+            if !samples16kHz.isEmpty {
+                text = try await coreMLParakeet.transcribe(samples16kHz: samples16kHz)
+            } else {
+                text = try await coreMLParakeet.transcribe(wavData: audio)
+            }
             return TranscribeResult(text: text, provider: .parakeetCoreMLANE)
+        }
+        if activeDictationUsesLfm3Omni {
+            defer {
+                activeDictationUsesLfm3Omni = false
+            }
+            let audioBase64 = audio.base64EncodedString()
+            if model.preferences.liveTranslationEnabled {
+                let targetLanguage = model.translationLanguageLabel(
+                    for: model.preferences.translationTargetLanguage,
+                    in: model.translationTargetLanguageOptions
+                )
+                let translated = try await engineClient.omniTranslate(
+                    OmniTranslateRequest(
+                        audioBase64: audioBase64,
+                        sourceLanguage: "auto",
+                        targetLanguage: targetLanguage
+                    )
+                )
+                activeDictationLfm3AlreadyPolished = true
+                activeDictationLfm3AlreadyTranslated = true
+                return TranscribeResult(text: translated.text, provider: model.preferences.asrProvider)
+            }
+            let targetAppName = insertionTarget?.application?.localizedName
+                ?? insertionTarget?.application?.bundleIdentifier
+                ?? ""
+            let activeStyle = cleanupStyle(for: insertionTarget, preferredStyle: model.preferences.style)
+            let vocab = Array(
+                Set(model.preferences.dictionaryTerms + activeSessionEphemeralVocabulary)
+            ).sorted()
+            let dictated = try await engineClient.omniDictate(
+                OmniDictateRequest(
+                    audioBase64: audioBase64,
+                    style: activeStyle.rawValue,
+                    vocabulary: vocab,
+                    appContext: targetAppName
+                )
+            )
+            activeDictationLfm3AlreadyPolished = activeStyle != .raw
+            activeDictationLfm3AlreadyTranslated = false
+            return TranscribeResult(text: dictated.text, provider: model.preferences.asrProvider)
         }
         return try await engineClient.transcribe(audio: audio, provider: model.preferences.asrProvider)
     }
 
+    private func refreshDeckDictationStatus() {
+        guard let model else { return }
+        let phase: DeckDictationStatusPublisher.Phase
+        switch model.session.state {
+        case .idle:
+            phase = model.microphoneAuthorized && model.accessibilityTrusted ? .ready : .unavailable
+        case .listening:
+            if transcribingDictationSessionID == dictationSessionID { phase = .transcribing }
+            else { phase = audioCaptureHasStartedForSession ? .listening : .starting }
+        case .cleaning, .inserting:
+            phase = .processing
+        case .failed:
+            phase = .unavailable
+        }
+        deckDictationStatus.publish(phase)
+    }
+
     private func startDictation(model: AppModel) {
-        // Cancel any previous in-flight cleanup/transcription task so a slow prior
-        // dictation can never wake up late and paste stale text over this dictation.
+        // Cancel any previous in-flight cleanup/transcription task or silent upgrade so a slow
+        // prior dictation can never wake up late and paste stale text over this dictation.
         activeFinishDictationTask?.cancel()
         activeFinishDictationTask = nil
+        silentUpgradeTask?.cancel()
+        silentUpgradeTask = nil
         dictationSessionID &+= 1
+        transcribingDictationSessionID = nil
 
+        retroCaptureMonitor.setPaused(true, reason: .dictation)
         if commandModeController.isActive {
             commandModeController.pauseOpenMicForManualDictation()
         }
-        insertionTarget = insertionService.captureTarget()
+        if emberWalkieTalkieController.isActive {
+            emberWalkieTalkieController.pauseForManualDictation()
+        }
+        insertionTarget = lockedInsertionTarget ?? insertionService.captureTarget()
         activeSessionEphemeralVocabulary = model.preferences.localStreamPolish.activeWindowVocabularyEnabled
             ? ActiveWindowContextReader.captureEphemeralVocabulary(for: insertionTarget)
             : []
+        activeSessionCodeSnapshot = model.preferences.nextGenVoice.codeSpeakEnabled
+            ? codeSpeakContext.prepareSnapshot(for: insertionTarget)
+            : nil
         liveDraft = model.preferences.liveDraftInsertionEnabled
             ? insertionService.beginLiveDraft(target: insertionTarget)
             : nil
@@ -1304,11 +1953,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let usesDeepgram = model.isServiceModeReady
         let usesAppleSpeech = !usesDeepgram && model.preferences.asrProvider == .appleSpeech
         let usesCoreMLParakeet = !usesDeepgram && model.preferences.asrProvider == .parakeetCoreMLANE
+        let usesLfm3Omni = !usesDeepgram && model.preferences.asrProvider.isLfm3OmniFamily
         activeDictationUsesDeepgram = usesDeepgram
         activeDictationUsesAppleSpeech = usesAppleSpeech
         activeDictationUsesCoreMLParakeet = usesCoreMLParakeet
+        activeDictationUsesLfm3Omni = usesLfm3Omni
+        activeDictationLfm3AlreadyPolished = false
+        activeDictationLfm3AlreadyTranslated = false
         audioCapture.onPCM16Chunk = nil
-        if !usesDeepgram && model.preferences.asrProvider.isEngineBacked {
+        if !usesDeepgram && model.preferences.asrProvider.requiresPythonLegacyRuntime {
             audioCapture.onPCMChunk = { [weak self] data in
                 self?.streamingClient.sendPCMFloat32(data)
             }
@@ -1351,7 +2004,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try dgSession.start(
                     config: model.preferences.serviceMode,
                     sampleRate: Int(sampleRate.rounded()),
-                    apiKey: model.effectiveDeepgramAPIKey
+                    apiKey: model.effectiveDeepgramAPIKey,
+                    keyterms: model.preferences.dictionaryTerms + activeSessionEphemeralVocabulary
                 )
                 deepgramStreamingSession = dgSession
                 audioCapture.onPCM16Chunk = { [weak dgSession] pcm16Data in
@@ -1363,12 +2017,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { [coreMLParakeet] in
                     try? await coreMLParakeet.prepareIfNeeded()
                 }
-            } else {
+            } else if usesLfm3Omni {
+                streamingClient.cancel()
+            } else if model.preferences.asrProvider.requiresPythonLegacyRuntime {
                 streamingClient.connect(
                     provider: model.preferences.asrProvider,
                     sampleRate: sampleRate,
                     translation: streamingTranslationConfiguration(for: model)
                 )
+            } else {
+                streamingClient.cancel()
             }
             let cueDuration = recordingCuePlayer.playStartCue(preferences: model.preferences)
             pendingAudioCaptureStartTask?.cancel()
@@ -1377,8 +2035,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let generation = dictationCaptureGeneration
             audioCaptureHasStartedForSession = false
 
-            let beginAudioCapture: @MainActor () -> Void = { [weak self, weak model] in
-                guard let self, let model else { return }
+            let gainBoost = model.activeMicVoiceProfile?.recommendedGainBoost ?? 1.0
+            let delaySeconds = cueDuration > 0.005 ? min(cueDuration + 0.03, 0.28) : 0.0
+            pendingAudioCaptureStartTask = Task { @MainActor [weak self, weak model] in
+                if delaySeconds > 0 {
+                    do {
+                        try await Task.sleep(for: .seconds(delaySeconds))
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled, let self, let model else { return }
+                self.pendingAudioCaptureStartTask = nil
                 guard self.dictationCaptureGeneration == generation,
                       model.session.state == .listening else {
                     return
@@ -1387,11 +2055,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if model.preferences.muteBackgroundAudioWhileDictating {
                         self.backgroundAudioMuter.beginDictationMute()
                     }
-                    _ = try self.audioCapture.start(deviceUID: model.preferences.microphoneID)
+                    _ = try await self.audioCapture.startAsync(
+                        deviceUID: model.preferences.microphoneID,
+                        gainBoost: gainBoost
+                    )
+                    guard !Task.isCancelled,
+                          self.dictationCaptureGeneration == generation,
+                          model.session.state == .listening else {
+                        self.audioCapture.stop()
+                        self.backgroundAudioMuter.endDictationMute()
+                        return
+                    }
                     self.audioCaptureHasStartedForSession = true
+                    let appLabel = self.insertionTarget?.application?.localizedName
+                        ?? self.insertionTarget?.application?.bundleIdentifier
+                    DataPathMonitor.shared.beginEarsCapture(
+                        provider: model.preferences.asrProvider.displayName,
+                        targetApp: appLabel
+                    )
                     if usesCoreMLParakeet {
                         self.startCoreMLParakeetLivePartials(model: model)
                     }
+                } catch is CancellationError {
+                    self.backgroundAudioMuter.endDictationMute()
                 } catch {
                     self.backgroundAudioMuter.endDictationMute()
                     self.coreMLPartialTask?.cancel()
@@ -1407,25 +2093,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.cancelLiveDraftIfNeeded()
                     self.hideOverlay()
                     self.commandModeController.resumeOpenMicIfActive()
+                    self.emberWalkieTalkieController.resumeAfterManualDictation()
+                    self.retroCaptureMonitor.setPaused(false, reason: .dictation)
                 }
-            }
-
-            if cueDuration > 0.005 {
-                // Wait asynchronously off the main thread so the HUD draw-in animation
-                // and Deepgram/engine stream connect immediately with 0ms UI freeze.
-                let delaySeconds = min(cueDuration + 0.03, 0.28)
-                pendingAudioCaptureStartTask = Task { @MainActor [weak self] in
-                    do {
-                        try await Task.sleep(for: .seconds(delaySeconds))
-                    } catch {
-                        return
-                    }
-                    guard !Task.isCancelled, let self else { return }
-                    self.pendingAudioCaptureStartTask = nil
-                    beginAudioCapture()
-                }
-            } else {
-                beginAudioCapture()
             }
         } catch {
             backgroundAudioMuter.endDictationMute()
@@ -1446,6 +2116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             cancelLiveDraftIfNeeded()
             hideOverlay()
             commandModeController.resumeOpenMicIfActive()
+            emberWalkieTalkieController.resumeAfterManualDictation()
+            retroCaptureMonitor.setPaused(false, reason: .dictation)
         }
     }
 
@@ -1473,25 +2145,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let capturedTarget = insertionTarget
         var capturedLiveDraft = liveDraft
         let capturedEphemeralVocabulary = activeSessionEphemeralVocabulary
+        let capturedCodeSnapshot = activeSessionCodeSnapshot
         if dictationSessionID == sessionID {
             insertionTarget = nil
             liveDraft = nil
             activeSessionEphemeralVocabulary = []
+            activeSessionCodeSnapshot = nil
         }
 
         defer {
             if dictationSessionID == sessionID {
                 activeSessionEphemeralVocabulary = []
+                activeSessionCodeSnapshot = nil
                 backgroundAudioMuter.endDictationMute()
                 pendingAudioCaptureStartTask?.cancel()
                 pendingAudioCaptureStartTask = nil
                 dictationCaptureGeneration &+= 1
+                transcribingDictationSessionID = nil
                 audioCaptureHasStartedForSession = false
                 coreMLPartialTask?.cancel()
                 coreMLPartialTask = nil
                 pendingDictationFinishTask = nil
                 activeFinishDictationTask = nil
+                refreshDeckDictationStatus()
                 commandModeController.resumeOpenMicIfActive()
+                emberWalkieTalkieController.resumeAfterManualDictation()
+                retroCaptureMonitor.setPaused(false, reason: .dictation)
             }
         }
 
@@ -1518,9 +2197,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let audio: Data
+        let samples16kHz: [Float]
         do {
-            audio = try audioCapture.stopWAVData()
+            let needsWAVPayload = !activeDictationUsesCoreMLParakeet && !activeDictationUsesAppleSpeech
+            let captured = try audioCapture.stopCapturingAudio(encodeWAV: needsWAVPayload)
+            audio = captured.wavData
+            samples16kHz = captured.samples16kHz
+            transcribingDictationSessionID = sessionID
             audioCaptureHasStartedForSession = false
+            DataPathMonitor.shared.endEarsCapture(sampleCount16k: samples16kHz.count)
             backgroundAudioMuter.endDictationMute()
             recordingCuePlayer.playStopCue(preferences: model.preferences)
             model.statusText = "Transcribing"
@@ -1547,7 +2232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let transcript: TranscribeResult
         do {
-            transcript = try await transcribeFinishedDictation(audio: audio, model: model)
+            transcript = try await transcribeFinishedDictation(audio: audio, samples16kHz: samples16kHz, model: model)
         } catch {
             guard !Task.isCancelled, dictationSessionID == sessionID else { return }
             recordingCuePlayer.playEmptyCue(preferences: model.preferences)
@@ -1618,6 +2303,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        // 1a. Continuous Hands-Free Ember Walkie-Talkie Mode (#7: "walkie talkie with ember", "voice chat with ember", …)
+        if let walkieDirective = EmberWalkieTalkieParser.parse(
+            rawTranscript,
+            isLoopActive: emberWalkieTalkieController.isActive
+        ) {
+            model.session.reset()
+            streamingClient.cancel()
+            cancelAppleSpeechIfNeeded()
+            if let draft = capturedLiveDraft {
+                insertionService.cancelLiveDraft(draft)
+            }
+            hideOverlay()
+            switch walkieDirective {
+            case .start(let initialPrompt):
+                await emberWalkieTalkieController.start(model: model, initialPrompt: initialPrompt)
+            case .stop:
+                emberWalkieTalkieController.stop(model: model)
+            case .cancelSpeech:
+                break
+            }
+            return
+        }
+
         // 1b. Voice summon for the Ember agent ("Ember", "Call Ember", "Talk to Ember", …)
         if let emberSummon = EmberVoiceCommandParser.parse(rawTranscript) {
             model.session.reset()
@@ -1653,6 +2361,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 insertionService.cancelLiveDraft(draft)
             }
             hideOverlay()
+            return
+        }
+
+        // 2b. Chained Voice Action Macros ("Pipeline Snippets", #6)
+        if model.preferences.nextGenVoice.voiceActionMacrosEnabled,
+           let matchedMacro = VoiceActionMacroParser.match(
+               rawTranscript,
+               in: model.preferences.nextGenVoice.voiceActionMacros
+           )
+        {
+            model.session.reset()
+            streamingClient.cancel()
+            cancelAppleSpeechIfNeeded()
+            if let draft = capturedLiveDraft {
+                insertionService.cancelLiveDraft(draft)
+            }
+            showOverlay(
+                text: "Running \(matchedMacro.macro.name)…",
+                styleName: "Voice Macro",
+                level: 0,
+                anchorFrame: activeOverlayAnchor
+            )
+            let outcome = await voiceMacroExecutor.execute(
+                matchedMacro,
+                target: capturedTarget,
+                insertionService: insertionService,
+                model: model
+            ) { [weak self] stepStatus in
+                guard let self else { return }
+                self.showOverlay(
+                    text: stepStatus,
+                    styleName: matchedMacro.macro.name,
+                    level: 0,
+                    anchorFrame: self.activeOverlayAnchor
+                )
+            }
+            model.statusText = outcome.summary
+            showOverlay(
+                text: outcome.summary,
+                styleName: outcome.failed ? "Macro Failed" : "Macro Done",
+                level: 0,
+                anchorFrame: activeOverlayAnchor
+            )
+            scheduleOverlayAutoHide(after: outcome.failed ? 2.6 : 1.8)
             return
         }
 
@@ -1701,6 +2453,124 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !Task.isCancelled, dictationSessionID == sessionID else { return }
         }
 
+        // 4.5 Modular System Graph Router (user-editable Logic Router -> Translator / Save Memory / Outputs)
+        let graphPlan = ModularGraphEvaluator.evaluate(
+            text: rawTranscript,
+            graph: model.preferences.nextGenVoice.modularSystemGraph
+        )
+        if graphPlan.action == .translate,
+           !graphPlan.payloadText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let targetLang = graphPlan.targetLanguage ?? "Spanish"
+            let langCode = DataPathMonitor.isoLanguageCode(for: targetLang)
+            let startedAt = Date()
+            model.session.releaseHotkey(finalTranscript: rawTranscript)
+            model.statusText = "Translating to \(targetLang)…"
+            showOverlay(
+                text: "Logic → \(targetLang)…",
+                styleName: graphPlan.matchedRuleName ?? "Logic Router",
+                level: 0,
+                anchorFrame: activeOverlayAnchor
+            )
+
+            var translated = await model.translateTextZeroConfig(
+                graphPlan.payloadText,
+                targetLanguageCode: langCode,
+                targetLanguageName: targetLang
+            )
+            if (translated == nil || translated?.isEmpty == true),
+               let omni = try? await model.engineClient.omniRoute(
+                   OmniRouteRequest(
+                       text: "Translate the following text to \(targetLang). Output ONLY the translation: \(graphPlan.payloadText)",
+                       vocabulary: model.preferences.dictionaryTerms,
+                       speak: graphPlan.sendToMouth,
+                       hasActiveContext: false,
+                       recallMemories: false
+                   )
+               ),
+               !omni.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                translated = TextInsertionEdit.sanitizedInsertionText(omni.text)
+            }
+
+            if let translated, !translated.isEmpty {
+                guard !Task.isCancelled, dictationSessionID == sessionID else { return }
+                let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+                DataPathMonitor.shared.recordGraphPlan(graphPlan, outputText: translated, latencyMs: latencyMs)
+                model.session.finishCleanup(translated)
+                if graphPlan.sendToPaste {
+                    await insertFinalText(
+                        translated,
+                        target: capturedTarget,
+                        liveDraft: &capturedLiveDraft,
+                        sessionID: sessionID,
+                        model: model,
+                        successStatus: "Logic → \(targetLang)",
+                        learnable: false
+                    )
+                } else {
+                    model.statusText = "Translated to \(targetLang)"
+                    showOverlay(
+                        text: translated,
+                        styleName: graphPlan.matchedRuleName ?? targetLang,
+                        level: 0,
+                        anchorFrame: activeOverlayAnchor
+                    )
+                    scheduleOverlayAutoHide(after: 2.2)
+                }
+                if graphPlan.sendToMouth {
+                    OmniVoiceSpeaker.shared.speak(
+                        translated,
+                        engineClient: model.engineClient,
+                        preferLfm3: model.isLfm3AudioInstalled,
+                        language: langCode
+                    )
+                }
+                await model.recordDictationTranscript(
+                    rawText: rawTranscript,
+                    cleanedText: translated,
+                    source: "logic_router_\(langCode)"
+                )
+                return
+            }
+            guard !Task.isCancelled, dictationSessionID == sessionID else { return }
+        } else if graphPlan.action == .saveMemory,
+                  !graphPlan.payloadText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let fact = graphPlan.payloadText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let startedAt = Date()
+            model.session.releaseHotkey(finalTranscript: rawTranscript)
+            await model.saveOmniMemory(category: "fact", content: fact, tags: ["voice"], importance: 4)
+            guard !Task.isCancelled, dictationSessionID == sessionID else { return }
+            let latencyMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            DataPathMonitor.shared.recordGraphPlan(graphPlan, outputText: "Remembered: \(fact)", latencyMs: latencyMs)
+            model.session.finishCleanup(fact)
+            if graphPlan.sendToPaste {
+                await insertFinalText(
+                    fact,
+                    target: capturedTarget,
+                    liveDraft: &capturedLiveDraft,
+                    sessionID: sessionID,
+                    model: model,
+                    successStatus: "Saved to Memory",
+                    learnable: false
+                )
+            } else {
+                showOverlay(
+                    text: "Remembered: \(fact)",
+                    styleName: graphPlan.matchedRuleName ?? "Save Memory",
+                    level: 0,
+                    anchorFrame: activeOverlayAnchor
+                )
+                scheduleOverlayAutoHide(after: 2.2)
+            }
+            if graphPlan.sendToMouth {
+                OmniVoiceSpeaker.shared.speak(
+                    "Got it, I'll remember \(fact).",
+                    engineClient: model.engineClient,
+                    preferLfm3: model.isLfm3AudioInstalled
+                )
+            }
+            return
+        }
+
         // 5. Inline Voice Translation ("in Spanish, ..." / "translate to Japanese, ...")
         if let inlineTranslation = InlineTranslationParser.parse(rawTranscript) {
             model.session.releaseHotkey(finalTranscript: rawTranscript)
@@ -1727,7 +2597,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     successStatus: "Translated to \(inlineTranslation.targetLanguageName)",
                     learnable: false
                 )
-                await model.refreshTranscripts(updateStatus: false)
+                await model.recordDictationTranscript(
+                    rawText: rawTranscript,
+                    cleanedText: translated,
+                    source: "inline_translation"
+                )
                 return
             }
             guard !Task.isCancelled, dictationSessionID == sessionID else { return }
@@ -1741,18 +2615,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if model.preferences.style == .neutral {
             polishingBadge = model.preferences.llmCleanupEnabled ? "Standard · Hybrid" : "Standard · Local"
         } else if model.preferences.llmCleanupEnabled {
+            let warmLabel = model.activeCleanupAgentDescriptor()?.warmTransport == .claudeStreamJSON
+                ? "Warming Claude"
+                : "Warming ACP"
             polishingBadge = model.isActiveCleanupAgentColdACP
-                ? "\(model.preferences.style.displayName) · Warming ACP"
+                ? "\(model.preferences.style.displayName) · \(warmLabel)"
                 : "Polishing (\(model.resolvedUnifiedAILabel))…"
         } else {
             polishingBadge = model.preferences.style.displayName
         }
         showOverlay(text: rawTranscript, styleName: polishingBadge, anchorFrame: activeOverlayAnchor)
 
+        let effectiveCleanupStyle = cleanupStyle(for: capturedTarget, preferredStyle: model.preferences.style)
+        let activeCustomForHints = model.activeCustomStyle
+        let needsProsody = (activeCustomForHints?.prosodyPunctuationEnabled ?? model.preferences.nextGenVoice.prosodyPunctuationEnabled)
+            && effectiveCleanupStyle != .raw
+        let needsCodeSpeak = (activeCustomForHints?.codeSpeakEnabled ?? model.preferences.nextGenVoice.codeSpeakEnabled)
+            && effectiveCleanupStyle != .raw
+        let activeMicProfile = model.activeMicVoiceProfile
+        let prosodyAnalysis: ProsodyAnalysis? = needsProsody
+            ? await Task.detached(priority: .userInitiated) {
+                ProsodyAnalyzer.analyze(samples16kHz: samples16kHz, profile: activeMicProfile)
+            }.value
+            : nil
+        let resolvedCodeSnapshot: RepoCodeSnapshot? = needsCodeSpeak
+            ? (await codeSpeakContext.currentSnapshot(for: capturedTarget) ?? capturedCodeSnapshot)
+            : nil
+
         let finalText: String
+        var instantUpgradeContext: (style: StyleProfile, appContext: String, codeSnapshot: RepoCodeSnapshot?)? = nil
         if let literalText = literalPayload(from: rawTranscript) {
             finalText = TextInsertionEdit.sanitizedInsertionText(literalText)
             model.statusText = "Literal mode"
+        } else if activeDictationLfm3AlreadyPolished {
+            activeDictationLfm3AlreadyPolished = false
+            let resolvedText = effectiveCleanupStyle == .raw
+                ? rawTranscript
+                : SelfCorrectionResolver.resolve(rawTranscript).text
+            finalText = TextInsertionEdit.sanitizedInsertionText(resolvedText)
+            model.statusText = activeDictationLfm3AlreadyTranslated
+                ? "LFM3 1-Pass Translate"
+                : "LFM3 1-Pass Polish"
         } else {
             let cleanupStyle = cleanupStyle(for: capturedTarget, preferredStyle: model.preferences.style)
             let baseAppName = capturedTarget?.application?.localizedName
@@ -1767,19 +2670,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 appContext = baseAppName
             }
-            do {
-                let cleanup = try await model.performCleanup(
+
+            // #1 Zero-Latency "Instant Paste + Silent Upgrade":
+            // In LLM-first styles (.professional/.concise/.expanded or an always-AI custom style),
+            // commit the <15 ms zero-LLM result immediately (including into an active Live Type Draft!)
+            // and silently upgrade in place if the background LLM finishes cleanly before the user types.
+            let activeCustom = model.activeCustomStyle
+            let wantsInstantPasteForStyle: Bool = {
+                if let activeCustom {
+                    return activeCustom.aiMode == .alwaysAI && activeCustom.instantPasteSilentUpgrade
+                }
+                return model.preferences.nextGenVoice.instantPasteSilentUpgradeEnabled
+                    && cleanupStyle != .raw
+                    && cleanupStyle != .neutral
+            }()
+            let shouldUseInstantPasteSilentUpgrade =
+                wantsInstantPasteForStyle
+                && model.preferences.llmCleanupEnabled
+                && !model.preferences.liveTranslationEnabled
+
+            if shouldUseInstantPasteSilentUpgrade {
+                let fastOutcome = await model.performLocalFastCleanup(
                     rawTranscript: rawTranscript,
                     style: cleanupStyle,
-                    appContext: appContext,
-                    ephemeralVocabulary: capturedEphemeralVocabulary
+                    ephemeralVocabulary: capturedEphemeralVocabulary,
+                    prosodyAnalysis: prosodyAnalysis,
+                    codeSnapshot: resolvedCodeSnapshot
                 )
                 guard !Task.isCancelled, dictationSessionID == sessionID else { return }
-                finalText = TextInsertionEdit.sanitizedInsertionText(cleanup.text)
-            } catch {
-                guard !Task.isCancelled, dictationSessionID == sessionID else { return }
-                finalText = TextInsertionEdit.sanitizedInsertionText(lightlyPunctuate(rawTranscript))
-                model.statusText = "Cleanup skipped"
+                finalText = TextInsertionEdit.sanitizedInsertionText(fastOutcome.text)
+                instantUpgradeContext = (cleanupStyle, appContext, resolvedCodeSnapshot)
+            } else {
+                do {
+                    let cleanup = try await model.performCleanup(
+                        rawTranscript: rawTranscript,
+                        style: cleanupStyle,
+                        appContext: appContext,
+                        ephemeralVocabulary: capturedEphemeralVocabulary,
+                        prosodyAnalysis: prosodyAnalysis,
+                        codeSnapshot: resolvedCodeSnapshot
+                    )
+                    guard !Task.isCancelled, dictationSessionID == sessionID else { return }
+                    finalText = TextInsertionEdit.sanitizedInsertionText(cleanup.text)
+                } catch {
+                    guard !Task.isCancelled, dictationSessionID == sessionID else { return }
+                    finalText = TextInsertionEdit.sanitizedInsertionText(lightlyPunctuate(rawTranscript))
+                    model.statusText = "Cleanup skipped"
+                }
             }
         }
 
@@ -1794,7 +2731,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let insertionText = await translatedTextIfNeeded(finalText, model: model)
+        let alreadyTranslatedByLfm3 = activeDictationLfm3AlreadyTranslated
+        activeDictationLfm3AlreadyTranslated = false
+        let insertionText = alreadyTranslatedByLfm3
+            ? finalText
+            : await translatedTextIfNeeded(finalText, model: model)
         guard !Task.isCancelled, dictationSessionID == sessionID else { return }
         model.session.finishCleanup(insertionText)
         let speakingSeconds = max(1.0, Date.timeIntervalSinceReferenceDate - dictationPressedAt)
@@ -1808,8 +2749,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             successStatus: model.preferences.liveTranslationEnabled ? "Translated text inserted" : "Inserted",
             learnable: true
         )
+        if let upgrade = instantUpgradeContext {
+            scheduleSilentLLMUpgrade(
+                insertedText: insertionText,
+                rawTranscript: rawTranscript,
+                style: upgrade.style,
+                appContext: upgrade.appContext,
+                ephemeralVocabulary: capturedEphemeralVocabulary,
+                codeSnapshot: upgrade.codeSnapshot,
+                target: capturedTarget,
+                sessionID: sessionID,
+                model: model
+            )
+        }
+        if activeDictationLfm3AlreadyPolished {
+            DataPathMonitor.shared.recordDictationPass(
+                provider: model.preferences.asrProvider.displayName,
+                style: model.preferences.style.displayName,
+                polishedText: insertionText,
+                translated: alreadyTranslatedByLfm3,
+                latencyMs: Int((speakingSeconds * 1000).rounded())
+            )
+        } else {
+            DataPathMonitor.shared.recordDictationPass(
+                provider: model.preferences.asrProvider.displayName,
+                style: model.preferences.style.displayName,
+                polishedText: insertionText,
+                translated: model.preferences.liveTranslationEnabled,
+                latencyMs: Int((speakingSeconds * 1000).rounded())
+            )
+        }
         model.recordDictationStats(text: insertionText, speakingSeconds: speakingSeconds, appName: targetAppName)
-        await model.refreshTranscripts(updateStatus: false)
+        await model.recordDictationTranscript(
+            rawText: rawTranscript,
+            cleanedText: insertionText,
+            source: "dictation",
+            durationMs: Int((speakingSeconds * 1000).rounded())
+        )
+    }
+
+    /// Background second stage of #1 Zero-Latency "Instant Paste + Silent Upgrade".
+    private func scheduleSilentLLMUpgrade(
+        insertedText: String,
+        rawTranscript: String,
+        style: StyleProfile,
+        appContext: String,
+        ephemeralVocabulary: [String],
+        codeSnapshot: RepoCodeSnapshot?,
+        target: TextInsertionService.Target?,
+        sessionID: UInt64,
+        model: AppModel
+    ) {
+        silentUpgradeTask?.cancel()
+        silentUpgradeTask = Task { @MainActor [weak self, weak model] in
+            defer { self?.silentUpgradeTask = nil }
+            guard let self, let model else { return }
+
+            let llmTask = Task { @MainActor in
+                await model.performLLMUpgradeCleanup(
+                    rawTranscript: rawTranscript,
+                    style: style,
+                    appContext: appContext,
+                    ephemeralVocabulary: ephemeralVocabulary,
+                    codeSnapshot: codeSnapshot
+                )
+            }
+            let timeoutTask = Task {
+                try? await Task.sleep(for: .milliseconds(2_200))
+                llmTask.cancel()
+            }
+            let upgradeResult = await llmTask.value
+            timeoutTask.cancel()
+
+            guard !Task.isCancelled,
+                  self.dictationSessionID == sessionID,
+                  model.session.state == .idle,
+                  let upgraded = upgradeResult,
+                  upgraded.llmApplied
+            else {
+                return
+            }
+
+            let sanitizedUpgrade = TextInsertionEdit.sanitizedInsertionText(upgraded.text)
+            guard !sanitizedUpgrade.isEmpty, sanitizedUpgrade != insertedText else { return }
+
+            let swapped = await self.insertionService.replaceRecentInsertion(
+                previousText: insertedText,
+                with: sanitizedUpgrade,
+                target: target
+            )
+            if swapped {
+                self.lastLearnableInsertion = sanitizedUpgrade
+                model.updateLatestTranscriptText(from: insertedText, to: sanitizedUpgrade)
+                model.statusText = "Polished ✨"
+                self.showOverlay(
+                    text: "Polished ✨",
+                    styleName: style.displayName,
+                    level: 0,
+                    anchorFrame: self.activeOverlayAnchor
+                )
+                self.scheduleOverlayAutoHide(after: 0.9, resetSession: false)
+            }
+        }
     }
 
     private func translatedTextIfNeeded(_ text: String, model: AppModel) async -> String {
@@ -1840,10 +2881,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @discardableResult
     private func commitLearnedCorrection(_ correction: LearnedCorrection, model: AppModel) -> String? {
-        guard let entry = model.upsertLearnedCorrection(correction) else { return nil }
-        model.statusText = "Learned “\(correction.to)”"
-        learnedWordToast.show(correction: correction, entryID: entry.id)
-        return entry.id
+        guard let result = model.upsertLearnedCorrectionWithPrevious(correction) else { return nil }
+        model.statusText = "Added “\(correction.to)” to dictionary"
+        learnedWordToast.show(
+            correction: correction,
+            entryID: result.entry.id,
+            previousEntry: result.previous,
+            theme: model.activeTheme,
+            appearanceMode: model.preferences.appearanceMode
+        )
+        return result.entry.id
     }
 
     @discardableResult
@@ -1870,7 +2917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if insertionService.commitLiveDraft(finalText, draft: &draft) {
                 capturedLiveDraft = nil
                 model.statusText = successStatus
-                overlay.commitAndHide(mode: model.activeTheme.commitAnimationMode)
+                commitOverlayAnimation(target: target, committedText: finalText)
                 model.session.reset()
                 if learnable {
                     lastLearnableInsertion = finalText
@@ -1889,7 +2936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try await insertionService.insert(finalText, target: target)
             guard dictationSessionID == sessionID else { return }
             model.statusText = successStatus
-            overlay.commitAndHide(mode: model.activeTheme.commitAnimationMode)
+            commitOverlayAnimation(target: target, committedText: finalText)
             model.session.reset()
             if learnable {
                 lastLearnableInsertion = finalText
@@ -2050,7 +3097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func literalPayload(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowered = trimmed.lowercased()
-        for prefix in ["literal mode", "raw dictation"] where lowered.hasPrefix(prefix) {
+        for prefix in ["literal mode", "raw dictation", "pure dictation", "pure mode"] where lowered.hasPrefix(prefix) {
             return String(trimmed.dropFirst(prefix.count))
                 .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,:;!?")))
         }
@@ -2097,10 +3144,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// so both the live caption HUD and "Live type draft into cursor" update in real time.
     private func startCoreMLParakeetLivePartials(model: AppModel) {
         coreMLPartialTask?.cancel()
+        lastCoreMLPartialRawText = ""
+        lastCoreMLPartialSampleCount16kHz = 0
         coreMLPartialTask = Task { @MainActor [weak self, weak model] in
             var lastSampleCount = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(750))
+                try? await Task.sleep(for: .milliseconds(650))
                 guard !Task.isCancelled, let self, let model, model.session.state == .listening else {
                     break
                 }
@@ -2112,6 +3161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     let partial = try await self.coreMLParakeet.transcribe(samples16kHz: snapshot.samples)
                     guard !Task.isCancelled, model.session.state == .listening else { break }
+                    let cleanedRawPartial = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanedRawPartial.isEmpty {
+                        self.lastCoreMLPartialRawText = cleanedRawPartial
+                        self.lastCoreMLPartialSampleCount16kHz = snapshot.samples.count
+                    }
                     let displayText = await LocalDictationCleanupService.polishLivePartial(
                         partial,
                         polishConfig: model.preferences.localStreamPolish,
@@ -2152,11 +3206,150 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard now.timeIntervalSince(lastLevelOverlayUpdate) >= 0.08 else { return }
 
         lastLevelOverlayUpdate = now
-        showOverlay(
-            text: model.captionText,
-            styleName: model.preferences.style.displayName,
-            level: level,
-            anchorFrame: activeOverlayAnchor
+        overlay.updateLevel(level)
+        DataPathMonitor.shared.updateMicLevel(level)
+    }
+
+    // MARK: - Native Scrawl Capture & Cursor-Anchored Quick HUD
+
+    private func startLocalVoiceBridge() {
+        let parakeet = coreMLParakeet
+        let bridge = localVoiceBridge
+        EngineSupervisor.shared.onEngineBecameOnline = {
+            Task.detached(priority: .utility) {
+                await bridge.registerWithEngine()
+            }
+        }
+        Task.detached(priority: .utility) {
+            let started = await bridge.start { wavData, _ in
+                try await parakeet.transcribe(wavData: wavData)
+            }
+            if started, let url = bridge.baseURLString {
+                let token = bridge.token
+                await MainActor.run {
+                    EngineSupervisor.shared.voiceBridgeCredentials = (url: url, token: token)
+                }
+                await bridge.registerWithEngine()
+            }
+        }
+    }
+
+    private func configureScrawlControllers(model: AppModel) {
+        scrawlQuickHUD.onStartCapture = { [weak self, weak model] mode in
+            guard let self, let model else { return }
+            self.beginScrawlSelection(mode: mode, model: model)
+        }
+
+        scrawlQuickHUD.onCopyOnly = { [weak model] item in
+            ScrawlPasteService.copyToClipboard(item: item)
+            model?.statusText = "Copied Scrawl (\(item.appName)) to clipboard"
+        }
+
+        scrawlQuickHUD.onPasteHere = { [weak model] item, targetApp, focusedElement in
+            guard let model else { return }
+            let includeImage = model.preferences.nextGenVoice.scrawlPasteAttachesContactSheet
+            Task { @MainActor in
+                await ScrawlPasteService.pasteHere(
+                    item: item,
+                    targetApplication: targetApp,
+                    focusedElement: focusedElement,
+                    includeContactSheet: includeImage
+                )
+                model.statusText = "Pasted Scrawl (\(item.appName))"
+            }
+        }
+
+        scrawlCaptureService.onFinishAndPresentHUD = { [weak self, weak model] memory in
+            guard let self, let model else { return }
+            let dir = ScrawlBundleStore.resolvedCapturesDirectory(
+                configuredPath: model.preferences.nextGenVoice.scrawlCapturesDirectory
+            )
+            // Automatically place the finished Scrawl on the macOS clipboard so standard ⌘V pastes immediately
+            ScrawlPasteService.copyToClipboard(item: memory)
+            model.statusText = "Saved Scrawl (\(memory.keyframeCount) frames) — copied to clipboard (⌘V)"
+            self.scrawlQuickHUD.present(
+                capturesDirectory: dir,
+                targetApp: self.scrawlPendingTargetApp,
+                focusedElement: self.scrawlPendingFocusedElement,
+                selectBundleID: memory.id,
+                statusBadge: "Copied · ⌘V or Enter"
+            )
+        }
+
+        scrawlCaptureService.onCancelCapture = { [weak model] in
+            model?.statusText = "Scrawl capture cancelled"
+        }
+    }
+
+    private func triggerScrawlHUD(model: AppModel) {
+        let dir = ScrawlBundleStore.resolvedCapturesDirectory(
+            configuredPath: model.preferences.nextGenVoice.scrawlCapturesDirectory
         )
+
+        // Pressing the Scrawl hotkey/button while actively recording stops & packs the bundle,
+        // then pops open the cursor-anchored Quick HUD with the new capture selected!
+        if scrawlCaptureService.isCapturing {
+            model.statusText = "Packing Scrawl capture…"
+            let parakeet = coreMLParakeet
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.scrawlCaptureService.stopAndPack(
+                    transcriber: { samples in
+                        (try? await parakeet.transcribe(samples16kHz: samples)) ?? ""
+                    },
+                    capturesDirectory: dir
+                )
+            }
+            return
+        }
+
+        if scrawlCaptureService.isPacking {
+            return
+        }
+
+        // Capture the target app & focused text field right before popping up the Quick HUD
+        let target = insertionService.captureTarget()
+        scrawlPendingTargetApp = target.application
+        scrawlPendingFocusedElement = target.focusedElement
+
+        scrawlQuickHUD.toggle(
+            capturesDirectory: dir,
+            targetApp: target.application,
+            focusedElement: target.focusedElement
+        )
+    }
+
+    private func beginScrawlSelection(mode: ScrawlCaptureMode, model: AppModel) {
+        if !ScrawlCaptureService.hasScreenRecordingPermission() {
+            _ = ScrawlCaptureService.requestScreenRecordingPermission()
+            model.statusText = "Grant Screen Recording permission in System Settings to record Scrawls"
+            return
+        }
+
+        let dir = ScrawlBundleStore.resolvedCapturesDirectory(
+            configuredPath: model.preferences.nextGenVoice.scrawlCapturesDirectory
+        )
+        let micUID = model.preferences.microphoneID
+        let parakeet = coreMLParakeet
+
+        scrawlRegionSelector.beginSelection(mode: mode) { [weak self, weak model] selection in
+            guard let self, let model else { return }
+            guard let selection else {
+                model.statusText = "Scrawl selection cancelled"
+                return
+            }
+            let markupModifier = model.preferences.nextGenVoice.scrawlMarkupModifier
+            let markupHint = markupModifier == .none ? "click Draw" : "hold \(markupModifier.displayName)"
+            model.statusText = "Recording Scrawl (\(mode.title)) — \(markupHint) to mark up, press hotkey or Done to finish"
+            self.scrawlCaptureService.startCapture(
+                selection: selection,
+                microphoneUID: micUID,
+                transcriber: { samples in
+                    (try? await parakeet.transcribe(samples16kHz: samples)) ?? ""
+                },
+                capturesDirectory: dir,
+                markupModifier: markupModifier
+            )
+        }
     }
 }

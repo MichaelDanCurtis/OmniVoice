@@ -3,14 +3,16 @@ import Foundation
 /// Optional integration settings for delegating Ask AI requests to Ember (hosted on Fuego)
 /// and invoking local Inferno agent sessions.
 ///
-/// Command Mode / Computer Use remains native to OmniSpeak regardless of this setting.
+/// Command Mode / Computer Use remains native to OmniCadence regardless of this setting.
 public struct EmberDelegationConfiguration: Codable, Equatable, Sendable {
-    public static let defaultServerURL = "https://fuego.curtishome.org"
+    /// Empty by default — personal Fuego server URLs must come from user settings/config/env, never hardcoded in source.
+    public static let defaultServerURL = ""
+    public static let placeholderServerURL = "https://fuego.example.com"
     public static let defaultInfernoAgentID = "claude"
 
     /// When true (and configured), voice "ask ai …" and Ask AI Workspace delegate to Ember.
     public var enabled: Bool
-    /// Base Fuego/Ember server URL (e.g. `https://fuego.curtishome.org`), or a full custom endpoint URL.
+    /// Base Fuego/Ember server URL (e.g. `https://fuego.example.com`), or a full custom endpoint URL.
     public var serverURL: String
     /// Fuego company ID for `/api/companies/:companyId/ember/:agentId`.
     public var companyID: String

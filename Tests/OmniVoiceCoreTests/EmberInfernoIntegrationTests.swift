@@ -7,10 +7,12 @@ final class EmberInfernoIntegrationTests: XCTestCase {
         var prefs = OmniVoicePreferences.defaults
         XCTAssertFalse(prefs.emberDelegation.enabled)
         XCTAssertFalse(prefs.emberDelegation.isConfigured)
+        XCTAssertTrue(prefs.emberDelegation.serverURL.isEmpty)
+        XCTAssertEqual(EmberDelegationConfiguration.placeholderServerURL, "https://fuego.example.com")
 
         prefs.emberDelegation = EmberDelegationConfiguration(
             enabled: true,
-            serverURL: "https://fuego.curtishome.org/",
+            serverURL: "https://fuego.example.com/",
             companyID: "comp-123",
             agentID: "ember-1",
             infernoAgentID: "antigravity"
@@ -18,11 +20,11 @@ final class EmberInfernoIntegrationTests: XCTestCase {
         XCTAssertTrue(prefs.emberDelegation.isConfigured)
         XCTAssertEqual(
             prefs.emberDelegation.conversationEndpointURL?.absoluteString,
-            "https://fuego.curtishome.org/api/companies/comp-123/ember/ember-1"
+            "https://fuego.example.com/api/companies/comp-123/ember/ember-1"
         )
         XCTAssertEqual(
             prefs.emberDelegation.messagesEndpointURL?.absoluteString,
-            "https://fuego.curtishome.org/api/companies/comp-123/ember/ember-1/messages"
+            "https://fuego.example.com/api/companies/comp-123/ember/ember-1/messages"
         )
 
         let encoded = try JSONEncoder().encode(prefs)
@@ -98,7 +100,7 @@ final class EmberInfernoIntegrationTests: XCTestCase {
         XCTAssertEqual(receipt?.sessionID, "sess-99")
         XCTAssertEqual(receipt?.outcomeKind, "chat")
 
-        XCTAssertTrue(AgentRegistry.defaultBuiltIns.contains(where: { $0.id == "inferno" }))
+        XCTAssertFalse(AgentRegistry.defaultBuiltIns.contains(where: { $0.id == "inferno" }))
     }
 
     func testEmberVoiceCommandParserMatchesSummonAndGuardsProse() {

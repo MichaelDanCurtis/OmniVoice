@@ -15,11 +15,16 @@ struct AuthSession: Codable, Equatable {
 /// Persists the ``AuthSession`` in the macOS Keychain as a JSON blob. Mirrors
 /// `HuggingFaceTokenStore`: update-then-add, device-only after first unlock.
 struct AuthSessionStore {
-    private let service = "com.omnispeak.auth"
+    private let service = "com.omnicadence.auth"
+    private let legacyService = "com.omnispeak.auth"
     private let account = "session"
 
     func load() -> AuthSession? {
-        var query = baseQuery()
+        load(service: service) ?? load(service: legacyService)
+    }
+
+    private func load(service targetService: String) -> AuthSession? {
+        var query = baseQuery(service: targetService)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -35,13 +40,13 @@ struct AuthSessionStore {
         let data = try JSONEncoder().encode(session)
 
         let attributes = [kSecValueData as String: data]
-        let status = SecItemUpdate(baseQuery() as CFDictionary, attributes as CFDictionary)
+        let status = SecItemUpdate(baseQuery(service: service) as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess {
             return
         }
 
         if status == errSecItemNotFound {
-            var item = baseQuery()
+            var item = baseQuery(service: service)
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             let addStatus = SecItemAdd(item as CFDictionary, nil)
@@ -55,16 +60,16 @@ struct AuthSessionStore {
     }
 
     func delete() throws {
-        let status = SecItemDelete(baseQuery() as CFDictionary)
+        let status = SecItemDelete(baseQuery(service: service) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.status(status)
         }
     }
 
-    private func baseQuery() -> [String: Any] {
+    private func baseQuery(service targetService: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: targetService,
             kSecAttrAccount as String: account,
         ]
     }

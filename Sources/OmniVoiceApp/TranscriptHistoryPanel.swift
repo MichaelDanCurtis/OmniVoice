@@ -274,6 +274,9 @@ private struct FloatingTranscriptHistoryContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .themeSurface(theme, cornerRadius: 18, strong: true, interactive: false)
         .padding(4)
+        .task {
+            await model.refreshTranscripts(updateStatus: false)
+        }
     }
 }
 
@@ -294,7 +297,13 @@ private struct FloatingTranscriptCard: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 6) {
+                Text(OmniTimestampFormatter.relativeLabel(for: transcript.createdDate, fallback: transcript.createdAt))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 if let style = transcript.style, !style.isEmpty {
+                    Text("·")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                     Text(style)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)

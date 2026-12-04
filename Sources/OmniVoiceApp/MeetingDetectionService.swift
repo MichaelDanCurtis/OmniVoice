@@ -21,9 +21,17 @@ final class MeetingDetectionService {
     private var timer: Timer?
     private var activeCall: DetectedMeetingEvent?
     private var dismissedCallKey: String?
+    private var dismissedGenericTwoWayUntil: Date?
     private var consecutiveIdleChecks = 0
     private var consecutiveGenericTwoWayChecks = 0
     private var promptedCalendarKeys: Set<String> = []
+    private var cachedUpcomingMeeting: MeetingCalendarContext?
+    private var lastCalendarCheckAt: Date = .distantPast
+
+    private struct ExternalAudioProcessSnapshot {
+        let inputBundleIDs: Set<String>
+        let outputBundleIDs: Set<String>
+    }
 
     func start() {
         guard timer == nil else { return }
@@ -41,13 +49,20 @@ final class MeetingDetectionService {
         timer = nil
         activeCall = nil
         dismissedCallKey = nil
+        dismissedGenericTwoWayUntil = nil
         consecutiveIdleChecks = 0
         consecutiveGenericTwoWayChecks = 0
+        promptedCalendarKeys.removeAll()
+        cachedUpcomingMeeting = nil
+        lastCalendarCheckAt = .distantPast
     }
 
     func dismissCurrentPrompt() {
         if let activeCall {
             dismissedCallKey = callKey(for: activeCall)
+            if activeCall.app == .twoWayCall {
+                dismissedGenericTwoWayUntil = Date().addingTimeInterval(600)
+            }
         }
     }
 
@@ -81,22 +96,48 @@ final class MeetingDetectionService {
     ]
 
     private func pollOnce() {
-        guard isEnabled() else { return }
+        guard isEnabled() else {
+            if let ended = activeCall {
+                activeCall = nil
+                dismissedCallKey = nil
+                consecutiveIdleChecks = 0
+                consecutiveGenericTwoWayChecks = 0
+                onMeetingEnded?(ended)
+            }
+            return
+        }
 
         let runningApps = NSWorkspace.shared.runningApplications
         let runningBundleIDs = Set(runningApps.compactMap(\.bundleIdentifier))
         let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let frontLower = frontmostBundleID?.lowercased() ?? ""
 
-        // Ignore OmniSpeak's own push-to-talk dictation mic usage so dictating never
-        // falsely triggers the two-way call popup.
-        let micActive = Self.isDefaultAudioDeviceRunning(selector: kAudioHardwarePropertyDefaultInputDevice)
-        let effectiveMicActive = (isRecordingConversation() || isDictating()) ? false : micActive
-        let systemAudioActive = Self.isDefaultAudioDeviceRunning(selector: kAudioHardwarePropertyDefaultOutputDevice)
+        // Single-pass per-process CoreAudio inspection (macOS 14.2+) so OmniCadence's own mic usage
+        // and non-call AI/audio tools (e.g. ChatGPT/Codex audio helpers, DAWs, recorders) NEVER
+        // trigger Two-Way Call Detection — and unrelated mic + speaker apps can't combine into a false call.
+        let audioSnapshot = Self.captureExternalAudioProcessSnapshot()
+        let effectiveMicActive: Bool
+        let systemAudioActive: Bool
+        if let audioSnapshot {
+            effectiveMicActive = isRecordingConversation() ? false : !audioSnapshot.inputBundleIDs.isEmpty
+            systemAudioActive = !audioSnapshot.outputBundleIDs.isEmpty
+        } else {
+            let micActive = Self.isDefaultAudioDeviceRunning(selector: kAudioHardwarePropertyDefaultInputDevice)
+            effectiveMicActive = (isRecordingConversation() || isDictating()) ? false : micActive
+            systemAudioActive = Self.isDefaultAudioDeviceRunning(selector: kAudioHardwarePropertyDefaultOutputDevice)
+        }
 
         // Check if an upcoming Calendar meeting starts within the next 2 minutes
-        // (catches "about to join a Teams/Zoom meeting" before the user even clicks Join!).
-        if activeCall == nil, !isRecordingConversation(), let upcoming = upcomingMeetingSoon() {
+        // (cached 30 s so EventKit isn't queried synchronously every 3 s on @MainActor).
+        let now = Date()
+        if now.timeIntervalSince(lastCalendarCheckAt) >= 30.0 {
+            lastCalendarCheckAt = now
+            cachedUpcomingMeeting = upcomingMeetingSoon()
+            if promptedCalendarKeys.count > 64 {
+                promptedCalendarKeys.removeAll()
+            }
+        }
+        if activeCall == nil, !isRecordingConversation(), let upcoming = cachedUpcomingMeeting {
             let stamp = Int((upcoming.startDate ?? Date()).timeIntervalSince1970 / 60)
             let calKey = "cal|\(upcoming.title.lowercased())|\(stamp)"
             if promptedCalendarKeys.insert(calKey).inserted {
@@ -144,11 +185,17 @@ final class MeetingDetectionService {
             windows: windows,
             microphoneActive: effectiveMicActive,
             systemAudioActive: systemAudioActive,
-            frontmostBundleID: frontmostBundleID
+            frontmostBundleID: frontmostBundleID,
+            activeInputBundleIDs: audioSnapshot?.inputBundleIDs,
+            activeOutputBundleIDs: audioSnapshot?.outputBundleIDs
         ) {
             // Require 2 consecutive polls (~6s) for generic unknown two-way calls so brief
             // mic taps never spam; known calling apps and pre-join lobbies prompt immediately.
             if detected.app == .twoWayCall && activeCall == nil {
+                if let cooldownUntil = dismissedGenericTwoWayUntil, Date() < cooldownUntil {
+                    consecutiveGenericTwoWayChecks = 0
+                    return
+                }
                 consecutiveGenericTwoWayChecks += 1
                 guard consecutiveGenericTwoWayChecks >= 2 else { return }
             } else {
@@ -207,6 +254,145 @@ final class MeetingDetectionService {
             )
         }
         return snapshots
+    }
+
+    /// Single-pass CoreAudio per-process audio snapshot (`kAudioHardwarePropertyProcessObjectList`,
+    /// macOS 14.2+) collecting non-ignored external bundle IDs running input and/or output audio.
+    /// Returns `nil` if the property is unavailable so callers can fall back cleanly.
+    private static func captureExternalAudioProcessSnapshot() -> ExternalAudioProcessSnapshot? {
+        guard #available(macOS 14.2, *) else { return nil }
+
+        var listAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &listAddress,
+            0,
+            nil,
+            &dataSize
+        ) == noErr else {
+            return nil
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        guard count > 0 else {
+            return ExternalAudioProcessSnapshot(inputBundleIDs: [], outputBundleIDs: [])
+        }
+
+        var processIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &listAddress,
+            0,
+            nil,
+            &dataSize,
+            &processIDs
+        ) == noErr else {
+            return nil
+        }
+
+        let selfPID = getpid()
+        var inputBundleIDs = Set<String>()
+        var outputBundleIDs = Set<String>()
+
+        var inputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var outputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pidAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var bundleAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        for processObjectID in processIDs {
+            var runningInput: UInt32 = 0
+            var inputSize = UInt32(MemoryLayout<UInt32>.size)
+            let hasInput = AudioObjectGetPropertyData(
+                processObjectID,
+                &inputAddress,
+                0,
+                nil,
+                &inputSize,
+                &runningInput
+            ) == noErr && runningInput != 0
+
+            var runningOutput: UInt32 = 0
+            var outputSize = UInt32(MemoryLayout<UInt32>.size)
+            let hasOutput = AudioObjectGetPropertyData(
+                processObjectID,
+                &outputAddress,
+                0,
+                nil,
+                &outputSize,
+                &runningOutput
+            ) == noErr && runningOutput != 0
+
+            guard hasInput || hasOutput else { continue }
+
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(
+                processObjectID,
+                &pidAddress,
+                0,
+                nil,
+                &pidSize,
+                &pid
+            ) == noErr, pid == selfPID {
+                continue
+            }
+
+            var bundleRef: Unmanaged<CFString>?
+            var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let bundleID: String
+            if AudioObjectGetPropertyData(
+                processObjectID,
+                &bundleAddress,
+                0,
+                nil,
+                &bundleSize,
+                &bundleRef
+            ) == noErr,
+               let resolved = (bundleRef?.takeRetainedValue() as String?)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !resolved.isEmpty
+            {
+                bundleID = resolved.lowercased()
+            } else {
+                bundleID = "pid.\(pid)"
+            }
+
+            if MeetingAppMatcher.isNonCallAudioBundle(bundleID) {
+                continue
+            }
+
+            if hasInput {
+                inputBundleIDs.insert(bundleID)
+            }
+            if hasOutput {
+                outputBundleIDs.insert(bundleID)
+            }
+        }
+
+        return ExternalAudioProcessSnapshot(
+            inputBundleIDs: inputBundleIDs,
+            outputBundleIDs: outputBundleIDs
+        )
     }
 
     private static func isDefaultAudioDeviceRunning(selector: AudioObjectPropertySelector) -> Bool {

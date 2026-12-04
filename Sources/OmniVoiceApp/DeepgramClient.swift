@@ -27,12 +27,13 @@ enum DeepgramClient {
     static func transcribe(
         wavData: Data,
         config: ServiceModeConfiguration,
-        apiKey: String
+        apiKey: String,
+        keyterms: [String] = []
     ) async throws -> String {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw DeepgramClientError.missingAPIKey }
         guard !wavData.isEmpty else { return "" }
-        guard let url = DeepgramAPIHelper.restListenURL(config: config) else {
+        guard let url = DeepgramAPIHelper.restListenURL(config: config, keyterms: keyterms) else {
             throw DeepgramClientError.invalidURL
         }
 
@@ -133,14 +134,16 @@ final class DeepgramStreamingSession: @unchecked Sendable {
         config: ServiceModeConfiguration,
         sampleRate: Int,
         apiKey: String,
-        diarize: Bool = false
+        diarize: Bool = false,
+        keyterms: [String] = []
     ) throws {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw DeepgramClientError.missingAPIKey }
         guard let url = DeepgramAPIHelper.streamingListenURL(
             config: config,
             sampleRate: sampleRate,
-            diarize: diarize
+            diarize: diarize,
+            keyterms: keyterms
         ) else {
             throw DeepgramClientError.invalidURL
         }

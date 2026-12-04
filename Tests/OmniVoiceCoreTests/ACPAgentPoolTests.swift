@@ -157,17 +157,192 @@ final class ACPAgentPoolTests: XCTestCase {
         XCTAssertNil(ACPAgentPool.pickFastModel(available: available, preferences: ["claude"]))
     }
 
+    private func makeMockClaudeStreamDescriptor(startupDelaySeconds: Double = 0.05) throws -> (AgentDescriptor, URL) {
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mock-claude-stream-\(UUID().uuidString).py")
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, sys, time
+
+        startup_delay = \(startupDelaySeconds)
+        args = sys.argv[1:]
+        model = "claude-opus-5-5"
+        if "--model" in args:
+            idx = args.index("--model")
+            if idx + 1 < len(args):
+                m = args[idx + 1]
+                model = "claude-haiku-5-5" if m == "haiku" else m
+        has_effort = "--effort" in args
+        has_sys = "--system-prompt" in args
+        pid = os.getpid()
+        turn = 0
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            if msg.get("type") != "user":
+                continue
+            turn += 1
+            if turn == 1 and startup_delay > 0:
+                time.sleep(startup_delay)
+            content = (msg.get("message") or {}).get("content", "")
+            print(json.dumps({
+                "type": "system",
+                "subtype": "init",
+                "session_id": f"claude-sess-{pid}",
+                "model": model,
+                "tools": [],
+            }), flush=True)
+
+            if "Reply OK now" in content:
+                reply = "OK"
+            else:
+                flags = f"effort={int(has_effort)},sys={int(has_sys)}"
+                reply = f"[{model}|pid={pid}|turn={turn}|{flags}] {content.upper()}"
+
+            mid = max(1, len(reply) // 2)
+            for piece in (reply[:mid], reply[mid:]):
+                if not piece:
+                    continue
+                print(json.dumps({
+                    "type": "stream_event",
+                    "event": {
+                        "type": "content_block_delta",
+                        "delta": {"type": "text_delta", "text": piece},
+                    },
+                }), flush=True)
+
+            print(json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": reply,
+            }), flush=True)
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        let descriptor = AgentDescriptor(
+            id: "mock-claude",
+            displayName: "Mock Claude",
+            keywords: ["mock-claude"],
+            binaryName: "python3",
+            binaryPath: "/usr/bin/python3",
+            invocation: .args([scriptURL.path]),
+            streamFormat: .plainText,
+            acpArgs: ["-u", scriptURL.path],
+            acpFastModelPreference: ["haiku"],
+            warmTransport: .claudeStreamJSON
+        )
+        return (descriptor, scriptURL)
+    }
+
+    func testClaudeStreamJSONCleanupZeroWaitColdStartAndWarmTurns() async throws {
+        let (descriptor, scriptURL) = try makeMockClaudeStreamDescriptor(startupDelaySeconds: 0.35)
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        let pool = ACPAgentPool()
+        defer { Task { await pool.shutdownAll() } }
+
+        let t0 = Date()
+        let coldResult = await pool.promptIfReady(descriptor, prompt: "cold text", purpose: .cleanup)
+        XCTAssertNil(coldResult)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.25)
+
+        for _ in 0..<40 {
+            let st = await pool.state(for: descriptor.id, purpose: .cleanup)
+            if st.isReady { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let readyState = await pool.state(for: descriptor.id, purpose: .cleanup)
+        XCTAssertEqual(readyState, .ready(modelID: "claude-haiku-5-5"))
+
+        let firstWarm = await pool.promptIfReady(descriptor, prompt: "first dictation", purpose: .cleanup)
+        let secondWarm = await pool.promptIfReady(descriptor, prompt: "second dictation", purpose: .cleanup)
+        XCTAssertNotNil(firstWarm)
+        XCTAssertNotNil(secondWarm)
+        XCTAssertTrue(firstWarm?.contains("claude-haiku-5-5") == true)
+        XCTAssertTrue(firstWarm?.contains("turn=2") == true)
+        XCTAssertTrue(firstWarm?.contains("effort=1,sys=1") == true)
+        XCTAssertTrue(firstWarm?.hasSuffix("FIRST DICTATION") == true)
+        XCTAssertTrue(secondWarm?.contains("turn=3") == true)
+        XCTAssertTrue(secondWarm?.hasSuffix("SECOND DICTATION") == true)
+
+        // Same persistent process PID across both warm cleanup turns!
+        let pid1 = firstWarm?.split(separator: "|").first(where: { $0.hasPrefix("pid=") })
+        let pid2 = secondWarm?.split(separator: "|").first(where: { $0.hasPrefix("pid=") })
+        XCTAssertNotNil(pid1)
+        XCTAssertEqual(pid1, pid2)
+    }
+
+    func testClaudeStreamJSONInteractiveClaimsStandbyIsolatesContextAndReplenishes() async throws {
+        let (descriptor, scriptURL) = try makeMockClaudeStreamDescriptor(startupDelaySeconds: 0.02)
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        let pool = ACPAgentPool()
+        defer { Task { await pool.shutdownAll() } }
+
+        // Pre-warm standby interactive process (zero token burn).
+        await pool.warmUpIfSupported(descriptor, purpose: .interactive)
+        for _ in 0..<30 {
+            if await pool.state(for: descriptor.id, purpose: .interactive).isReady { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let standbyReady = await pool.state(for: descriptor.id, purpose: .interactive).isReady
+        XCTAssertTrue(standbyReady)
+
+        let chunks = ChunkBox()
+        let firstReply = try await pool.promptWaitingForWarmup(
+            descriptor,
+            prompt: "ask thread one",
+            purpose: .interactive,
+            timeoutSeconds: 5.0
+        ) { chunk in
+            chunks.append(chunk)
+        }
+        XCTAssertEqual(chunks.value, firstReply)
+        XCTAssertTrue(firstReply.contains("claude-opus-5-5"))
+        XCTAssertTrue(firstReply.contains("turn=1|effort=0,sys=0"))
+
+        // Wait briefly for standby replenishment, then run a second independent interactive prompt.
+        for _ in 0..<30 {
+            if await pool.state(for: descriptor.id, purpose: .interactive).isReady { break }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let secondReply = try await pool.promptWaitingForWarmup(
+            descriptor,
+            prompt: "ask thread two",
+            purpose: .interactive,
+            timeoutSeconds: 5.0
+        )
+        XCTAssertTrue(secondReply.contains("turn=1|effort=0,sys=0"))
+
+        let pid1 = firstReply.split(separator: "|").first(where: { $0.hasPrefix("pid=") })
+        let pid2 = secondReply.split(separator: "|").first(where: { $0.hasPrefix("pid=") })
+        XCTAssertNotNil(pid1)
+        XCTAssertNotNil(pid2)
+        XCTAssertNotEqual(pid1, pid2, "Interactive Claude turns must run on isolated standby processes")
+    }
+
     func testBuiltInRegistryMarksACPCapableAgents() {
         let registry = AgentRegistry(custom: [])
         let agy = registry.all.first(where: { $0.id == "antigravity" })
         XCTAssertEqual(agy?.supportsACP, true)
+        XCTAssertEqual(agy?.warmTransport, .acpStdio)
         XCTAssertEqual(agy?.acpArgs?.first, "acp")
 
         let copilot = registry.all.first(where: { $0.id == "copilot" })
         XCTAssertEqual(copilot?.supportsACP, true)
+        XCTAssertEqual(copilot?.warmTransport, .acpStdio)
 
         let claude = registry.all.first(where: { $0.id == "claude" })
-        XCTAssertEqual(claude?.supportsACP, false)
+        XCTAssertEqual(claude?.supportsACP, true)
+        XCTAssertEqual(claude?.warmTransport, .claudeStreamJSON)
+        XCTAssertEqual(claude?.acpFastModelPreference, ["haiku"])
+
+        let aider = registry.all.first(where: { $0.id == "aider" })
+        XCTAssertEqual(aider?.supportsACP, false)
+        XCTAssertNil(aider?.warmTransport)
     }
 }
 

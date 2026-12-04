@@ -18,18 +18,18 @@ public enum StyleProfile: String, CaseIterable, Codable, Equatable, Sendable {
         case .expanded:
             "Expanded"
         case .raw:
-            "Raw Dictation"
+            "Pure"
         }
     }
 
     /// Describes the cleanup engine tier for this style:
-    /// - `.raw`: Pure Zero-LLM (instant local self-correction + macOS grammar)
+    /// - `.raw` ("Pure"): Pure Zero-LLM (instant local self-correction + macOS grammar)
     /// - `.neutral` (Standard): Smart Hybrid (instant local pass; escalates to LLM only on ambiguous repairs)
     /// - `.professional` / `.concise` / `.expanded`: LLM-first style rewriting
     public var cleanupStrategySummary: String {
         switch self {
         case .raw:
-            "Pure Zero-LLM · Self-Correction + macOS Grammar"
+            "Pure · Zero-LLM direct dictation + instant local polish"
         case .neutral:
             "Smart Hybrid · Local + LLM only on ambiguous repairs"
         case .professional:
@@ -53,6 +53,8 @@ public enum ASRProviderKind: String, CaseIterable, Codable, Equatable, Sendable 
     case parakeetTDT = "parakeet-tdt"
     case parakeetTDTMLX = "parakeet-tdt-mlx"
     case parakeetCoreMLANE = "parakeet-tdt-coreml-ane"
+    case lfm3Omni2B = "lfm3-omni-2b"
+    case lfm3Audio2B = "lfm3-audio-2b"
     case whisperLargeV3TurboMLX6Bit = "whisper-large-v3-turbo-mlx-6bit"
     case qwen3ASR17BMLX4Bit = "qwen3-asr-1.7b-mlx-4bit"
     case canaryQwen25B = "canary-qwen-2.5b"
@@ -65,18 +67,27 @@ public enum ASRProviderKind: String, CaseIterable, Codable, Equatable, Sendable 
     public static let userSelectableCases: [ASRProviderKind] = [
         .parakeetTDTMLX,
         .parakeetCoreMLANE,
+        .lfm3Omni2B,
+        .lfm3Audio2B,
         .whisperLargeV3TurboMLX6Bit,
         .qwen3ASR17BMLX4Bit,
         .canaryQwen25B,
         .appleSpeech,
     ]
 
-    /// Whether transcription for this provider is served by the local Python
-    /// engine. `appleSpeech` and `parakeetCoreMLANE` run natively in Swift, so
-    /// the engine must never be asked for them — neither for transcription nor
-    /// in provider-sync checks.
+    /// Whether transcription for this provider is served by an engine process (`omnivoice-engine`).
     public var isEngineBacked: Bool {
         self != .appleSpeech && self != .parakeetCoreMLANE
+    }
+
+    public var isLfm3OmniFamily: Bool {
+        self == .lfm3Audio2B || self == .lfm3Omni2B
+    }
+
+    /// Whether this ASR provider still requires the optional Legacy Python engine instead of
+    /// the built-in native Rust engine (`omnivoice-engine`).
+    public var requiresPythonLegacyRuntime: Bool {
+        isEngineBacked && !isLfm3OmniFamily
     }
 
     public var normalizedForUserSelection: ASRProviderKind {
@@ -93,6 +104,10 @@ public enum ASRProviderKind: String, CaseIterable, Codable, Equatable, Sendable 
             "Parakeet TDT MLX"
         case .parakeetCoreMLANE:
             "Parakeet TDT CoreML (Neural Engine)"
+        case .lfm3Omni2B:
+            "LFM3-Omni-2B (Eyes + Ears + Mouth · ONNX)"
+        case .lfm3Audio2B:
+            "LFM3-Audio-2B Omni (Rust ONNX)"
         case .whisperLargeV3TurboMLX6Bit:
             "Whisper Large v3 Turbo MLX 6-bit"
         case .qwen3ASR17BMLX4Bit:
@@ -108,6 +123,8 @@ public enum ASRProviderKind: String, CaseIterable, Codable, Equatable, Sendable 
 public enum SpeechModelRecommendation: String, CaseIterable, Codable, Equatable, Identifiable, Sendable {
     case parakeetTDTMLX = "parakeet-tdt-mlx"
     case parakeetCoreMLANE = "parakeet-tdt-coreml-ane"
+    case lfm3Omni2B = "lfm3-omni-2b"
+    case lfm3Audio2B = "lfm3-audio-2b"
     case whisperLargeV3TurboMLX6Bit = "whisper-large-v3-turbo-mlx-6bit"
     case qwen3ASR17BMLX4Bit = "qwen3-asr-1.7b-mlx-4bit"
     case canaryQwen25B = "canary-qwen-2.5b"
@@ -135,6 +152,10 @@ public enum SpeechModelRecommendation: String, CaseIterable, Codable, Equatable,
             "Fast / Default"
         case .parakeetCoreMLANE:
             "Neural Engine · Zero Python"
+        case .lfm3Omni2B:
+            "Eyes + Ears + Mouth · ONNX"
+        case .lfm3Audio2B:
+            "All-in-One Omni · Rust ONNX"
         case .whisperLargeV3TurboMLX6Bit:
             "Multilingual"
         case .qwen3ASR17BMLX4Bit:
@@ -150,6 +171,10 @@ public enum SpeechModelRecommendation: String, CaseIterable, Codable, Equatable,
             "Best daily driver for low-latency English dictation on Apple Silicon."
         case .parakeetCoreMLANE:
             "Native CoreML Parakeet TDT v3 on the Apple Neural Engine (~66 MB active RAM, zero Python engine required)."
+        case .lfm3Omni2B:
+            "Single Rust ONNX model with lazy-loaded vision + 16 kHz audio + SQLite long-term memories + 24 kHz TTS (~2.9 GB)."
+        case .lfm3Audio2B:
+            "Single 2B Rust ONNX model handling ASR, grammar & spelling, 18-language translation, smart query routing, and 24 kHz spoken replies."
         case .whisperLargeV3TurboMLX6Bit:
             "Local MLX Whisper path for 99-language dictation on Apple Silicon."
         case .qwen3ASR17BMLX4Bit:
@@ -280,6 +305,20 @@ public enum TranslationProviderKind: String, CaseIterable, Codable, Equatable, I
     }
 
     public var id: String { rawValue }
+
+    /// Providers that are actually implemented and selectable in the Settings UI.
+    /// Excludes unimplemented placeholders (`nllbDistilled600M`) and hides `fake` outside debug builds.
+    public static var userSelectableCases: [TranslationProviderKind] {
+        #if DEBUG
+        [.translateGemmaMLX, .fake]
+        #else
+        [.translateGemmaMLX]
+        #endif
+    }
+
+    public var normalizedForUserSelection: TranslationProviderKind {
+        Self.userSelectableCases.contains(self) ? self : .translateGemmaMLX
+    }
 
     public var displayName: String {
         switch self {
@@ -1045,20 +1084,81 @@ public extension Array where Element == TextLLMProviderConfiguration {
 
 public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
     public static let modifierOnlyKeyCode = UInt32.max
+    /// Sentinel keyCode for extended function keys (e.g. F21–F35) sent via Unicode function-key
+    /// scalars without a dedicated macOS Carbon `kVK_F*` virtual keyCode.
+    public static let unicodeFunctionKeyCode = UInt32.max - 1
     public static let modifierMask = carbonModifiers(command: true, option: true, control: true, shift: true)
+
+    /// Standard macOS Carbon virtual key codes for F1–F20 (`HIToolbox/Events.h`).
+    public static let functionKeyNames: [UInt32: String] = [
+        122: "F1",
+        120: "F2",
+        99: "F3",
+        118: "F4",
+        96: "F5",
+        97: "F6",
+        98: "F7",
+        100: "F8",
+        101: "F9",
+        109: "F10",
+        103: "F11",
+        111: "F12",
+        105: "F13",
+        107: "F14",
+        113: "F15",
+        106: "F16",
+        64: "F17",
+        79: "F18",
+        80: "F19",
+        90: "F20",
+    ]
 
     public let keyCode: UInt32
     public let modifiers: UInt32
+    /// Optional explicit key label for extended function keys (F21–F35) that lack a standard `kVK_F*` code.
+    public let keyLabel: String?
 
-    public init(keyCode: UInt32, modifiers: UInt32) {
+    public init(keyCode: UInt32, modifiers: UInt32, keyLabel: String? = nil) {
         self.keyCode = keyCode
         self.modifiers = modifiers
+        self.keyLabel = keyLabel
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case keyCode
+        case modifiers
+        case keyLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.keyCode = try container.decode(UInt32.self, forKey: .keyCode)
+        self.modifiers = try container.decode(UInt32.self, forKey: .modifiers)
+        self.keyLabel = try container.decodeIfPresent(String.self, forKey: .keyLabel)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(keyCode, forKey: .keyCode)
+        try container.encode(modifiers, forKey: .modifiers)
+        try container.encodeIfPresent(keyLabel, forKey: .keyLabel)
+    }
+
+    public static func unicodeFunctionKey(_ number: Int, modifiers: UInt32 = 0) -> HotkeyBinding {
+        HotkeyBinding(
+            keyCode: unicodeFunctionKeyCode,
+            modifiers: modifiers & modifierMask,
+            keyLabel: "F\(number)"
+        )
     }
 
     public static let defaultDictation = HotkeyBinding(keyCode: 49, modifiers: 2_304)
     public static let defaultStyle = HotkeyBinding(keyCode: 1, modifiers: 2_304)
     public static let defaultHotMenu = HotkeyBinding.modifierOnly(carbonModifiers(option: true, control: true))
     public static let defaultTranscriptCache = HotkeyBinding(keyCode: 8, modifiers: 2_304)
+    public static let defaultRetroCapture = HotkeyBinding(keyCode: 15, modifiers: 6_144)   // ⌃⌥R
+    public static let defaultTargetLock = HotkeyBinding(keyCode: 37, modifiers: 6_144)     // ⌃⌥L
+    public static let defaultTeachCorrection = HotkeyBinding(keyCode: 17, modifiers: 6_144) // ⌃⌥T
     public static let dictationPresets = [
         HotkeyBinding(keyCode: 49, modifiers: 2_304),
         HotkeyBinding(keyCode: 2, modifiers: 2_304),
@@ -1080,12 +1180,48 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
         keyCode == Self.modifierOnlyKeyCode
     }
 
+    public var isUnicodeFunctionKey: Bool {
+        keyCode == Self.unicodeFunctionKeyCode
+    }
+
+    /// Function key number (`1...35`) if this binding represents F1–F35 (either via Carbon `kVK_F1`–`kVK_F20`
+    /// or via an extended `keyLabel` like `"F21"`–`"F35"`).
+    public var functionKeyNumber: Int? {
+        if let name = Self.functionKeyNames[keyCode],
+           name.hasPrefix("F"),
+           let num = Int(name.dropFirst()) {
+            return num
+        }
+        if let keyLabel,
+           keyLabel.hasPrefix("F"),
+           let num = Int(keyLabel.dropFirst()),
+           (1...35).contains(num) {
+            return num
+        }
+        return nil
+    }
+
+    /// Corresponding macOS AppKit `NSF1FunctionKey` (`0xF704`)–`NSF35FunctionKey` (`0xF726`) scalar.
+    public var functionKeyUnicodeScalar: UInt32? {
+        guard let number = functionKeyNumber else { return nil }
+        return 0xF704 + UInt32(number - 1)
+    }
+
+    public var isFunctionKey: Bool {
+        functionKeyNumber != nil
+    }
+
     public var displayName: String {
         isModifierOnly ? modifierDisplayName : "\(modifierDisplayName)\(keyDisplayName)"
     }
 
     public var hasModifier: Bool {
         modifiers & Self.modifierMask != 0
+    }
+
+    /// Valid global shortcut: either includes a modifier (`⌘`/`⌥`/`⌃`/`⇧`) or is a standalone function key (`F1`–`F35`).
+    public var isValidShortcut: Bool {
+        hasModifier || isFunctionKey
     }
 
     public var modifierCount: Int {
@@ -1124,7 +1260,13 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
     }
 
     private var keyDisplayName: String {
-        switch keyCode {
+        if let functionName = Self.functionKeyNames[keyCode] {
+            return functionName
+        }
+        if let keyLabel, !keyLabel.isEmpty {
+            return keyLabel
+        }
+        return switch keyCode {
         case 49: "Space"
         case 36: "Return"
         case 48: "Tab"
@@ -1179,6 +1321,7 @@ public struct MouseButtonBinding: Codable, Equatable, Hashable, Sendable {
     public static let minimumShortcutButtonNumber = 3
     public static let defaultPushToTalk = MouseButtonBinding(buttonNumber: 3)
     public static let defaultTranscriptCache = MouseButtonBinding(buttonNumber: 4)
+    public static let defaultTargetLock = MouseButtonBinding(buttonNumber: 5)
 
     public let buttonNumber: Int
 
@@ -1567,6 +1710,11 @@ public struct HotMenuTriggerState: Equatable, Sendable {
         case nil:
             return false
         }
+    }
+
+    public mutating func latch() {
+        mode = .latched
+        lastMomentaryReleaseTime = nil
     }
 
     public mutating func finish() {

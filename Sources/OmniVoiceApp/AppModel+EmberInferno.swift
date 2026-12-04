@@ -2,9 +2,9 @@ import AppKit
 import Foundation
 import OmniVoiceCore
 
-/// Ember (Fuego) & Inferno integration on AppModel:
-/// auto-detects local Inferno CLI + Fuego Desktop, manages Keychain token storage,
-/// toggles optional Ask AI delegation to Ember, and keeps Command Mode native to OmniSpeak.
+/// Ember integration on AppModel:
+/// zero-config auto-discovery of local Ember Engine (`discovery.json` / `127.0.0.1:8780`)
+/// and optional remote Fuego Cloud fallback, Keychain token storage, and Ask AI delegation.
 extension AppModel {
     var effectiveEmberAPIToken: String {
         let direct = emberAPIToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -19,7 +19,7 @@ extension AppModel {
     }
 
     /// True when the user turned on Ember delegation for Ask AI AND either standalone Ember.app
-    /// (local `ember-engine :8780`) or a remote Fuego Ember endpoint is available.
+    /// (local `ember-engine`) or a remote Ember endpoint is available.
     var isEmberDelegationActive: Bool {
         preferences.emberDelegation.enabled && isEmberBackendReady
     }
@@ -30,34 +30,32 @@ extension AppModel {
 
     var emberStatusSummary: String {
         if preferences.emberDelegation.enabled {
+            if emberInfernoEnvironment.localEngineRunning {
+                return emberInfernoEnvironment.cloudConnected
+                    ? "Delegating Ask AI → Ember (Local + Cloud)"
+                    : "Delegating Ask AI → Ember (Local)"
+            }
             if emberInfernoEnvironment.isLocalEmberEngineAvailable && !preferences.emberDelegation.isConfigured {
-                return "Delegating Ask AI → Ember (Local)"
+                return "Delegating Ask AI → Ember (Auto-Launch)"
             }
             return isEmberBackendReady
-                ? "Delegating Ask AI → Ember"
-                : "Ember on — install Ember.app or set Server IDs"
+                ? "Delegating Ask AI → Ember (Remote)"
+                : "Ember on — install Ember.app or set Remote Server"
+        }
+        if emberInfernoEnvironment.localEngineRunning {
+            return emberInfernoEnvironment.cloudConnected
+                ? "Ember Online · Cloud Linked"
+                : "Ember Online · Standby"
         }
         if emberInfernoEnvironment.emberAppPath != nil {
-            return "Ember.app Ready · Off"
+            return "Ember.app Installed · Standby"
         }
-        if emberInfernoEnvironment.isEmberOrFuegoDetectedLocally {
-            return "Fuego / Ember detected · Off"
-        }
-        return "Off (OmniSpeak handles Ask AI)"
+        return "Not Detected (OmniCadence handles Ask AI)"
     }
 
     func refreshEmberInfernoEnvironment() async {
-        let envStatus = await Task.detached(priority: .utility) {
-            EmberClient.detectLocalInstallations()
-        }.value
+        let envStatus = await EmberClient.discoverEnvironment()
         emberInfernoEnvironment = envStatus
-
-        if let binary = envStatus.infernoBinaryPath {
-            let agents = await EmberClient.fetchInfernoInstalledAgents(binaryPath: binary)
-            if !agents.isEmpty {
-                infernoInstalledAgents = agents
-            }
-        }
     }
 
     func setEmberDelegationEnabled(_ enabled: Bool) {
@@ -67,9 +65,9 @@ extension AppModel {
         onCustomAgentsChanged?(preferences.customAgents)
         statusText = enabled
             ? (isEmberBackendReady
-                ? "Ask AI delegated to Ember (Command Mode stays OmniSpeak)"
+                ? "Ask AI delegated to Ember (Command Mode stays OmniCadence)"
                 : "Ember delegation enabled — install Ember.app or finish setup in Settings → AI")
-            : "Ask AI handled by OmniSpeak (\(resolvedUnifiedAILabel))"
+            : "Ask AI handled by OmniCadence (\(resolvedUnifiedAILabel))"
     }
 
     func setEmberServerURL(_ url: String) {
@@ -107,19 +105,10 @@ extension AppModel {
         _ = llmSecretStore.setValue(trimmed, provider: Self.emberSecretProviderID, field: .apiKey)
     }
 
-    func setInfernoDefaultAgentID(_ agentID: String) {
-        let trimmed = agentID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = trimmed.isEmpty ? EmberDelegationConfiguration.defaultInfernoAgentID : trimmed
-        guard preferences.emberDelegation.infernoAgentID != resolved else { return }
-        preferences.emberDelegation.infernoAgentID = resolved
-        _ = persistPreferences()
-        onCustomAgentsChanged?(preferences.customAgents)
-        statusText = "Inferno default agent → \(resolved)"
-    }
-
     func testEmberConnection() async {
+        await refreshEmberInfernoEnvironment()
         guard isEmberBackendReady else {
-            emberConnectionStatus = "Install Ember.app or enter Ember Server URL, Company ID, and Agent ID first."
+            emberConnectionStatus = "Ember was not detected locally. Install Ember.app or enter a remote Ember server below."
             return
         }
         isTestingEmberConnection = true
@@ -186,15 +175,6 @@ extension AppModel {
     func openEmberOrFuegoDesktop() {
         Task { @MainActor in
             _ = await summonEmber(initialMessage: nil)
-        }
-    }
-
-    func openInfernoApp() {
-        if let appPath = emberInfernoEnvironment.infernoAppPath {
-            NSWorkspace.shared.open(URL(fileURLWithPath: appPath))
-            statusText = "Opened Inferno"
-        } else if let url = URL(string: "inferno://") {
-            NSWorkspace.shared.open(url)
         }
     }
 }

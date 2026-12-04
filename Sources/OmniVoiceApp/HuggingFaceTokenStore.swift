@@ -2,11 +2,16 @@ import Foundation
 import Security
 
 struct HuggingFaceTokenStore {
-    private let service = "com.omnispeak.huggingface"
+    private let service = "com.omnicadence.huggingface"
+    private let legacyService = "com.omnispeak.huggingface"
     private let account = "user-token"
 
     func load() -> String? {
-        var query = baseQuery()
+        load(service: service) ?? load(service: legacyService)
+    }
+
+    private func load(service targetService: String) -> String? {
+        var query = baseQuery(service: targetService)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -29,13 +34,13 @@ struct HuggingFaceTokenStore {
         }
 
         let attributes = [kSecValueData as String: data]
-        let status = SecItemUpdate(baseQuery() as CFDictionary, attributes as CFDictionary)
+        let status = SecItemUpdate(baseQuery(service: service) as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess {
             return
         }
 
         if status == errSecItemNotFound {
-            var item = baseQuery()
+            var item = baseQuery(service: service)
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             let addStatus = SecItemAdd(item as CFDictionary, nil)
@@ -49,16 +54,16 @@ struct HuggingFaceTokenStore {
     }
 
     func delete() throws {
-        let status = SecItemDelete(baseQuery() as CFDictionary)
+        let status = SecItemDelete(baseQuery(service: service) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.status(status)
         }
     }
 
-    private func baseQuery() -> [String: Any] {
+    private func baseQuery(service targetService: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
+            kSecAttrService as String: targetService,
             kSecAttrAccount as String: account,
         ]
     }

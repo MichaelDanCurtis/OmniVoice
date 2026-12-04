@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 /// Holds the active per-launch shared secret used to authenticate requests to the local
-/// OmniSpeak FastAPI engine on `127.0.0.1`.
+/// OmniCadence FastAPI engine on `127.0.0.1`.
 ///
 /// When `EngineSupervisor` spawns the engine, it generates a fresh 256-bit random token,
 /// stores it here, and passes it to the child process via `OMNIVOICE_ENGINE_TOKEN`.
@@ -10,7 +10,7 @@ import Security
 /// `token` remains `nil` unless `OMNIVOICE_ENGINE_TOKEN` is inherited from the environment.
 public final class EngineAuthTokenStore: @unchecked Sendable {
     public static let shared = EngineAuthTokenStore()
-    public static let headerName = "X-OmniSpeak-Engine-Token"
+    public static let headerName = "X-OmniCadence-Engine-Token"
     public static let environmentKey = "OMNIVOICE_ENGINE_TOKEN"
 
     private let lock = NSLock()

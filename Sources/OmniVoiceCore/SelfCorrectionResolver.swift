@@ -44,6 +44,7 @@ public enum SelfCorrectionResolver {
     private enum CueCategory {
         case sentenceReset
         case inlineRepair
+        case anchoredRepairOnly
     }
 
     private struct CueSpec {
@@ -75,6 +76,7 @@ public enum SelfCorrectionResolver {
 
     private static let determiners: Set<String> = [
         "the", "a", "an", "this", "that", "these", "those", "my", "your", "our", "his", "her", "their", "its",
+        "another", "other", "each", "every", "some", "any", "both", "all",
     ]
 
     private static let prepositions: Set<String> = [
@@ -127,10 +129,22 @@ public enum SelfCorrectionResolver {
         ["bigger", "smaller", "larger"],
         ["faster", "slower"],
         ["am", "pm"],
+        ["red", "blue", "green", "yellow", "orange", "purple", "pink", "black", "white", "gray", "grey", "brown"],
+        ["open", "close"],
+        ["enable", "disable"],
+        ["enabled", "disabled"],
+        ["add", "remove", "delete"],
+        ["start", "stop"],
+        ["show", "hide"],
+        ["dark", "light"],
+        ["new", "old"],
+        ["public", "private"],
+        ["local", "remote"],
+        ["primary", "secondary"],
     ]
 
     /// Ordered longest/most-specific first so compound cues like
-    /// "Oops, I'm sorry. No, let me rephrase." match as a single repair marker.
+    /// "Oops, I'm sorry. No, let me rephrase." or "Oh no, sorry," match as a single repair marker.
     private static let cueSpecs: [CueSpec] = {
         func compile(_ pattern: String, _ category: CueCategory) -> CueSpec {
             CueSpec(
@@ -139,7 +153,8 @@ public enum SelfCorrectionResolver {
             )
         }
 
-        let apologeticPrefix = #"(?:(?:oops|whoops|sorry|i['’]m\s+sorry|my\s+bad|wait|no|actually)[,.;:!?\-—\s]+)*"#
+        let leadInterjection = #"(?:(?:oh|uh|um|erm)[,.;:!?\-—\s]+)*"#
+        let apologeticPrefix = leadInterjection + #"(?:(?:oops|whoops|sorry|i['’]m\s+sorry|my\s+bad|wait|hold\s+on|no|actually)[,.;:!?\-—\s]+)*"#
         return [
             // Tier 1: Explicit sentence/clause reset cues
             compile(
@@ -147,34 +162,54 @@ public enum SelfCorrectionResolver {
                 .sentenceReset
             ),
             compile(
-                #"(?<=[\s,.;:!?\-—])(?:(?:oops|whoops|sorry|i['’]m\s+sorry)[,.;:!?\-—\s]+|(?:wait|no)[,.;:!?\-—]+\s*)correction(?:[,.;:!?\-—]+\s*|\s+)"#,
+                #"(?<=[\s,.;:!?\-—])"# + leadInterjection + #"(?:(?:oops|whoops|sorry|i['’]m\s+sorry)[,.;:!?\-—\s]+|(?:wait|no)[,.;:!?\-—]+\s*)correction(?:[,.;:!?\-—]+\s*|\s+)"#,
                 .sentenceReset
             ),
             compile(
-                #"(?<=[\s,.;:!?\-—])(?:never\s*mind)[,.;:!?\-—]+\s+"#,
+                #"(?<=[\s,.;:!?\-—])"# + leadInterjection + #"(?:never\s*mind)[,.;:!?\-—]+\s+"#,
                 .sentenceReset
             ),
 
-            // Tier 2/3: Compound apologetic inline repair cues (e.g. "Oops, I mean", "Oops, I'm sorry, actually")
+            // Tier 2/3: Compound apologetic & interjection inline repair cues
+            // e.g. "Oops, I mean", "Oh, oops, sorry,", "Whoops, my bad,"
             compile(
-                #"(?<=[\s,.;:!?\-—])(?:oops|whoops)[,.;:!?\-—\s]+(?:(?:i['’]m\s+sorry|sorry|my\s+bad|no|wait|actually)[,.;:!?\-—\s]+)*(?:i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to|actually|no|wait)?[,.;:!?\-—\s]*"#,
+                #"(?<=[\s,.;:!?\-—])"# + leadInterjection + #"(?:oops|whoops)[,.;:!?\-—\s]+(?:(?:i['’]m\s+sorry|sorry|my\s+bad|no|wait|actually)[,.;:!?\-—\s]+)*(?:i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to|actually|no|wait)?[,.;:!?\-—\s]*"#,
+                .inlineRepair
+            ),
+            // e.g. "Oh no, sorry,", "Oh, no, sorry,", "No, sorry,", "Wait, no,", "Wait, sorry,",
+            // "Oh no, wait,", "No, wait, I mean", "Hold on, no, sorry,"
+            compile(
+                #"(?<=[\s,.;:!?\-—])"# + leadInterjection + #"(?:no|wait|hold\s+on)[,.;:!?\-—\s]+(?:(?:oh|no|wait|sorry|i['’]m\s+sorry|my\s+bad|actually)[,.;:!?\-—\s]+)*(?:sorry|i['’]m\s+sorry|my\s+bad|wait|no|actually|i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to)(?:[,.;:!?\-—\s]+(?:no|wait|sorry|actually|i\s+mean(?:t(?:\s+to\s+say)?)?))*[,.;:!?\-—\s]*"#,
+                .inlineRepair
+            ),
+            // e.g. "Oh, sorry,", "Oh wait,", "Oh, I mean", "Oh, actually,", "Oh, my bad,"
+            // (Notice: bare "Oh no, <prose>" without sorry/wait/actually/I mean is NOT matched!)
+            compile(
+                #"(?<=[\s,.;:!?\-—])oh[,.;:!?\-—\s]+(?:sorry|i['’]m\s+sorry|my\s+bad|wait|actually|i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to)(?:[,.;:!?\-—\s]+(?:no|wait|sorry|actually|i\s+mean(?:t(?:\s+to\s+say)?)?))*[,.;:!?\-—\s]*"#,
+                .inlineRepair
+            ),
+            // e.g. "Sorry, I mean", "I'm sorry, actually,", "Sorry, no,", "Sorry, wait,"
+            compile(
+                #"(?<=[\s,.;:!?\-—])"# + leadInterjection + #"(?:i['’]m\s+sorry|sorry|my\s+bad)[,.;:!?\-—\s]+(?:(?:no|wait|actually)[,.;:!?\-—\s]+)*(?:i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to|actually|no|wait)[,.;:!?\-—\s]*"#,
+                .inlineRepair
+            ),
+            // e.g. "my bad,", "actually, no,", "actually, wait,", "make that", "I meant to say", "I meant", "or rather"
+            compile(
+                #"(?<=[\s,.;:!?\-—])(?:my\s+bad|actually[,\s]+no|actually[,\s]+wait|actually[,\s]+make\s+(?:it|that)|make\s+that|i\s+meant\s+to\s+say|i\s+meant|or\s+rather)(?:[,.;:!?\-—]+\s*|\s+)"#,
+                .inlineRepair
+            ),
+            // Punctuated single-word inline repairs: ". Sorry, ...", ". I mean ...", ", actually, ..."
+            compile(
+                #"(?<=[,.;:!?\-—]\s)(?:i['’]m\s+sorry|sorry|i\s+mean|actually)(?:[,.;:!?\-—]+\s+)"#,
                 .inlineRepair
             ),
             compile(
-                #"(?<=[\s,.;:!?\-—])(?:i['’]m\s+sorry|sorry|my\s+bad)[,.;:!?\-—\s]+(?:(?:no|wait|actually)[,.;:!?\-—\s]+)*(?:i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to|actually)[,.;:!?\-—\s]*"#,
+                #"(?<=[,.;:!?\-—]\s)i\s+mean\s+"#,
                 .inlineRepair
             ),
             compile(
-                #"(?<=[\s,.;:!?\-—])(?:no|wait)[,.;:!?\-—\s]+(?:(?:no|wait|sorry|actually)[,.;:!?\-—\s]+)*(?:i\s+mean(?:t(?:\s+to\s+say)?)?|make\s+(?:it|that)|change\s+(?:it|that)\s+to)[,.;:!?\-—\s]*"#,
-                .inlineRepair
-            ),
-            compile(
-                #"(?<=[\s,.;:!?\-—])(?:no[,\s]+wait|wait[,\s]+no|no[,\s]+actually|actually[,\s]+no|actually[,\s]+wait|actually[,\s]+make\s+(?:it|that)|make\s+that|i\s+meant\s+to\s+say|i\s+meant|or\s+rather)(?:[,.;:!?\-—]+\s*|\s+)"#,
-                .inlineRepair
-            ),
-            compile(
-                #"(?<=[,.;:!?\-—]\s)(?:sorry|i\s+mean|actually)(?:[,.;:!?\-—]+\s+)"#,
-                .inlineRepair
+                #"(?<=[,.;:!?\-—]\s)(?:wait|hold\s+on)(?:[,.;:!?\-—]+\s+)"#,
+                .anchoredRepairOnly
             ),
         ]
     }()
@@ -267,6 +302,61 @@ public enum SelfCorrectionResolver {
                     kind: .ambiguousNeedsLLM,
                     appliedCount: appliedCount,
                     needsLLMEscalation: true
+                )
+
+            case .anchoredRepairOnly:
+                guard !afterRaw.isEmpty else {
+                    return SelfCorrectionResolution(
+                        text: current,
+                        kind: appliedCount > 0 ? lastKind : .none,
+                        appliedCount: appliedCount,
+                        needsLLMEscalation: false
+                    )
+                }
+                let (leadingClause, trailingRemainder) = splitLeadingClause(from: afterRaw)
+
+                if let swapped = tryTypedSlotSwap(
+                    currentSentence: currentSentence,
+                    replacementClause: leadingClause,
+                    preservePunctuation: beforeTrailingPunct
+                ) {
+                    let combinedCurrent = appendRemainder(swapped, trailingRemainder)
+                    current = collapseWhitespace(joinSentences(earlier: earlierSentences, current: combinedCurrent))
+                    appliedCount += 1
+                    lastKind = .typedSlotSwap
+                    continue
+                }
+
+                if let spliced = tryAnchorSplice(
+                    currentSentence: currentSentence,
+                    replacementClause: leadingClause,
+                    preservePunctuation: beforeTrailingPunct
+                ) {
+                    let combinedCurrent = appendRemainder(spliced, trailingRemainder)
+                    current = collapseWhitespace(joinSentences(earlier: earlierSentences, current: combinedCurrent))
+                    appliedCount += 1
+                    lastKind = .anchorSplice
+                    continue
+                }
+
+                let baseTokens = tokenize(currentSentence)
+                let repTokens = tokenize(leadingClause)
+                if repTokens.count >= 3,
+                   let b0 = baseTokens.first?.cleanedLower,
+                   let r0 = repTokens.first?.cleanedLower,
+                   b0 == r0,
+                   !stopwords.contains(r0) {
+                    let rep = capitalizeFirstIfNeeded(afterRaw)
+                    current = collapseWhitespace(joinSentences(earlier: earlierSentences, current: rep))
+                    appliedCount += 1
+                    lastKind = .anchorSplice
+                    continue
+                }
+                return SelfCorrectionResolution(
+                    text: current,
+                    kind: appliedCount > 0 ? lastKind : .none,
+                    appliedCount: appliedCount,
+                    needsLLMEscalation: false
                 )
             }
         }
@@ -413,10 +503,20 @@ public enum SelfCorrectionResolver {
         let n = replacement.count
         guard m > 0, n > 0 else { return 0 }
 
-        // Require reasonable length similarity between replaced span and replacement span
+        // Require reasonable length similarity between replaced span and replacement span.
+        // Allow slightly larger expansion when BOTH the leading determiner/preposition and the
+        // head noun match (e.g. "the house" -> "the big blue house").
         let lengthDiff = abs(m - n)
-        if lengthDiff > 2 { return 0 }
-        if max(m, n) >= 3 && Double(min(m, n)) / Double(max(m, n)) < 0.55 {
+        let s0 = suffix[0].cleanedLower
+        let r0 = replacement[0].cleanedLower
+        let leadCompatible = (s0 == r0)
+            || (determiners.contains(s0) && determiners.contains(r0))
+            || (prepositions.contains(s0) && prepositions.contains(r0))
+        let tailSameContent = suffix.last?.cleanedLower == replacement.last?.cleanedLower
+            && !stopwords.contains(replacement.last?.cleanedLower ?? "")
+        let maxAllowedDiff = (leadCompatible && tailSameContent) ? 3 : 2
+        if lengthDiff > maxAllowedDiff { return 0 }
+        if max(m, n) >= 3 && !(leadCompatible && tailSameContent) && Double(min(m, n)) / Double(max(m, n)) < 0.55 {
             return 0
         }
 
@@ -430,8 +530,6 @@ public enum SelfCorrectionResolver {
         var matchedContentWords = 0
 
         // 1. Lead-in structural match (exact word, determiner equivalence, or preposition equivalence)
-        let s0 = suffix[0].cleanedLower
-        let r0 = replacement[0].cleanedLower
         if s0 == r0 {
             score += 1.4
             matchedPositions += 1
@@ -499,7 +597,19 @@ public enum SelfCorrectionResolver {
         let repTokens = tokenize(repCleaned)
         guard !repTokens.isEmpty, repTokens.count <= 2 else { return nil }
 
-        guard let repSlot = classifySpan(repTokens) else { return nil }
+        guard let repSlot = classifySpan(repTokens) else {
+            // Single-word proper noun swap fallback (e.g. "Send it to Bob. Oh no, sorry, Alice.")
+            if repTokens.count == 1,
+               let swappedName = trySingleProperNounSwap(
+                currentSentence: currentSentence,
+                replacementWord: repTokens[0],
+                replacementClause: replacementClause,
+                preservePunctuation: preservePunctuation
+               ) {
+                return swappedName
+            }
+            return nil
+        }
 
         let baseTokens = tokenize(currentSentence)
         guard !baseTokens.isEmpty else { return nil }
@@ -541,6 +651,51 @@ public enum SelfCorrectionResolver {
 
         let updated = ns.replacingCharacters(in: replaceRange, with: effectiveReplacement + originalTrailingPunct)
         let trimmedUpdated = stripTrailingSentencePunctuation(updated)
+        return finalPunct.isEmpty ? trimmedUpdated : "\(trimmedUpdated)\(finalPunct)"
+    }
+
+    private static func trySingleProperNounSwap(
+        currentSentence: String,
+        replacementWord: WordToken,
+        replacementClause: String,
+        preservePunctuation: String
+    ) -> String? {
+        let repRaw = replacementWord.text.trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard repRaw.count >= 2,
+              let firstChar = repRaw.first,
+              firstChar.isUppercase,
+              !stopwords.contains(replacementWord.cleanedLower) else {
+            return nil
+        }
+
+        let baseTokens = tokenize(currentSentence)
+        guard baseTokens.count >= 2 else { return nil }
+
+        // Look backward for a mid-sentence capitalized proper noun (index > 0) to swap
+        var targetRange: NSRange?
+        for idx in stride(from: baseTokens.count - 1, through: 1, by: -1) {
+            let tok = baseTokens[idx]
+            let bare = tok.text.trimmingCharacters(in: CharacterSet.punctuationCharacters)
+            guard bare.count >= 2,
+                  let ch = bare.first,
+                  ch.isUppercase,
+                  bare != "I",
+                  !bare.hasPrefix("I'"),
+                  !bare.hasPrefix("I’") else {
+                continue
+            }
+            targetRange = tok.range
+            break
+        }
+        guard let replaceRange = targetRange else { return nil }
+
+        let ns = currentSentence as NSString
+        let originalSpan = ns.substring(with: replaceRange)
+        let originalTrailingPunct = trailingPunctuationOnly(of: originalSpan)
+        let updated = ns.replacingCharacters(in: replaceRange, with: repRaw + originalTrailingPunct)
+        let trimmedUpdated = stripTrailingSentencePunctuation(updated)
+        let repTrailingPunct = trailingSentencePunctuation(of: replacementClause)
+        let finalPunct = repTrailingPunct.isEmpty ? preservePunctuation : repTrailingPunct
         return finalPunct.isEmpty ? trimmedUpdated : "\(trimmedUpdated)\(finalPunct)"
     }
 

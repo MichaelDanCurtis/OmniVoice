@@ -11,12 +11,21 @@ struct OmniVoiceApp: App {
     @StateObject private var updater = UpdaterViewModel()
 
     var body: some Scene {
-        WindowGroup("OmniSpeak", id: "control-panel") {
+        Window("OmniCadence", id: "control-panel") {
             controlPanelContent
             .task {
                 configureAppDelegateActions()
                 appDelegate.attach(model: model)
                 await model.refreshEngineStatus()
+            }
+        }
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    focusOrOpenControlPanel()
+                }
+                .keyboardShortcut(",", modifiers: .command)
             }
         }
 
@@ -55,12 +64,22 @@ struct OmniVoiceApp: App {
         }
         .defaultSize(width: 1080, height: 760)
 
-        MenuBarExtra("OmniSpeak", systemImage: "waveform") {
+        Window("Live Data Path", id: "data-path") {
+            DataPathMonitorView(model: model)
+                .preferredColorScheme(model.preferences.appearanceMode.colorScheme)
+                .task {
+                    configureAppDelegateActions()
+                    appDelegate.attach(model: model)
+                }
+        }
+        .defaultSize(width: 860, height: 540)
+
+        MenuBarExtra("OmniCadence", systemImage: "waveform") {
             MenuBarControlsView(
                 model: model,
                 showTestCaption: {
                     appDelegate.showOverlay(
-                        text: model.lastTestResult == "No test run yet" ? "OmniSpeak is running" : model.lastTestResult,
+                        text: model.lastTestResult == "No test run yet" ? "OmniCadence is running" : model.lastTestResult,
                         styleName: model.preferences.style.displayName,
                         theme: model.activeTheme
                     )
@@ -73,21 +92,26 @@ struct OmniVoiceApp: App {
                 },
                 openConversationMode: {
                     openWindow(id: "conversation-mode")
+                    NSApp.activate(ignoringOtherApps: true)
                 },
                 openEditor: {
                     model.editorWorkspaceMode = .documents
                     openWindow(id: "editor")
+                    NSApp.activate(ignoringOtherApps: true)
                 },
                 openAskAI: {
                     openWindow(id: "ask-ai")
+                    NSApp.activate(ignoringOtherApps: true)
                 },
                 openControlPanel: {
-                    openWindow(id: "control-panel")
-                    NSApp.activate(ignoringOtherApps: true)
+                    focusOrOpenControlPanel()
                 },
                 openHistory: {
                     isEngineFrameExpanded = true
-                    openWindow(id: "control-panel")
+                    focusOrOpenControlPanel()
+                },
+                openDataPath: {
+                    openWindow(id: "data-path")
                     NSApp.activate(ignoringOtherApps: true)
                 },
                 checkForUpdates: {
@@ -103,13 +127,22 @@ struct OmniVoiceApp: App {
             }
         }
         .menuBarExtraStyle(.window)
+    }
 
-        Settings {
-            settingsContent
-            .task {
-                await model.refreshEngineStatus()
+    private func focusOrOpenControlPanel() {
+        if let existing = NSApp.windows.first(where: { window in
+            window.styleMask.contains(.titled)
+                && (window.identifier?.rawValue.contains("control-panel") == true || window.title == "OmniCadence")
+        }) {
+            if existing.isMiniaturized {
+                existing.deminiaturize(nil)
             }
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
         }
+        openWindow(id: "control-panel")
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     @ViewBuilder
@@ -156,7 +189,10 @@ struct OmniVoiceApp: App {
             openWindow(id: "editor")
         }
         appDelegate.onOpenControlPanel = {
-            openWindow(id: "control-panel")
+            focusOrOpenControlPanel()
+        }
+        appDelegate.onOpenDataPath = {
+            openWindow(id: "data-path")
             NSApp.activate(ignoringOtherApps: true)
         }
     }
@@ -197,7 +233,7 @@ struct OmniVoiceApp: App {
 
     private func showTestCaption() {
         appDelegate.showOverlay(
-            text: model.lastTestResult == "No test run yet" ? "OmniSpeak is running" : model.lastTestResult,
+            text: model.lastTestResult == "No test run yet" ? "OmniCadence is running" : model.lastTestResult,
             styleName: model.preferences.style.displayName,
             theme: model.activeTheme
         )

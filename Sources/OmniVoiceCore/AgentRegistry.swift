@@ -3,7 +3,21 @@ import Foundation
 public struct AgentRegistry {
     public static let defaultBuiltIns: [AgentDescriptor] = [
         AgentDescriptor(id: "claude", displayName: "Claude", keywords: ["claude"],
-            binaryName: "claude", invocation: .args(["-p", "{prompt}"]), streamFormat: .plainText),
+            binaryName: "claude", invocation: .args(["-p", "{prompt}"]), streamFormat: .plainText,
+            acpArgs: [
+                "-p",
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--tools", "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+                "--system-prompt-snapshot", "on",
+            ],
+            acpFastModelPreference: ["haiku"],
+            warmTransport: .claudeStreamJSON),
         AgentDescriptor(id: "gemini", displayName: "Gemini", keywords: ["gemini"],
             binaryName: "gemini", invocation: .args(["{prompt}"]), streamFormat: .plainText,
             acpArgs: ["--acp"], acpFastModelPreference: ["flash-lite", "flash"]),
@@ -35,8 +49,6 @@ public struct AgentRegistry {
             binaryName: "glm", invocation: .args(["{prompt}"]), streamFormat: .plainText),
         AgentDescriptor(id: "cursor-agent", displayName: "Cursor Agent", keywords: ["cursor"],
             binaryName: "cursor-agent", invocation: .args(["-p", "{prompt}"]), streamFormat: .plainText),
-        AgentDescriptor(id: "inferno", displayName: "Inferno", keywords: ["inferno"],
-            binaryName: "inferno", invocation: .args(["agent", "launch", "--agent", "claude", "--prompt", "{prompt}", "--json"]), streamFormat: .plainText),
     ]
     public static let defaultAgentID = "claude"
 

@@ -1,93 +1,597 @@
 import Accelerate
-@preconcurrency import AVFoundation
 import AudioToolbox
 import CoreAudio
 import Foundation
 import OmniVoiceCore
+import os
 
+/// Captures microphone audio via a dedicated input-only CoreAudio `AUHAL` (`kAudioUnitSubType_HALOutput`).
+///
+/// Why input-only `AUHAL` instead of `AVAudioEngine`:
+/// `AVAudioEngine.inputNode` implicitly initializes a duplex input+output HAL unit, which forces
+/// CoreAudio to inspect/manage an implicit aggregate device combining the microphone and output
+/// speakers/monitors (e.g. HDMI displays). Output sample-rate switches or muting (`beginDictationMute`,
+/// `NSSound`) can trigger `IOUnitConfigurationChanged()` and deadlock/livelock `AVAudioIOUnit::_GetHWFormat`
+/// on the main thread. Disabling output (`kAudioOutputUnitProperty_EnableIO = 0` on bus 0) completely
+/// isolates mic capture from output devices.
 final class AudioCaptureService: @unchecked Sendable {
     enum CaptureError: LocalizedError {
         case microphoneNotFound(String)
         case inputNodeUnavailable
         case invalidInputFormat
         case setInputDeviceFailed(OSStatus)
+        case audioUnitSetupFailed(OSStatus)
+        case startTimedOut
 
         var errorDescription: String? {
             switch self {
             case .microphoneNotFound(let id):
                 "Microphone not found: \(id)"
             case .inputNodeUnavailable:
-                "Audio input node is unavailable"
+                "Audio input unit is unavailable"
             case .invalidInputFormat:
                 "Could not create a compatible microphone format"
             case .setInputDeviceFailed(let status):
                 "Could not select microphone (\(status))"
+            case .audioUnitSetupFailed(let status):
+                "Could not start audio input (\(status))"
+            case .startTimedOut:
+                "Audio input hardware timed out while starting"
             }
         }
     }
 
-    private let engine = AVAudioEngine()
-    private let queue = DispatchQueue(label: "omnispeak.audio.capture")
+    private final class RenderContext: @unchecked Sendable {
+        let audioUnit: AudioComponentInstance
+        let channelCount: Int
+        let gainBoost: Float
+        let retainSamples: Bool
+        weak var service: AudioCaptureService?
+
+        var bufferList: UnsafeMutableAudioBufferListPointer
+        private var rawBufferList: UnsafeMutablePointer<AudioBufferList>
+        private var channelStorage: [UnsafeMutableRawPointer] = []
+        private var allocatedFrames: Int
+
+        init(
+            audioUnit: AudioComponentInstance,
+            channelCount: Int,
+            gainBoost: Float,
+            retainSamples: Bool,
+            service: AudioCaptureService,
+            initialFrames: Int = 4096
+        ) {
+            self.audioUnit = audioUnit
+            self.channelCount = max(1, channelCount)
+            self.gainBoost = gainBoost
+            self.retainSamples = retainSamples
+            self.service = service
+            self.allocatedFrames = max(512, initialFrames)
+            self.bufferList = AudioBufferList.allocate(maximumBuffers: self.channelCount)
+            self.rawBufferList = self.bufferList.unsafeMutablePointer
+            allocateChannelStorage(frameCapacity: self.allocatedFrames)
+        }
+
+        private func allocateChannelStorage(frameCapacity: Int) {
+            for ptr in channelStorage {
+                ptr.deallocate()
+            }
+            channelStorage.removeAll(keepingCapacity: true)
+            let byteSize = frameCapacity * MemoryLayout<Float32>.size
+            for index in 0..<channelCount {
+                let ptr = UnsafeMutableRawPointer.allocate(
+                    byteCount: byteSize,
+                    alignment: MemoryLayout<Float32>.alignment
+                )
+                channelStorage.append(ptr)
+                bufferList[index] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: UInt32(byteSize),
+                    mData: ptr
+                )
+            }
+            allocatedFrames = frameCapacity
+        }
+
+        func prepareBuffers(forFrameCount frameCount: UInt32) -> UnsafeMutablePointer<AudioBufferList> {
+            let frames = Int(frameCount)
+            if frames > allocatedFrames {
+                allocateChannelStorage(frameCapacity: max(frames, allocatedFrames * 2))
+            }
+            let byteSize = UInt32(frames * MemoryLayout<Float32>.size)
+            for index in 0..<channelCount {
+                bufferList[index].mNumberChannels = 1
+                bufferList[index].mDataByteSize = byteSize
+                bufferList[index].mData = channelStorage[index]
+            }
+            return rawBufferList
+        }
+
+        func floatChannelPointer(at channel: Int) -> UnsafePointer<Float>? {
+            guard channel >= 0, channel < channelStorage.count else { return nil }
+            return UnsafePointer(channelStorage[channel].assumingMemoryBound(to: Float.self))
+        }
+
+        deinit {
+            for ptr in channelStorage {
+                ptr.deallocate()
+            }
+            rawBufferList.deallocate()
+        }
+    }
+
+    private let lifecycleLock = NSLock()
+    private let lifecycleQueue = DispatchQueue(label: "omnicadence.audio.capture.lifecycle", qos: .userInitiated)
+    private var activeUnit: AudioComponentInstance?
+    private var activeRenderContextPtr: Unmanaged<RenderContext>?
+    private var activeSampleRate: Double = 0
+    private var lifecycleGeneration: UInt64 = 0
+
+    private let queue = DispatchQueue(label: "omnicadence.audio.capture")
     private var samples: [Int16] = []
     private var captureSampleRate: Double = 16_000
+    private var retainCapturedSamples = true
+    private var lastLevelEmitTime: TimeInterval = 0
 
     var onLevel: ((Float) -> Void)?
     var onPCMChunk: ((Data) -> Void)?
     var onPCM16Chunk: ((Data) -> Void)?
 
+    deinit {
+        teardownEngine()
+    }
+
     func inputSampleRate() -> Double {
-        engine.inputNode.outputFormat(forBus: 0).sampleRate
+        lifecycleLock.lock()
+        let activeRate = activeSampleRate
+        lifecycleLock.unlock()
+        if activeRate > 0 {
+            return activeRate
+        }
+        return MicrophoneDeviceService.nominalSampleRate(for: nil) ?? 48_000
     }
 
     func inputSampleRate(deviceUID: String?) -> Double {
         MicrophoneDeviceService.nominalSampleRate(for: deviceUID) ?? inputSampleRate()
     }
 
-    @discardableResult
-    func start(deviceUID: String?) throws -> Double {
-        queue.sync {
-            samples.removeAll()
+    private func bumpLifecycleGeneration() -> UInt64 {
+        lifecycleLock.lock()
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
+        lifecycleLock.unlock()
+        return generation
+    }
+
+    private func expireLifecycleGeneration(_ expectedGeneration: UInt64) {
+        lifecycleLock.lock()
+        if lifecycleGeneration == expectedGeneration {
+            lifecycleGeneration &+= 1
         }
+        lifecycleLock.unlock()
+    }
 
-        try configureInputDevice(uid: deviceUID)
+    /// Starts microphone capture asynchronously off the calling thread (never blocks `@MainActor`
+    /// if CoreAudio HAL hardware is slow to respond), guarding against stalled audio drivers.
+    @discardableResult
+    func startAsync(
+        deviceUID: String?,
+        retainSamples: Bool = true,
+        gainBoost: Float = 1.0,
+        timeoutSeconds: TimeInterval = 3.0
+    ) async throws -> Double {
+        let targetGeneration = bumpLifecycleGeneration()
+        let timeoutNanoseconds = UInt64(max(0.5, timeoutSeconds) * 1_000_000_000)
 
-        let input = engine.inputNode
-        let format = try tapFormat(for: input, deviceUID: deviceUID)
-        let captureRate = format.sampleRate
-        queue.sync { self.captureSampleRate = captureRate }
+        return try await withCheckedThrowingContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
 
-        input.removeTap(onBus: 0)
-        // Convert each tap buffer to mono PCM16 immediately and accumulate the small Int16
-        // samples, rather than retaining a full-rate float copy of every buffer for the whole
-        // recording (previously unbounded memory growth + a re-walk of all buffers at stop).
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            let level = Self.level(buffer: buffer)
-            let needsChunk = self.onPCMChunk != nil
-            let needsPCM16Chunk = self.onPCM16Chunk != nil
-            let chunk = needsChunk ? Self.float32MonoData(buffer: buffer) : nil
-            var pcm16: [Int16] = []
-            Self.appendMonoPCM16Samples(from: buffer, to: &pcm16)
-            let capturedPCM16 = pcm16
-            let pcm16Chunk: Data? = needsPCM16Chunk
-                ? capturedPCM16.withUnsafeBufferPointer { Data(buffer: $0) }
-                : nil
-
-            queue.async {
-                self.samples.append(contentsOf: capturedPCM16)
-                self.onLevel?(level)
-                if let chunk {
-                    self.onPCMChunk?(chunk)
+            @Sendable func resumeOnce(_ result: Result<Double, Error>) {
+                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                    guard !alreadyResumed else { return false }
+                    alreadyResumed = true
+                    return true
                 }
-                if let pcm16Chunk {
-                    self.onPCM16Chunk?(pcm16Chunk)
+                guard shouldResume else { return }
+                continuation.resume(with: result)
+            }
+
+            let timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                guard !Task.isCancelled else { return }
+                self?.expireLifecycleGeneration(targetGeneration)
+                resumeOnce(.failure(CaptureError.startTimedOut))
+            }
+
+            self.lifecycleQueue.async { [weak self] in
+                guard let self else {
+                    timeoutTask.cancel()
+                    resumeOnce(.failure(CancellationError()))
+                    return
+                }
+                do {
+                    let rate = try self.startInternal(
+                        deviceUID: deviceUID,
+                        retainSamples: retainSamples,
+                        gainBoost: gainBoost,
+                        expectedGeneration: targetGeneration
+                    )
+                    timeoutTask.cancel()
+                    resumeOnce(.success(rate))
+                } catch {
+                    timeoutTask.cancel()
+                    resumeOnce(.failure(error))
                 }
             }
         }
+    }
 
-        engine.prepare()
-        try engine.start()
-        return format.sampleRate
+    @discardableResult
+    func start(deviceUID: String?, retainSamples: Bool = true, gainBoost: Float = 1.0) throws -> Double {
+        lifecycleLock.lock()
+        lifecycleGeneration &+= 1
+        let targetGeneration = lifecycleGeneration
+        lifecycleLock.unlock()
+
+        return try startInternal(
+            deviceUID: deviceUID,
+            retainSamples: retainSamples,
+            gainBoost: gainBoost,
+            expectedGeneration: targetGeneration
+        )
+    }
+
+    private func startInternal(
+        deviceUID: String?,
+        retainSamples: Bool,
+        gainBoost: Float,
+        expectedGeneration: UInt64
+    ) throws -> Double {
+        // Ensure any prior unit is fully stopped & disposed before configuring a new one.
+        teardownUnitOnly()
+
+        lifecycleLock.lock()
+        let stillCurrentBeforeSetup = (lifecycleGeneration == expectedGeneration)
+        lifecycleLock.unlock()
+        guard stillCurrentBeforeSetup else {
+            throw CancellationError()
+        }
+
+        let effectiveGain = min(max(gainBoost.isFinite ? gainBoost : 1.0, 1.0), 3.0)
+        queue.sync {
+            samples.removeAll()
+            retainCapturedSamples = retainSamples
+            lastLevelEmitTime = 0
+        }
+
+        guard let deviceID = MicrophoneDeviceService.deviceID(for: deviceUID) else {
+            throw CaptureError.microphoneNotFound(deviceUID ?? "system default")
+        }
+
+        var componentDesc = AudioComponentDescription(
+            componentType: kAudioUnitType_Output,
+            componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0,
+            componentFlagsMask: 0
+        )
+        guard let component = AudioComponentFindNext(nil, &componentDesc) else {
+            throw CaptureError.inputNodeUnavailable
+        }
+
+        var maybeUnit: AudioComponentInstance?
+        let instantiateStatus = AudioComponentInstanceNew(component, &maybeUnit)
+        guard instantiateStatus == noErr, let unit = maybeUnit else {
+            throw CaptureError.inputNodeUnavailable
+        }
+
+        var ownershipTransferred = false
+        defer {
+            if !ownershipTransferred {
+                AudioOutputUnitStop(unit)
+                AudioUnitUninitialize(unit)
+                AudioComponentInstanceDispose(unit)
+            }
+        }
+
+        // Disable output on bus 0 FIRST so CoreAudio never attaches speaker/HDMI aggregate devices.
+        var disableOutput: UInt32 = 0
+        var status = AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Output,
+            0,
+            &disableOutput,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+        guard status == noErr else {
+            throw CaptureError.audioUnitSetupFailed(status)
+        }
+
+        // Enable input on bus 1.
+        var enableInput: UInt32 = 1
+        status = AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_EnableIO,
+            kAudioUnitScope_Input,
+            1,
+            &enableInput,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+        guard status == noErr else {
+            throw CaptureError.audioUnitSetupFailed(status)
+        }
+
+        // Select the requested input device.
+        var mutableDeviceID = deviceID
+        status = AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global,
+            0,
+            &mutableDeviceID,
+            UInt32(MemoryLayout<AudioDeviceID>.size)
+        )
+        guard status == noErr else {
+            throw CaptureError.setInputDeviceFailed(status)
+        }
+
+        // Read hardware input format from (kAudioUnitScope_Input, element 1).
+        var hwFormat = AudioStreamBasicDescription()
+        var hwFormatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        status = AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Input,
+            1,
+            &hwFormat,
+            &hwFormatSize
+        )
+        if status != noErr {
+            hwFormat.mSampleRate = 0
+            hwFormat.mChannelsPerFrame = 1
+        }
+
+        let preferredRate = AudioCaptureFormatResolver.sampleRate(
+            selectedDeviceSampleRate: MicrophoneDeviceService.nominalSampleRate(for: deviceUID),
+            nodeSampleRate: hwFormat.mSampleRate
+        )
+        let hardwareRate = hwFormat.mSampleRate > 0 ? hwFormat.mSampleRate : preferredRate
+        let channelCount = max(UInt32(1), hwFormat.mChannelsPerFrame)
+        let bytesPerSample = UInt32(MemoryLayout<Float32>.size)
+
+        func makeClientASBD(sampleRate: Double) -> AudioStreamBasicDescription {
+            AudioStreamBasicDescription(
+                mSampleRate: sampleRate,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+                mBytesPerPacket: bytesPerSample,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: bytesPerSample,
+                mChannelsPerFrame: channelCount,
+                mBitsPerChannel: bytesPerSample * 8,
+                mReserved: 0
+            )
+        }
+
+        var chosenRate = preferredRate
+        var clientFormat = makeClientASBD(sampleRate: chosenRate)
+        status = AudioUnitSetProperty(
+            unit,
+            kAudioUnitProperty_StreamFormat,
+            kAudioUnitScope_Output,
+            1,
+            &clientFormat,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        )
+        if status != noErr, abs(hardwareRate - chosenRate) > 1 {
+            chosenRate = hardwareRate
+            clientFormat = makeClientASBD(sampleRate: chosenRate)
+            status = AudioUnitSetProperty(
+                unit,
+                kAudioUnitProperty_StreamFormat,
+                kAudioUnitScope_Output,
+                1,
+                &clientFormat,
+                UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            )
+        }
+        guard status == noErr else {
+            throw CaptureError.invalidInputFormat
+        }
+
+        var maxFramesPerSlice: UInt32 = 4096
+        var maxFramesSize = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioUnitGetProperty(
+            unit,
+            kAudioUnitProperty_MaximumFramesPerSlice,
+            kAudioUnitScope_Global,
+            0,
+            &maxFramesPerSlice,
+            &maxFramesSize
+        )
+
+        let context = RenderContext(
+            audioUnit: unit,
+            channelCount: Int(channelCount),
+            gainBoost: effectiveGain,
+            retainSamples: retainSamples,
+            service: self,
+            initialFrames: max(4096, Int(maxFramesPerSlice))
+        )
+        let contextUnmanaged = Unmanaged.passRetained(context)
+        var callbackStruct = AURenderCallbackStruct(
+            inputProc: Self.auhalInputCallback,
+            inputProcRefCon: contextUnmanaged.toOpaque()
+        )
+
+        status = AudioUnitSetProperty(
+            unit,
+            kAudioOutputUnitProperty_SetInputCallback,
+            kAudioUnitScope_Global,
+            0,
+            &callbackStruct,
+            UInt32(MemoryLayout<AURenderCallbackStruct>.size)
+        )
+        guard status == noErr else {
+            contextUnmanaged.release()
+            throw CaptureError.audioUnitSetupFailed(status)
+        }
+
+        status = AudioUnitInitialize(unit)
+        guard status == noErr else {
+            contextUnmanaged.release()
+            throw CaptureError.audioUnitSetupFailed(status)
+        }
+
+        // Bail before starting hardware if stop() was called while we were initializing.
+        lifecycleLock.lock()
+        let stillCurrentBeforeStart = (lifecycleGeneration == expectedGeneration)
+        lifecycleLock.unlock()
+        guard stillCurrentBeforeStart else {
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            contextUnmanaged.release()
+            ownershipTransferred = true
+            throw CancellationError()
+        }
+
+        status = AudioOutputUnitStart(unit)
+        guard status == noErr else {
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            contextUnmanaged.release()
+            ownershipTransferred = true
+            throw CaptureError.audioUnitSetupFailed(status)
+        }
+
+        lifecycleLock.lock()
+        guard lifecycleGeneration == expectedGeneration else {
+            lifecycleLock.unlock()
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+            contextUnmanaged.release()
+            ownershipTransferred = true
+            throw CancellationError()
+        }
+        activeUnit = unit
+        activeRenderContextPtr = contextUnmanaged
+        activeSampleRate = chosenRate
+        ownershipTransferred = true
+        lifecycleLock.unlock()
+
+        queue.sync {
+            self.captureSampleRate = chosenRate
+        }
+        return chosenRate
+    }
+
+    private static let auhalInputCallback: AURenderCallback = {
+        inRefCon,
+        ioActionFlags,
+        inTimeStamp,
+        _,
+        inNumberFrames,
+        _ in
+        guard inNumberFrames > 0 else { return noErr }
+        let context = Unmanaged<RenderContext>.fromOpaque(inRefCon).takeUnretainedValue()
+        let bufferListPtr = context.prepareBuffers(forFrameCount: inNumberFrames)
+        let status = AudioUnitRender(
+            context.audioUnit,
+            ioActionFlags,
+            inTimeStamp,
+            1,
+            inNumberFrames,
+            bufferListPtr
+        )
+        guard status == noErr else { return status }
+        context.service?.processRenderedAudio(context: context, frameCount: Int(inNumberFrames))
+        return noErr
+    }
+
+    private func processRenderedAudio(context: RenderContext, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        let channelCount = context.channelCount
+        let effectiveGain = context.gainBoost
+        let shouldRetain = context.retainSamples
+
+        let needsLevel = onLevel != nil
+        let level: Float
+        if needsLevel, let ch0 = context.floatChannelPointer(at: 0) {
+            var meanMagnitude: Float = 0
+            vDSP_meamgv(ch0, 1, &meanMagnitude, vDSP_Length(frameCount))
+            level = min(1.0, meanMagnitude * effectiveGain)
+        } else {
+            level = 0
+        }
+
+        let needsChunk = onPCMChunk != nil
+        let needsPCM16Chunk = onPCM16Chunk != nil
+        let chunk = needsChunk ? Self.float32MonoData(context: context, frameCount: frameCount, channelCount: channelCount, gainBoost: effectiveGain) : nil
+
+        var pcm16: [Int16] = []
+        if shouldRetain || needsPCM16Chunk {
+            Self.appendMonoPCM16Samples(context: context, frameCount: frameCount, channelCount: channelCount, gainBoost: effectiveGain, to: &pcm16)
+        }
+        let capturedPCM16 = pcm16
+        let pcm16Chunk: Data? = needsPCM16Chunk
+            ? capturedPCM16.withUnsafeBufferPointer { Data(buffer: $0) }
+            : nil
+
+        queue.async {
+            if self.retainCapturedSamples && !capturedPCM16.isEmpty {
+                self.samples.append(contentsOf: capturedPCM16)
+            }
+            if needsLevel {
+                let now = Date.timeIntervalSinceReferenceDate
+                if now - self.lastLevelEmitTime >= 0.065 {
+                    self.lastLevelEmitTime = now
+                    self.onLevel?(level)
+                }
+            }
+            if let chunk {
+                self.onPCMChunk?(chunk)
+            }
+            if let pcm16Chunk {
+                self.onPCM16Chunk?(pcm16Chunk)
+            }
+        }
+    }
+
+    private func teardownEngine() {
+        lifecycleLock.lock()
+        lifecycleGeneration &+= 1
+        let unit = activeUnit
+        let contextPtr = activeRenderContextPtr
+        activeUnit = nil
+        activeRenderContextPtr = nil
+        activeSampleRate = 0
+        lifecycleLock.unlock()
+
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+        }
+        contextPtr?.release()
+    }
+
+    private func teardownUnitOnly() {
+        lifecycleLock.lock()
+        let unit = activeUnit
+        let contextPtr = activeRenderContextPtr
+        activeUnit = nil
+        activeRenderContextPtr = nil
+        activeSampleRate = 0
+        lifecycleLock.unlock()
+
+        if let unit {
+            AudioOutputUnitStop(unit)
+            AudioUnitUninitialize(unit)
+            AudioComponentInstanceDispose(unit)
+        }
+        contextPtr?.release()
     }
 
     func snapshotWAVData() -> (wavData: Data, sampleCount: Int) {
@@ -108,8 +612,7 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     func stop() {
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        teardownEngine()
         queue.sync {
             samples.removeAll(keepingCapacity: false)
         }
@@ -127,8 +630,13 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     func stopWAVData() throws -> Data {
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        try stopCapturingAudio().wavData
+    }
+
+    /// Stops active capture and returns both the optional encoded PCM16 WAV payload and
+    /// 16 kHz mono Float32 samples (for <1 ms prosody analysis and local CoreML ASR).
+    func stopCapturingAudio(encodeWAV: Bool = true) throws -> (wavData: Data, samples16kHz: [Float]) {
+        teardownEngine()
 
         let (captured, rate) = queue.sync { () -> ([Int16], Double) in
             let copy = samples
@@ -136,123 +644,139 @@ final class AudioCaptureService: @unchecked Sendable {
             samples.removeAll(keepingCapacity: false)
             return (copy, currentRate)
         }
-        return PCM16WAVEncoder.encode(samples: captured, sampleRate: Int(rate.rounded()))
+        let wavData = encodeWAV ? PCM16WAVEncoder.encode(samples: captured, sampleRate: Int(rate.rounded())) : Data()
+        let samples16kHz = Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate)
+        return (wavData, samples16kHz)
     }
 
     static func resamplePCM16To16kHzFloat(_ pcm16: [Int16], sourceSampleRate: Double) -> [Float] {
         guard !pcm16.isEmpty else { return [] }
         var scale: Float = 1.0 / 32768.0
         let rate = sourceSampleRate > 0 ? sourceSampleRate : 16_000.0
-        if abs(rate - 16_000.0) < 1.0 {
-            var out = [Float](repeating: 0, count: pcm16.count)
-            pcm16.withUnsafeBufferPointer { src in
-                out.withUnsafeMutableBufferPointer { dst in
-                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                    vDSP_vflt16(s, 1, d, 1, vDSP_Length(pcm16.count))
-                    vDSP_vsmul(d, 1, &scale, d, 1, vDSP_Length(pcm16.count))
-                }
+        var sourceFloat = [Float](repeating: 0, count: pcm16.count)
+        pcm16.withUnsafeBufferPointer { src in
+            sourceFloat.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                vDSP_vflt16(s, 1, d, 1, vDSP_Length(pcm16.count))
+                vDSP_vsmul(d, 1, &scale, d, 1, vDSP_Length(pcm16.count))
             }
-            return out
+        }
+        if abs(rate - 16_000.0) < 1.0 {
+            return sourceFloat
         }
 
-        let ratio = rate / 16_000.0
-        let outputCount = max(1, Int((Double(pcm16.count) / ratio).rounded(.down)))
+        let ratio = Float(rate / 16_000.0)
+        let outputCount = max(1, Int((Double(pcm16.count) / Double(ratio)).rounded(.down)))
+        var control = [Float](repeating: 0, count: outputCount)
+        var start: Float = 0
+        var step: Float = ratio
+        let maxIdx = Float(max(0, pcm16.count - 1))
         var out = [Float](repeating: 0, count: outputCount)
-        let lastIndex = pcm16.count - 1
-        for i in 0..<outputCount {
-            let srcPos = Double(i) * ratio
-            let idx0 = min(Int(srcPos), lastIndex)
-            let idx1 = min(idx0 + 1, lastIndex)
-            let frac = Float(srcPos - Double(idx0))
-            let s0 = Float(pcm16[idx0]) * scale
-            let s1 = Float(pcm16[idx1]) * scale
-            out[i] = s0 + (s1 - s0) * frac
+        control.withUnsafeMutableBufferPointer { ctrl in
+            sourceFloat.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    guard let c = ctrl.baseAddress, let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    vDSP_vramp(&start, &step, c, 1, vDSP_Length(outputCount))
+                    var lo: Float = 0
+                    var hi: Float = maxIdx
+                    vDSP_vclip(c, 1, &lo, &hi, c, 1, vDSP_Length(outputCount))
+                    vDSP_vlint(s, c, 1, d, 1, vDSP_Length(outputCount), vDSP_Length(pcm16.count))
+                }
+            }
         }
         return out
     }
 
-    private static func float32MonoData(buffer: AVAudioPCMBuffer) -> Data? {
-        let frameCount = Int(buffer.frameLength)
-        let channelCount = max(1, Int(buffer.format.channelCount))
-        guard frameCount > 0, let channels = buffer.floatChannelData else { return nil }
+    /// Applies digital gain with a smooth `tanh` soft-knee limiter above 0.80 so quiet microphones
+    /// are lifted into ASR's optimal dynamic range without harsh digital clipping on loud plosives.
+    private static func applyGainWithSoftLimit(_ sample: Float, gain: Float) -> Float {
+        let boosted = sample * gain
+        let absVal = abs(boosted)
+        guard absVal > 0.80 else { return boosted }
+        let sign: Float = boosted < 0 ? -1.0 : 1.0
+        let excess = absVal - 0.80
+        // Smooth asymptotic knee approaching 0.995
+        return sign * (0.80 + 0.195 * tanhf(excess / 0.195))
+    }
 
-        var samples = [Float](repeating: 0, count: frameCount)
-        for frame in 0..<frameCount {
-            var mixed: Float = 0
-            for channel in 0..<channelCount {
-                mixed += channels[channel][frame]
+    private static func float32MonoData(
+        context: RenderContext,
+        frameCount: Int,
+        channelCount: Int,
+        gainBoost: Float
+    ) -> Data? {
+        guard frameCount > 0, channelCount > 0 else { return nil }
+        guard let ch0 = context.floatChannelPointer(at: 0) else { return nil }
+
+        let applyBoost = gainBoost > 1.01
+        var monoSamples = [Float](repeating: 0, count: frameCount)
+        if channelCount == 1 {
+            if !applyBoost {
+                return Data(bytes: ch0, count: frameCount * MemoryLayout<Float>.size)
             }
-            samples[frame] = mixed / Float(channelCount)
+            for frame in 0..<frameCount {
+                monoSamples[frame] = applyGainWithSoftLimit(ch0[frame], gain: gainBoost)
+            }
+        } else {
+            let channels = (0..<channelCount).compactMap { context.floatChannelPointer(at: $0) }
+            guard !channels.isEmpty else { return nil }
+            let invChannels = 1.0 / Float(channels.count)
+            for frame in 0..<frameCount {
+                var mixed: Float = 0
+                for ch in channels {
+                    mixed += ch[frame]
+                }
+                let mono = mixed * invChannels
+                monoSamples[frame] = applyBoost ? applyGainWithSoftLimit(mono, gain: gainBoost) : mono
+            }
         }
-        return samples.withUnsafeBufferPointer { pointer in
+        return monoSamples.withUnsafeBufferPointer { pointer in
             Data(buffer: pointer)
         }
     }
 
-    private static func level(buffer: AVAudioPCMBuffer) -> Float {
-        guard let channel = buffer.floatChannelData?[0] else { return 0 }
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return 0 }
+    private static func appendMonoPCM16Samples(
+        context: RenderContext,
+        frameCount: Int,
+        channelCount: Int,
+        gainBoost: Float,
+        to samples: inout [Int16]
+    ) {
+        guard frameCount > 0, channelCount > 0 else { return }
+        guard let ch0 = context.floatChannelPointer(at: 0) else { return }
 
-        var meanMagnitude: Float = 0
-        vDSP_meamgv(channel, 1, &meanMagnitude, vDSP_Length(frameCount))
-        return meanMagnitude
-    }
-
-    private static func appendMonoPCM16Samples(from buffer: AVAudioPCMBuffer, to samples: inout [Int16]) {
-        let frameCount = Int(buffer.frameLength)
-        let channelCount = max(1, Int(buffer.format.channelCount))
-        guard frameCount > 0 else { return }
-
+        let applyBoost = gainBoost > 1.01
         samples.reserveCapacity(samples.count + frameCount)
 
-        if let channels = buffer.floatChannelData {
-            if channelCount == 1 {
-                var clipped = [Float](repeating: 0, count: frameCount)
-                var lo: Float = -1.0
-                var hi: Float = 1.0
-                var scale: Float = Float(Int16.max)
-                let startCount = samples.count
-                samples.append(contentsOf: repeatElement(0, count: frameCount))
-                clipped.withUnsafeMutableBufferPointer { tmp in
-                    samples.withUnsafeMutableBufferPointer { dst in
-                        guard let t = tmp.baseAddress, let d = dst.baseAddress else { return }
-                        vDSP_vclip(channels[0], 1, &lo, &hi, t, 1, vDSP_Length(frameCount))
-                        vDSP_vsmul(t, 1, &scale, t, 1, vDSP_Length(frameCount))
-                        vDSP_vfix16(t, 1, d.advanced(by: startCount), 1, vDSP_Length(frameCount))
-                    }
+        if channelCount == 1 && !applyBoost {
+            var clipped = [Float](repeating: 0, count: frameCount)
+            var lo: Float = -1.0
+            var hi: Float = 1.0
+            var scale: Float = Float(Int16.max)
+            let startCount = samples.count
+            samples.append(contentsOf: repeatElement(0, count: frameCount))
+            clipped.withUnsafeMutableBufferPointer { tmp in
+                samples.withUnsafeMutableBufferPointer { dst in
+                    guard let t = tmp.baseAddress, let d = dst.baseAddress else { return }
+                    vDSP_vclip(ch0, 1, &lo, &hi, t, 1, vDSP_Length(frameCount))
+                    vDSP_vsmul(t, 1, &scale, t, 1, vDSP_Length(frameCount))
+                    vDSP_vfix16(t, 1, d.advanced(by: startCount), 1, vDSP_Length(frameCount))
                 }
-                return
-            }
-            for frame in 0..<frameCount {
-                var mixed: Float = 0
-                for channel in 0..<channelCount {
-                    mixed += channels[channel][frame]
-                }
-                samples.append(Self.floatToInt16(mixed / Float(channelCount)))
             }
             return
         }
 
-        if let channels = buffer.int16ChannelData {
-            for frame in 0..<frameCount {
-                var mixed = 0
-                for channel in 0..<channelCount {
-                    mixed += Int(channels[channel][frame])
-                }
-                samples.append(Int16(clamping: mixed / channelCount))
+        let channels = (0..<channelCount).compactMap { context.floatChannelPointer(at: $0) }
+        guard !channels.isEmpty else { return }
+        let invChannels = 1.0 / Float(channels.count)
+        for frame in 0..<frameCount {
+            var mixed: Float = 0
+            for ch in channels {
+                mixed += ch[frame]
             }
-            return
-        }
-
-        if let channels = buffer.int32ChannelData {
-            for frame in 0..<frameCount {
-                var mixed: Int64 = 0
-                for channel in 0..<channelCount {
-                    mixed += Int64(channels[channel][frame] >> 16)
-                }
-                samples.append(Int16(clamping: mixed / Int64(channelCount)))
-            }
+            let mono = mixed * invChannels
+            let shaped = applyBoost ? applyGainWithSoftLimit(mono, gain: gainBoost) : mono
+            samples.append(Self.floatToInt16(shaped))
         }
     }
 
@@ -262,47 +786,5 @@ final class AudioCaptureService: @unchecked Sendable {
             return Int16.min
         }
         return Int16(clipped * Float(Int16.max))
-    }
-
-    private func tapFormat(for input: AVAudioInputNode, deviceUID: String?) throws -> AVAudioFormat {
-        let nodeFormat = input.outputFormat(forBus: 0)
-        let sampleRate = AudioCaptureFormatResolver.sampleRate(
-            selectedDeviceSampleRate: MicrophoneDeviceService.nominalSampleRate(for: deviceUID),
-            nodeSampleRate: nodeFormat.sampleRate
-        )
-        let channelCount = max(AVAudioChannelCount(1), nodeFormat.channelCount)
-
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: sampleRate,
-            channels: channelCount,
-            interleaved: false
-        ) else {
-            throw CaptureError.invalidInputFormat
-        }
-
-        return format
-    }
-
-    private func configureInputDevice(uid: String?) throws {
-        guard let deviceID = MicrophoneDeviceService.deviceID(for: uid) else {
-            throw CaptureError.microphoneNotFound(uid ?? "system default")
-        }
-        guard let audioUnit = engine.inputNode.audioUnit else {
-            throw CaptureError.inputNodeUnavailable
-        }
-
-        var mutableDeviceID = deviceID
-        let status = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &mutableDeviceID,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-        guard status == noErr else {
-            throw CaptureError.setInputDeviceFailed(status)
-        }
     }
 }

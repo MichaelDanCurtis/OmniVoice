@@ -250,7 +250,7 @@ final class ConversationModelsTests: XCTestCase {
 
         let root = ConversationArchive.defaultRootURL(documentsURL: documents)
 
-        XCTAssertEqual(root.path, "/Users/tester/Documents/OmniSpeak")
+        XCTAssertEqual(root.path, "/Users/tester/Documents/OmniCadence")
     }
 
     func testConversationAudioSourceStoresDesignSourceFields() {

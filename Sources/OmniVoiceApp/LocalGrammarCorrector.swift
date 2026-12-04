@@ -18,6 +18,21 @@ struct LocalDictationCleanupOutcome: Equatable, Sendable {
 ///    code/URL masks, and the user's Personal Dictionary.
 @MainActor
 enum LocalDictationCleanupService {
+    private static let multiSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]{2,}"#, options: [])
+    private static let spaceBeforePunctRegex = try! NSRegularExpression(pattern: #"\s+([,.;:!?])"#, options: [])
+    private static let trailingMultiSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]{2,}"#, options: [])
+    private static let spokenPunctuationRules: [(regex: NSRegularExpression, replacement: String)] = [
+        // Guard against talking ABOUT punctuation ("put a period at the end", "a comma after", "the question mark")
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[,;]?\s+\bcomma\b[,;]?\s+"#, options: [.caseInsensitive]), ", "),
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[.,;]?\s+\bperiod\b\s*"#, options: [.caseInsensitive]), ". "),
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[.,;]?\s+\bfull stop\b\s*"#, options: [.caseInsensitive]), ". "),
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[?,;]?\s+\bquestion mark\b\s*"#, options: [.caseInsensitive]), "? "),
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[!,;]?\s+\bexclamation (?:mark|point)\b\s*"#, options: [.caseInsensitive]), "! "),
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[:,;]?\s+\bcolon\b\s+"#, options: [.caseInsensitive]), ": "),
+        (try! NSRegularExpression(pattern: #"(?<!\b(?:a|an|the|this|that|every|one|my|no|extra|with)\s)[;,]?\s+\bsemicolon\b\s+"#, options: [.caseInsensitive]), "; "),
+        (try! NSRegularExpression(pattern: #"\bnew paragraph\b"#, options: [.caseInsensitive]), "\n\n"),
+        (try! NSRegularExpression(pattern: #"\bnew line\b"#, options: [.caseInsensitive]), "\n"),
+    ]
     private static let leadingFillersRegex = try! NSRegularExpression(
         pattern: #"^(?:um+|uh+|er+|ah+|hmm+|so\s+yeah|basically|i\s+just\s+wanted\s+to\s+say\s+that)[,.]?\s+"#,
         options: [.caseInsensitive]
@@ -27,8 +42,20 @@ enum LocalDictationCleanupService {
         options: [.caseInsensitive]
     )
     private static let doubledWordRegex = try! NSRegularExpression(
-        pattern: #"\b([A-Za-z]+)\s+\1\b"#,
+        pattern: #"\b([A-Za-z]+)(?:,\s+|\s+)\1\b"#,
         options: [.caseInsensitive]
+    )
+    private static let stutterContractionRegex = try! NSRegularExpression(
+        pattern: #"\b(I|we|they|you|he|she|it|that|there)(?:,\s+|\s+)(\1['’](?:m|ve|ll|d|re|s))\b"#,
+        options: [.caseInsensitive]
+    )
+    private static let missingSpaceAfterTerminalRegex = try! NSRegularExpression(
+        pattern: #"(?<=[a-z]{2}[.!?])(?=[A-Z][a-z])"#,
+        options: []
+    )
+    private static let strayMidSentenceCapRegex = try! NSRegularExpression(
+        pattern: #"(?<=[a-z])\s+(And|But|Or|So|Because|When|While|Which|With|From|Into|For|The|To|In|Of|On|At|Is|Are|Was|Were)(?=\s+[a-z])"#,
+        options: []
     )
     private static let standaloneIRegex = try! NSRegularExpression(
         pattern: #"(?<![A-Za-z0-9_])i(?=(?:['’](?:m|ve|ll|d)\b|\b))"#,
@@ -50,11 +77,19 @@ enum LocalDictationCleanupService {
         dictionaryEntries: [DictionaryEntry],
         ephemeralVocabulary: [String] = [],
         polishConfig: LocalStreamPolishConfiguration = .defaults,
-        engineClient: EngineClient? = nil
+        engineClient: EngineClient? = nil,
+        prosodyAnalysis: ProsodyAnalysis? = nil,
+        prosodyPunctuationEnabled: Bool = false,
+        codeSnapshot: RepoCodeSnapshot? = nil,
+        codeSpeakWrapBackticks: Bool = true
     ) async -> LocalDictationCleanupOutcome {
-        let initial = rawTranscript
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+        let trimmedInitial = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initial = multiSpaceRegex.stringByReplacingMatches(
+            in: trimmedInitial,
+            options: [],
+            range: NSRange(location: 0, length: (trimmedInitial as NSString).length),
+            withTemplate: " "
+        )
         guard !initial.isEmpty else {
             return LocalDictationCleanupOutcome(
                 text: "",
@@ -65,43 +100,70 @@ enum LocalDictationCleanupService {
             )
         }
 
+        // Keep DictionaryMatcher focused on user dictionary + short ephemeral window terms;
+        // repo code symbols (up to 220 terms) are matched directly by CodeSpeakFormatter and
+        // added to `protectedTerms` so grammar/spellcheck never alters them.
         let effectiveDictionaryTerms = mergeVocabularyTerms(dictionaryTerms, ephemeralVocabulary)
+        let codeProtectedTerms = codeSnapshot?.vocabularyTerms ?? []
 
         // 1. Spoken self-correction pass (zero-LLM, <1 ms)
-        let correction = SelfCorrectionResolver.resolve(initial)
+        let correction = polishConfig.selfCorrectionEnabled
+            ? SelfCorrectionResolver.resolve(initial)
+            : SelfCorrectionResolution(text: initial, kind: .none)
         var text = correction.text
 
         // 2. Spoken punctuation + filler removal + doubled-word cleanup
-        text = applySpokenPunctuation(text)
-        if style != .raw {
+        if polishConfig.spokenPunctuationEnabled {
+            text = applySpokenPunctuation(text)
+        }
+        if polishConfig.stripHesitationFillersEnabled && style != .raw {
             text = stripHesitationFillers(text)
         }
-        text = collapseDoubledWords(text)
+        if polishConfig.collapseDoubledWordsEnabled {
+            text = collapseDoubledWords(text)
+        }
         text = normalizeStandaloneI(text)
 
         // 3. Configurable local punctuation restoration (CoreML ANE ~10 ms or Fast Rules <1 ms)
-        //    plus deterministic spoken numbered-list formatting (<1 ms).
+        //    plus deterministic spoken numbered & bullet list formatting (<1 ms).
         switch polishConfig.punctuationEngine {
         case .off:
-            break
+            if polishConfig.smartListsAndBulletsEnabled {
+                text = StreamPunctuator.formatNumberedLists(text)
+            }
         case .fastRules:
-            text = StreamPunctuator.punctuate(text, isFinal: true)
+            text = StreamPunctuator.punctuate(
+                text,
+                isFinal: true,
+                applyCommas: polishConfig.introductoryAndClauseCommasEnabled,
+                applyLists: polishConfig.smartListsAndBulletsEnabled,
+                applyTerminalPunctuation: polishConfig.autoTerminalPunctuationEnabled
+            )
         case .coreMLAuto:
             if let neural = await CoreMLPunctuationService.shared.restorePunctuation(text, isFinal: true) {
-                text = StreamPunctuator.formatNumberedLists(neural)
+                text = polishConfig.smartListsAndBulletsEnabled
+                    ? StreamPunctuator.formatNumberedLists(neural)
+                    : neural
             } else {
-                text = StreamPunctuator.punctuate(text, isFinal: true)
+                text = StreamPunctuator.punctuate(
+                    text,
+                    isFinal: true,
+                    applyCommas: polishConfig.introductoryAndClauseCommasEnabled,
+                    applyLists: polishConfig.smartListsAndBulletsEnabled,
+                    applyTerminalPunctuation: polishConfig.autoTerminalPunctuationEnabled
+                )
             }
-        }
-        if polishConfig.punctuationEngine != .off {
-            text = StreamPunctuator.formatNumberedLists(text)
         }
 
         // 4. Configurable local grammar checking (Harper Rust <2 ms and/or macOS NSSpellChecker ~8 ms)
-        let protectedTerms = buildProtectedTerms(
+        var protectedTerms = buildProtectedTerms(
             dictionaryTerms: effectiveDictionaryTerms,
             dictionaryEntries: dictionaryEntries
         )
+        for term in codeProtectedTerms {
+            let lower = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !lower.isEmpty { protectedTerms.insert(lower) }
+        }
         var grammarFixCount = 0
 
         if polishConfig.grammarEngine == .harperRust || polishConfig.grammarEngine == .harperAndMacOS,
@@ -109,7 +171,8 @@ enum LocalDictationCleanupService {
         {
             if let harper = try? await engineClient.checkGrammar(
                 text: text,
-                protectedTerms: Array(protectedTerms)
+                protectedTerms: Array(protectedTerms),
+                ruleOverrides: polishConfig.harperRuleOverrides
             ), !harper.text.isEmpty {
                 text = harper.text
                 grammarFixCount += harper.appliedCount
@@ -119,20 +182,34 @@ enum LocalDictationCleanupService {
         if polishConfig.grammarEngine == .macOSNative || polishConfig.grammarEngine == .harperAndMacOS {
             let (grammarPolished, macOSFixCount) = applyMacOSGrammarAndSpelling(
                 to: text,
-                protectedTerms: protectedTerms
+                protectedTerms: protectedTerms,
+                polishConfig: polishConfig
             )
             text = grammarPolished
             grammarFixCount += macOSFixCount
         }
 
-        // 5. Capitalization, dictionary canonicalization, and clean terminal punctuation
+        // 5. Capitalization, dictionary canonicalization, live repo Code Speak, and terminal punctuation
         text = capitalizeSentenceStarts(text)
         text = applyDictionaryCanonicalization(
             text,
             dictionaryTerms: effectiveDictionaryTerms,
             dictionaryEntries: dictionaryEntries
         )
-        text = normalizeSpacingAndTerminalPunctuation(text, applyTerminalPeriod: polishConfig.punctuationEngine != .off)
+        if let codeSnapshot, style != .raw {
+            text = CodeSpeakFormatter.format(
+                text,
+                snapshot: codeSnapshot,
+                wrapInBackticks: codeSpeakWrapBackticks
+            )
+        }
+        text = normalizeSpacingAndTerminalPunctuation(
+            text,
+            applyTerminalPeriod: polishConfig.punctuationEngine != .off && polishConfig.autoTerminalPunctuationEnabled
+        )
+        if prosodyPunctuationEnabled, style != .raw, let prosodyAnalysis {
+            text = ProsodyAnalyzer.apply(hint: prosodyAnalysis, to: text)
+        }
 
         let changed = text != initial
         return LocalDictationCleanupOutcome(
@@ -210,10 +287,23 @@ enum LocalDictationCleanupService {
 
     private static func applyMacOSGrammarAndSpelling(
         to text: String,
-        protectedTerms: Set<String>
+        protectedTerms: Set<String>,
+        polishConfig: LocalStreamPolishConfiguration
     ) -> (String, Int) {
         let ns = text as NSString
         guard ns.length >= 3, ns.length <= 4_000 else { return (text, 0) }
+
+        var types: NSTextCheckingTypes = 0
+        if polishConfig.macOSSpellingEnabled {
+            types |= NSTextCheckingResult.CheckingType.spelling.rawValue
+        }
+        if polishConfig.macOSGrammarEnabled {
+            types |= NSTextCheckingResult.CheckingType.grammar.rawValue
+        }
+        if polishConfig.macOSAutocorrectEnabled {
+            types |= NSTextCheckingResult.CheckingType.correction.rawValue
+        }
+        guard types != 0 else { return (text, 0) }
 
         let protectedRanges = collectProtectedRanges(in: text, protectedTerms: protectedTerms)
         let checker = NSSpellChecker.shared
@@ -221,9 +311,6 @@ enum LocalDictationCleanupService {
         defer { checker.closeSpellDocument(withTag: tag) }
 
         let fullRange = NSRange(location: 0, length: ns.length)
-        let types: NSTextCheckingTypes = NSTextCheckingResult.CheckingType.spelling.rawValue
-            | NSTextCheckingResult.CheckingType.grammar.rawValue
-            | NSTextCheckingResult.CheckingType.correction.rawValue
 
         let results = checker.check(
             text,
@@ -245,7 +332,7 @@ enum LocalDictationCleanupService {
 
         for result in results {
             switch result.resultType {
-            case .grammar:
+            case .grammar where polishConfig.macOSGrammarEnabled:
                 guard let details = result.grammarDetails else { continue }
                 for detail in details {
                     guard let rangeValue = detail[NSGrammarRange] as? NSValue else { continue }
@@ -268,7 +355,7 @@ enum LocalDictationCleanupService {
                     }
                 }
 
-            case .correction:
+            case .correction where polishConfig.macOSAutocorrectEnabled:
                 let range = result.range
                 guard range.location >= 0,
                       range.location + range.length <= ns.length,
@@ -282,7 +369,7 @@ enum LocalDictationCleanupService {
                     edits.append(PendingEdit(range: range, replacement: replacement))
                 }
 
-            case .spelling:
+            case .spelling where polishConfig.macOSSpellingEnabled:
                 let range = result.range
                 guard range.location >= 0,
                       range.location + range.length <= ns.length,
@@ -291,8 +378,9 @@ enum LocalDictationCleanupService {
                 }
                 let word = ns.substring(with: range)
                 // Only auto-apply high-confidence single-word spelling fixes (e.g. "dont" -> "don't", "teh" -> "the")
-                // and skip capitalized words that might be niche proper nouns.
-                if let first = word.first, first.isUppercase, range.location > 0 {
+                // and skip capitalized words that might be niche proper nouns when protection is enabled.
+                if polishConfig.macOSProtectCapitalizedWords,
+                   let first = word.first, first.isUppercase, range.location > 0 {
                     continue
                 }
                 if let guess = checker.correction(forWordRange: range, in: text, language: "en_US", inSpellDocumentWithTag: tag),
@@ -396,20 +484,16 @@ enum LocalDictationCleanupService {
     // MARK: - Deterministic Polish Helpers
 
     private static func applySpokenPunctuation(_ text: String) -> String {
-        let replacements: [(String, String)] = [
-            (#"\s+\bcomma\b\s+"#, ", "),
-            (#"\s+\bperiod\b\s*"#, ". "),
-            (#"\s+\bfull stop\b\s*"#, ". "),
-            (#"\s+\bquestion mark\b\s*"#, "? "),
-            (#"\s+\bexclamation (?:mark|point)\b\s*"#, "! "),
-            (#"\s+\bcolon\b\s+"#, ": "),
-            (#"\s+\bsemicolon\b\s+"#, "; "),
-            (#"\bnew paragraph\b"#, "\n\n"),
-            (#"\bnew line\b"#, "\n"),
-        ]
-        var current = text
-        for (pattern, replacement) in replacements {
-            current = current.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
+        var current = StreamPunctuator.applySpokenDots(text)
+        current = StreamPunctuator.applySpokenQuotes(current)
+        for rule in spokenPunctuationRules {
+            let ns = current as NSString
+            current = rule.regex.stringByReplacingMatches(
+                in: current,
+                options: [],
+                range: NSRange(location: 0, length: ns.length),
+                withTemplate: rule.replacement
+            )
         }
         return current
     }
@@ -445,10 +529,17 @@ enum LocalDictationCleanupService {
         var current = text
         for _ in 0..<3 {
             let ns = current as NSString
-            let next = doubledWordRegex.stringByReplacingMatches(
+            var next = stutterContractionRegex.stringByReplacingMatches(
                 in: current,
                 options: [],
                 range: NSRange(location: 0, length: ns.length),
+                withTemplate: "$2"
+            )
+            let ns2 = next as NSString
+            next = doubledWordRegex.stringByReplacingMatches(
+                in: next,
+                options: [],
+                range: NSRange(location: 0, length: ns2.length),
                 withTemplate: "$1"
             )
             if next == current { break }
@@ -494,7 +585,35 @@ enum LocalDictationCleanupService {
 
     private static func normalizeSpacingAndTerminalPunctuation(_ text: String, applyTerminalPeriod: Bool = true) -> String {
         var cleaned = text
+        // Insert missing space when ASR/segment joins produce "intuitive.It's" (never touches domains/files/decimals).
+        cleaned = missingSpaceAfterTerminalRegex.stringByReplacingMatches(
+            in: cleaned,
+            options: [],
+            range: NSRange(location: 0, length: (cleaned as NSString).length),
+            withTemplate: " "
+        )
+        // Lowercase stray mid-sentence capitalized function words ("so human And so" -> "so human and so").
+        let strayMatches = strayMidSentenceCapRegex.matches(
+            in: cleaned,
+            options: [],
+            range: NSRange(location: 0, length: (cleaned as NSString).length)
+        )
+        if !strayMatches.isEmpty {
+            var mutable = cleaned as NSString
+            for match in strayMatches.reversed() {
+                let wordRange = match.range(at: 1)
+                let lowered = mutable.substring(with: wordRange).lowercased()
+                mutable = mutable.replacingCharacters(in: wordRange, with: lowered) as NSString
+            }
+            cleaned = mutable as String
+        }
+        cleaned = cleaned
             .replacingOccurrences(of: #"[ \t]+([,.;:!?])"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\.,+"#, with: ".", options: .regularExpression)
+            .replacingOccurrences(of: #",+\."#, with: ".", options: .regularExpression)
+            .replacingOccurrences(of: #"(?:,[ \t]*){2,}"#, with: ",", options: .regularExpression)
+            .replacingOccurrences(of: #"(?:;[ \t]*){2,}"#, with: ";", options: .regularExpression)
+            .replacingOccurrences(of: #"(?::[ \t]*){2,}"#, with: ":", options: .regularExpression)
             .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "" }

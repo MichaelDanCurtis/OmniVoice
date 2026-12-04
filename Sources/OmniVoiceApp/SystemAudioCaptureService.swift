@@ -9,10 +9,26 @@ protocol ConversationAudioCapturing: AnyObject {
     var onPCMChunk: ((Data) -> Void)? { get set }
     func inputSampleRate(deviceUID: String?) -> Double
     func start(deviceUID: String?) throws -> Double
+    func start(deviceUID: String?, retainSamples: Bool) throws -> Double
+    func stop()
     func stopWAVData() throws -> Data
 }
 
-extension AudioCaptureService: ConversationAudioCapturing {}
+extension ConversationAudioCapturing {
+    func start(deviceUID: String?, retainSamples: Bool) throws -> Double {
+        try start(deviceUID: deviceUID)
+    }
+
+    func stop() {
+        _ = try? stopWAVData()
+    }
+}
+
+extension AudioCaptureService: ConversationAudioCapturing {
+    func start(deviceUID: String?) throws -> Double {
+        try start(deviceUID: deviceUID, retainSamples: true)
+    }
+}
 
 /// Captures everything the system plays (the far side of any call app) through
 /// a Core Audio process tap — no virtual device, no kernel extension. The tap
@@ -33,7 +49,7 @@ final class SystemAudioCaptureService: ConversationAudioCapturing, @unchecked Se
         var errorDescription: String? {
             switch self {
             case .tapCreationFailed(let status):
-                return "System-audio tap creation failed (\(status)). Allow OmniSpeak under "
+                return "System-audio tap creation failed (\(status)). Allow OmniCadence under "
                     + "System Settings → Privacy & Security → Screen & System Audio Recording."
             case .tapFormatUnreadable(let status):
                 return "System-audio tap format unreadable (\(status))."
@@ -64,7 +80,7 @@ final class SystemAudioCaptureService: ConversationAudioCapturing, @unchecked Se
         guard !running else { return sampleRate }
 
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-        description.name = "OmniSpeak system-audio tap"
+        description.name = "OmniCadence system-audio tap"
         description.isPrivate = true
         description.muteBehavior = .unmuted
 
@@ -88,7 +104,7 @@ final class SystemAudioCaptureService: ConversationAudioCapturing, @unchecked Se
         sampleRate = asbd.mSampleRate
 
         let aggregateDescription: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "OmniSpeak system tap",
+            kAudioAggregateDeviceNameKey: "OmniCadence system tap",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,

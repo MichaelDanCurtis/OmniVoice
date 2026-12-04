@@ -154,21 +154,90 @@ final class MeetingDetectorTests: XCTestCase {
         XCTAssertEqual(detected?.app, .twoWayCall)
         XCTAssertEqual(detected?.windowTitle, "Call with Jamie")
 
-        // Must NOT fire for OmniSpeak itself
+        // Must NOT fire for OmniCadence itself
         let selfIgnored = MeetingAppMatcher.detect(
-            runningBundleIDs: ["com.omnispeak.OmniVoiceApp"],
+            runningBundleIDs: ["com.omnicadence.app"],
             windows: [
                 RunningWindowSnapshot(
-                    bundleIdentifier: "com.omnispeak.OmniVoiceApp",
-                    localizedName: "OmniSpeak",
+                    bundleIdentifier: "com.omnicadence.app",
+                    localizedName: "OmniCadence",
                     windowTitle: "Control Panel"
                 ),
             ],
             microphoneActive: true,
             systemAudioActive: true,
-            frontmostBundleID: "com.omnispeak.OmniVoiceApp"
+            frontmostBundleID: "com.omnicadence.app"
         )
         XCTAssertNil(selfIgnored)
+    }
+
+    func testDoesNotTriggerTwoWayCallForDisjointProcessesOrNonCallAIHelpers() {
+        // Exact real-world false positive: ChatGPT/Codex audio spectrum helper reading mic
+        // while Safari WebKit plays video/audio in the background.
+        let disjoint = MeetingAppMatcher.detect(
+            runningBundleIDs: ["com.apple.Safari", "com.openai.chat", "com.microsoft.VSCode"],
+            windows: [
+                RunningWindowSnapshot(
+                    bundleIdentifier: "com.microsoft.VSCode",
+                    localizedName: "Code",
+                    windowTitle: "OmniVoice"
+                ),
+                RunningWindowSnapshot(
+                    bundleIdentifier: "com.apple.Safari",
+                    localizedName: "Safari",
+                    windowTitle: "YouTube"
+                ),
+            ],
+            microphoneActive: true,
+            systemAudioActive: true,
+            frontmostBundleID: "com.microsoft.VSCode",
+            activeInputBundleIDs: ["com.openai.codex.system-audio-spectrum"],
+            activeOutputBundleIDs: ["com.apple.WebKit.GPU"]
+        )
+        XCTAssertNil(disjoint)
+
+        // Idling Zoom/Teams in the background must NOT fire when a different app uses the mic.
+        let backgroundZoom = MeetingAppMatcher.detect(
+            runningBundleIDs: ["us.zoom.xos", "com.example.VoiceRecorder"],
+            windows: [
+                RunningWindowSnapshot(
+                    bundleIdentifier: "us.zoom.xos",
+                    localizedName: "zoom.us",
+                    windowTitle: "Zoom Workplace"
+                ),
+            ],
+            microphoneActive: true,
+            systemAudioActive: true,
+            frontmostBundleID: "com.example.VoiceRecorder",
+            activeInputBundleIDs: ["com.example.VoiceRecorder"],
+            activeOutputBundleIDs: ["com.apple.WebKit.GPU"]
+        )
+        XCTAssertNil(backgroundZoom)
+
+        // True same-app duplex call (same app family doing both input and output) DOES fire.
+        let realDuplex = MeetingAppMatcher.detect(
+            runningBundleIDs: ["com.example.CustomDialer", "com.microsoft.VSCode"],
+            windows: [
+                RunningWindowSnapshot(
+                    bundleIdentifier: "com.microsoft.VSCode",
+                    localizedName: "Code",
+                    windowTitle: "Editor"
+                ),
+                RunningWindowSnapshot(
+                    bundleIdentifier: "com.example.CustomDialer",
+                    localizedName: "Custom Dialer",
+                    windowTitle: "Call with Jamie"
+                ),
+            ],
+            microphoneActive: true,
+            systemAudioActive: true,
+            frontmostBundleID: "com.microsoft.VSCode",
+            activeInputBundleIDs: ["com.example.CustomDialer.helper"],
+            activeOutputBundleIDs: ["com.example.CustomDialer"]
+        )
+        XCTAssertEqual(realDuplex?.app, .twoWayCall)
+        XCTAssertEqual(realDuplex?.bundleIdentifier, "com.example.CustomDialer")
+        XCTAssertEqual(realDuplex?.windowTitle, "Call with Jamie")
     }
 
     func testQuestionDetectorIdentifiesSpokenQuestions() {

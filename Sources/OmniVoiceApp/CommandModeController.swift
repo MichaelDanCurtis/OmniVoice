@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import OmniVoiceCore
 
-/// Coordinates Voice Command Mode using OmniSpeak's built-in in-process macOS
+/// Coordinates Voice Command Mode using OmniCadence's built-in in-process macOS
 /// Computer-Use Driver (`NativeComputerUseDriver`: Accessibility tree + AXPress +
 /// CGEvent mouse/keyboard/scroll + NSWorkspace) with **hands-free open-mic VAD
 /// listening** so you never have to touch the keyboard while in Command Mode.
@@ -38,6 +38,26 @@ final class CommandModeController {
         nativeDriver.onVisualTarget = { [weak self, weak model] rect, label in
             guard let self, let model else { return }
             self.targetHighlight.flash(axRect: rect, label: label, theme: model.activeTheme)
+        }
+        nativeDriver.onRunVoiceFlow = { [weak model] flowName, input in
+            guard let model else { return "Model unavailable" }
+            let lower = flowName.lowercased()
+            guard let macro = model.preferences.nextGenVoice.voiceActionMacros.first(where: {
+                $0.enabled && ($0.name.lowercased() == lower || $0.name.lowercased().contains(lower))
+            }) else {
+                return "No matching Voice Flow named \"\(flowName)\""
+            }
+            let insertion = TextInsertionService()
+            let target = insertion.captureTarget()
+            let executor = VoiceMacroExecutor()
+            let outcome = await executor.execute(
+                MatchedVoiceMacro(macro: macro, trailingInput: input.isEmpty ? nil : input),
+                target: target,
+                insertionService: insertion,
+                model: model,
+                onProgress: { _ in }
+            )
+            return outcome.summary
         }
         overlay.onReconnectMCP = { [weak self, weak model] in
             guard let self, let model else { return }
@@ -146,7 +166,7 @@ final class CommandModeController {
 
         speechStartedAt = nil
         lastVoiceAt = nil
-        ambientNoiseFloor = 0.004
+        ambientNoiseFloor = model.activeMicVoiceProfile?.ambientNoiseRMS ?? 0.004
 
         audioCapture.onLevel = { [weak self] level in
             Task { @MainActor [weak self] in
@@ -157,7 +177,8 @@ final class CommandModeController {
         audioCapture.onPCM16Chunk = nil
 
         do {
-            _ = try audioCapture.start(deviceUID: model.preferences.microphoneID)
+            let gainBoost = model.activeMicVoiceProfile?.recommendedGainBoost ?? 1.0
+            _ = try audioCapture.start(deviceUID: model.preferences.microphoneID, gainBoost: gainBoost)
             isMicCapturing = true
             overlay.updateMicState(isOpen: true, isMuted: false, isHearingSpeech: false, level: 0)
             startVADMonitorLoop(model: model)
@@ -190,8 +211,9 @@ final class CommandModeController {
         guard isActive, isMicCapturing, !isExecutingCommand else { return }
         let now = Date.timeIntervalSinceReferenceDate
 
-        // Adaptive threshold: works for both quiet studio mics and rooms with light fan noise.
-        let triggerThreshold = max(Float(0.0075), min(Float(0.035), ambientNoiseFloor * 2.6))
+        // Adaptive threshold: respects calibrated MicVoiceProfile when present.
+        let calibratedFloor = attachedModel?.activeMicVoiceProfile?.recommendedVADTrigger ?? Float(0.0075)
+        let triggerThreshold = max(calibratedFloor, min(Float(0.045), ambientNoiseFloor * 2.6))
         let holdThreshold = max(Float(0.0055), triggerThreshold * 0.72)
         let activeThreshold = speechStartedAt == nil ? triggerThreshold : holdThreshold
 
@@ -279,6 +301,12 @@ final class CommandModeController {
             resumeOpenMicIfActive()
             return
         }
+        DataPathMonitor.shared.beginEarsCapture(
+            provider: model.preferences.asrProvider.displayName,
+            targetApp: "Command Mode",
+            isCommandMode: true
+        )
+        DataPathMonitor.shared.endEarsCapture(sampleCount16k: max(1, wavData.count / 2))
 
         overlay.setExecuting(true)
         do {
@@ -334,7 +362,7 @@ final class CommandModeController {
             overlay.appendLog(CommandModeLogEntry(
                 icon: "exclamationmark.triangle.fill",
                 title: "Accessibility permission needed",
-                detail: "Grant Accessibility access so OmniSpeak can inspect & click UI elements.",
+                detail: "Grant Accessibility access so OmniCadence can inspect & click UI elements.",
                 isError: true
             ))
         }
@@ -397,70 +425,182 @@ final class CommandModeController {
             return
         }
 
-        // 2. Multi-step AI tool planner using the live native Accessibility tree
+        // 2. Closed-loop step-verify-replan AI tool planner using the live native Accessibility tree
+        //    plus automatic vision screenshot fallback when AX elements are sparse or a step fails.
         let plannerSystem = """
-        You control macOS natively via OmniSpeak's built-in Computer-Use Driver.
-        Translate the user's spoken request into a short JSON sequence of native tool calls.
+        You control macOS natively via OmniCadence's built-in Computer-Use Driver in a closed-loop verify-and-replan cycle.
+        Translate the user's spoken request into the next 1–3 concrete native tool calls, then inspect the updated desktop state on the next turn.
 
         Available tools:
         \(NativeComputerUseDriver.toolsPromptSummary)
 
         Return ONLY valid JSON with this exact shape:
         {
-          "summary": "Short description",
+          "done": false,
+          "needs_screenshot": false,
+          "summary": "Short description of what this step accomplishes",
           "calls": [
             { "tool": "open_app", "arguments": { "name": "Safari" } }
           ]
         }
-        Use at most 5 tool calls. When clicking a visible element from the Accessibility list, prefer `click_element` with its `id` (e.g. "e3") or `label`. Add a short `wait` (0.6s) after `open_app` before typing or clicking inside the newly focused app.
+
+        Rules:
+        - Set "done": true when the goal is already achieved (or will be completely finished right after these calls).
+        - Set "needs_screenshot": true (with empty "calls": []) if the Accessibility list is missing the target control and you want a live screenshot to locate it visually.
+        - Prefer `click_element` with its `id` (e.g. "e3") or `label` when listed in Interactive UI elements.
+        - When a screenshot is attached and the target isn't in the Accessibility list, use `click_at` with normalized coordinates `nx`, `ny` (0.0..1.0 from top-left of the screenshot).
+        - Execute at most 3 calls per turn so UI transitions (app switch, dialogs, menus) can be verified before continuing.
+        - Add a short `wait` (0.5s) after `open_app` before typing or clicking inside a newly focused app.
         """
-        let plannerPrompt = """
-        User request: "\(trimmed)"
 
-        Live desktop state:
-        \(desktopState.summary)
-        """
+        let maxIterations = 4
+        let maxTotalCalls = 8
+        var executedCallCount = 0
+        var historyLines: [String] = []
+        var forceScreenshotNextTurn = desktopState.nodes.count < 6
+        var currentDesktopState = desktopState
 
-        guard let planText = await model.planCommandModeTools(systemPrompt: plannerSystem, userPrompt: plannerPrompt) else {
-            overlay.appendLog(CommandModeLogEntry(
-                icon: "exclamationmark.triangle.fill",
-                title: "Planner unavailable",
-                detail: "Configure an AI provider or local MLX model to plan multi-step actions.",
-                isError: true
-            ))
-            return
-        }
+        for iteration in 1...maxIterations {
+            guard isActive, !Task.isCancelled else { return }
 
-        let calls = Self.parseToolCalls(from: planText)
-        guard !calls.isEmpty else {
-            overlay.appendLog(CommandModeLogEntry(
-                icon: "text.bubble",
-                title: "Could not map to desktop actions",
-                detail: String(planText.prefix(140))
-            ))
-            return
-        }
-
-        for call in calls.prefix(5) {
-            do {
-                if call.tool == "click_element" {
-                    _ = nativeDriver.captureDesktopState()
-                }
-                let result = try await nativeDriver.execute(tool: call.tool, arguments: call.arguments)
+            var attachments: [AIChatAttachment] = []
+            var visionNote = ""
+            if forceScreenshotNextTurn,
+               let snapshot = await MeetingScreenCaptureHelper.captureActiveDisplaySnapshot() {
+                nativeDriver.lastVisionScreenFrame = snapshot.screenFrame
+                attachments.append(snapshot.attachment)
+                visionNote = "\nVisual screenshot attached (\(snapshot.pixelWidth)x\(snapshot.pixelHeight) covering display frame x=\(Int(snapshot.screenFrame.origin.x)) y=\(Int(snapshot.screenFrame.origin.y)) w=\(Int(snapshot.screenFrame.width)) h=\(Int(snapshot.screenFrame.height))). Use click_at with normalized nx, ny (0.0..1.0) if needed."
                 overlay.appendLog(CommandModeLogEntry(
-                    icon: "checkmark.circle.fill",
-                    title: call.tool,
-                    detail: String(result.prefix(140))
+                    icon: "camera.viewfinder",
+                    title: "Visual check (step \(iteration))",
+                    detail: "Captured live screenshot for vision-assisted planning"
                 ))
-                try? await Task.sleep(for: .milliseconds(90))
-            } catch {
+            }
+            forceScreenshotNextTurn = false
+
+            let historySection = historyLines.isEmpty
+                ? "None yet (initial turn)."
+                : historyLines.joined(separator: "\n")
+
+            let plannerPrompt = """
+            User goal: "\(trimmed)"
+            Turn: \(iteration) of \(maxIterations)
+
+            Previous steps & outcomes:
+            \(historySection)
+
+            Live desktop state:
+            \(currentDesktopState.summary)\(visionNote)
+            """
+
+            guard let planText = await model.planCommandModeTools(
+                systemPrompt: plannerSystem,
+                userPrompt: plannerPrompt,
+                attachments: attachments
+            ) else {
                 overlay.appendLog(CommandModeLogEntry(
-                    icon: "xmark.circle.fill",
-                    title: "\(call.tool) failed",
-                    detail: error.localizedDescription,
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Planner unavailable",
+                    detail: "Configure an AI provider or local MLX model in Settings → AI to plan multi-step actions.",
                     isError: true
                 ))
-                break
+                return
+            }
+
+            let turn = Self.parsePlannedTurn(from: planText)
+
+            // Planner explicitly asked for visual context before acting
+            if turn.needsScreenshot, turn.calls.isEmpty, attachments.isEmpty, iteration < maxIterations {
+                forceScreenshotNextTurn = true
+                historyLines.append("Turn \(iteration): Planner requested screenshot to locate unlabeled UI.")
+                continue
+            }
+
+            if turn.calls.isEmpty {
+                if turn.done {
+                    let summary = turn.summary.isEmpty ? "Goal completed" : String(turn.summary.prefix(140))
+                    overlay.appendLog(CommandModeLogEntry(
+                        icon: "checkmark.seal.fill",
+                        title: "Done",
+                        detail: summary
+                    ))
+                    if model.preferences.nextGenVoice.omniSpeakSimpleRepliesEnabled {
+                        OmniVoiceSpeaker.shared.speak(
+                            summary,
+                            engineClient: model.engineClient,
+                            preferLfm3: model.isLfm3AudioInstalled
+                        )
+                    }
+                } else {
+                    overlay.appendLog(CommandModeLogEntry(
+                        icon: "text.bubble",
+                        title: "Could not map to desktop actions",
+                        detail: String((turn.summary.isEmpty ? planText : turn.summary).prefix(140))
+                    ))
+                }
+                return
+            }
+
+            var turnHadFailure = false
+            for call in turn.calls.prefix(3) {
+                guard isActive, !Task.isCancelled, executedCallCount < maxTotalCalls else { break }
+                executedCallCount += 1
+                do {
+                    if call.tool == "click_element" {
+                        _ = nativeDriver.captureDesktopState()
+                    }
+                    let result = try await nativeDriver.execute(tool: call.tool, arguments: call.arguments)
+                    let isSoftFailure = Self.isSoftToolFailure(result)
+                    historyLines.append("[\(executedCallCount)] \(call.tool)(\(Self.compactArgs(call.arguments))) -> \(isSoftFailure ? "FAILED: " : "OK: ")\(result)")
+                    overlay.appendLog(CommandModeLogEntry(
+                        icon: isSoftFailure ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                        title: call.tool,
+                        detail: String(result.prefix(140)),
+                        isError: isSoftFailure
+                    ))
+                    DataPathMonitor.shared.recordCommandTool(tool: call.tool, detail: result, isError: isSoftFailure)
+                    if isSoftFailure {
+                        turnHadFailure = true
+                        forceScreenshotNextTurn = true
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(110))
+                } catch {
+                    let message = error.localizedDescription
+                    historyLines.append("[\(executedCallCount)] \(call.tool)(\(Self.compactArgs(call.arguments))) -> ERROR: \(message)")
+                    overlay.appendLog(CommandModeLogEntry(
+                        icon: "xmark.circle.fill",
+                        title: "\(call.tool) failed",
+                        detail: message,
+                        isError: true
+                    ))
+                    turnHadFailure = true
+                    forceScreenshotNextTurn = true
+                    break
+                }
+            }
+
+            // If the planner marked this turn complete and nothing failed, stop immediately (no wasted extra round-trip).
+            if turn.done && !turnHadFailure {
+                if model.preferences.nextGenVoice.omniSpeakSimpleRepliesEnabled {
+                    let summary = turn.summary.isEmpty ? "Done" : String(turn.summary.prefix(140))
+                    OmniVoiceSpeaker.shared.speak(
+                        summary,
+                        engineClient: model.engineClient,
+                        preferLfm3: model.isLfm3AudioInstalled
+                    )
+                }
+                return
+            }
+            if executedCallCount >= maxTotalCalls {
+                return
+            }
+
+            // Brief settle pause before re-inspecting live Accessibility state for verification/re-planning.
+            try? await Task.sleep(for: .milliseconds(220))
+            currentDesktopState = nativeDriver.captureDesktopState()
+            if currentDesktopState.nodes.count < 6 {
+                forceScreenshotNextTurn = true
             }
         }
     }
@@ -470,7 +610,31 @@ final class CommandModeController {
         let arguments: [String: Any]
     }
 
-    private static func parseToolCalls(from response: String) -> [PlannedCall] {
+    private struct PlannedTurn {
+        let done: Bool
+        let needsScreenshot: Bool
+        let summary: String
+        let calls: [PlannedCall]
+    }
+
+    private static func isSoftToolFailure(_ result: String) -> Bool {
+        let lower = result.lowercased()
+        return lower.contains("no matching")
+            || lower.contains("not found")
+            || lower.contains("missing ")
+            || lower.contains("invalid ")
+            || lower.contains("unknown tool")
+            || lower.contains("could not ")
+    }
+
+    private static func compactArgs(_ args: [String: Any]) -> String {
+        args.keys.sorted().map { key in
+            let val = args[key].map { "\($0)" } ?? ""
+            return "\(key)=\(String(val.prefix(32)))"
+        }.joined(separator: ", ")
+    }
+
+    private static func parsePlannedTurn(from response: String) -> PlannedTurn {
         var cleaned = response.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("```") {
             if let firstNewline = cleaned.firstIndex(of: "\n") {
@@ -482,8 +646,7 @@ final class CommandModeController {
             cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // Try direct decode first, then scan balanced top-level JSON objects containing "calls".
-        if let direct = decodeCalls(from: cleaned), !direct.isEmpty {
+        if let direct = decodeTurn(from: cleaned) {
             return direct
         }
         var depth = 0
@@ -506,26 +669,33 @@ final class CommandModeController {
             } else if ch == "}" {
                 depth -= 1
                 if depth == 0, let s = startIdx {
-                    if let parsed = decodeCalls(from: String(cleaned[s...idx])), !parsed.isEmpty {
+                    if let parsed = decodeTurn(from: String(cleaned[s...idx])) {
                         return parsed
                     }
                     startIdx = nil
                 }
             }
         }
-        return []
+        return PlannedTurn(done: false, needsScreenshot: false, summary: "", calls: [])
     }
 
-    private static func decodeCalls(from jsonText: String) -> [PlannedCall]? {
+    private static func decodeTurn(from jsonText: String) -> PlannedTurn? {
         guard let data = jsonText.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawCalls = obj["calls"] as? [[String: Any]] else {
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        return rawCalls.compactMap { item in
+        let hasKnownField = obj["calls"] != nil || obj["done"] != nil || obj["needs_screenshot"] != nil
+        guard hasKnownField else { return nil }
+
+        let rawCalls = (obj["calls"] as? [[String: Any]]) ?? []
+        let calls = rawCalls.compactMap { item -> PlannedCall? in
             guard let name = item["tool"] as? String, !name.isEmpty else { return nil }
             let args = (item["arguments"] as? [String: Any]) ?? [:]
             return PlannedCall(tool: name, arguments: args)
         }
+        let done = (obj["done"] as? Bool) ?? (!calls.isEmpty && obj["done"] == nil)
+        let needsScreenshot = (obj["needs_screenshot"] as? Bool) ?? false
+        let summary = (obj["summary"] as? String) ?? ""
+        return PlannedTurn(done: done, needsScreenshot: needsScreenshot, summary: summary, calls: calls)
     }
 }

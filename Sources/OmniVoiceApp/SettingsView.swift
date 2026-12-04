@@ -20,6 +20,11 @@ struct SettingsView: View {
     @State private var hotMenuAdvancedExpanded = false
     @State private var confirmClearConversations = false
     @State private var confirmClearAIThreads = false
+    @State private var showMicProfilerSheet = false
+    @State private var showCustomStyleEditor = false
+    @State private var editingCustomStyle: CustomDictationStyle?
+    @State private var showGrammarRulesSheet = false
+    @State private var activeTourStep: SettingsTourStep?
     @Namespace private var settingsTabNamespace
     @Environment(\.colorScheme) private var colorScheme
 
@@ -32,6 +37,42 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             settingsTabStrip
             Divider()
+            if let tourStep = activeTourStep {
+                SettingsLiveTourBanner(
+                    step: tourStep,
+                    theme: model.activeTheme,
+                    onBack: {
+                        if let prev = SettingsTourStep(rawValue: tourStep.rawValue - 1) {
+                            navigateToTourStep(prev)
+                        }
+                    },
+                    onNext: {
+                        if let next = SettingsTourStep(rawValue: tourStep.rawValue + 1) {
+                            navigateToTourStep(next)
+                        }
+                    },
+                    onQuickAction: tourStep.quickActionTitle == nil ? nil : {
+                        switch tourStep {
+                        case .dictationStylesAndRules:
+                            showGrammarRulesSheet = true
+                        case .powerWorkflowsAndStudio:
+                            VoiceFlowStudioWindowController.shared.show(
+                                model: model,
+                                initialMacroID: model.preferences.nextGenVoice.voiceActionMacros.first?.id
+                            )
+                        default:
+                            break
+                        }
+                    },
+                    onExit: {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            activeTourStep = nil
+                        }
+                    }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+                Divider().opacity(0.35)
+            }
             selectedTabContent
             if !model.accessibilityTrusted {
                 Divider()
@@ -46,6 +87,12 @@ struct SettingsView: View {
         .frame(minHeight: 660)
         .sheet(item: $selectedCapability) { capability in
             CapabilityDetailSheet(capability: capability, theme: model.activeTheme)
+        }
+        .sheet(isPresented: $showCustomStyleEditor) {
+            CustomStyleEditorSheet(model: model, initialStyle: editingCustomStyle)
+        }
+        .sheet(isPresented: $showGrammarRulesSheet) {
+            GrammarRulesSheet(model: model)
         }
         .alert("Clear conversation database?", isPresented: $confirmClearConversations) {
             Button("Clear Conversations", role: .destructive) {
@@ -159,24 +206,39 @@ struct SettingsView: View {
                 ThemeStudioView(model: model)
                 recordingCueSection
                 hotkeySection
+                    .id(SettingsTourStep.hotkeysAndMouse.targetAnchorID)
+                    .tourSpotlight(active: activeTourStep == .hotkeysAndMouse, accent: tourAccentColor)
                 mouseControlsSection
+                    .tourSpotlight(active: activeTourStep == .hotkeysAndMouse, accent: tourAccentColor)
             }
         case .models:
             cardScrollPage {
+                omniModelsSection
                 serviceModeSection
                 modelSection
+                    .id(SettingsTourStep.modelsAndHelpIcons.targetAnchorID)
+                    .tourSpotlight(active: activeTourStep == .modelsAndHelpIcons, accent: tourAccentColor)
                 cleanupModelsSection
+                    .tourSpotlight(active: activeTourStep == .modelsAndHelpIcons, accent: tourAccentColor)
                 diarizationModelSection
                 customModelSection
+            }
+            .task {
+                await model.refreshLoadedModelMemoryState()
+                await model.refreshOmniMemories()
             }
         case .translation:
             tabPage {
                 translationSection
+                    .id(SettingsTourStep.liveTranslation.targetAnchorID)
             }
+            .tourSpotlight(active: activeTourStep == .liveTranslation, accent: tourAccentColor)
         case .integrations:
             tabPage {
                 integrationsSection
+                    .id(SettingsTourStep.unifiedAIAndCommandMode.targetAnchorID)
             }
+            .tourSpotlight(active: activeTourStep == .unifiedAIAndCommandMode, accent: tourAccentColor)
         case .help:
             tabPage {
                 quickReferenceSection
@@ -184,15 +246,47 @@ struct SettingsView: View {
         }
     }
 
-    private func cardScrollPage<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                content()
+    private func navigateToTourStep(_ step: SettingsTourStep) {
+        withAnimation(.snappy(duration: 0.24)) {
+            activeTourStep = step
+            if let targetTab = SettingsTab(rawValue: step.tabRawValue) {
+                selectedTab = targetTab
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
         }
-        .scrollIndicators(.automatic)
+    }
+
+    private var tourAccentColor: Color {
+        Color(themeColor: activePalette.accentGraphic)
+    }
+
+    private func cardScrollPage<Content: View>(@ViewBuilder content: @escaping () -> Content) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    content()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+            }
+            .scrollIndicators(.automatic)
+            .onChange(of: activeTourStep) { _, newStep in
+                guard let newStep else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        proxy.scrollTo(newStep.targetAnchorID, anchor: .top)
+                    }
+                }
+            }
+            .onAppear {
+                if let step = activeTourStep {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        withAnimation(.easeInOut(duration: 0.3)) {
+                            proxy.scrollTo(step.targetAnchorID, anchor: .top)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func tabPage<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -230,7 +324,7 @@ struct SettingsView: View {
         if !model.preferences.firstRunSetupCompleted {
             overviewCard("First Run Setup", systemImage: "sparkles") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("OmniSpeak needs permissions and a CoreML Neural Engine or local MLX speech model before dictation feels instant.")
+                    Text("OmniCadence needs permissions and a CoreML Neural Engine or local MLX speech model before dictation feels instant.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -239,7 +333,7 @@ struct SettingsView: View {
                         title: "Microphone",
                         detail: model.microphoneAuthorized
                             ? "Allowed"
-                            : "Allow microphone capture so OmniSpeak can hear dictation.",
+                            : "Allow microphone capture so OmniCadence can hear dictation.",
                         state: model.microphoneAuthorized ? .passed : .failed
                     )
 
@@ -247,7 +341,7 @@ struct SettingsView: View {
                         title: "Accessibility",
                         detail: model.accessibilityTrusted
                             ? "Allowed"
-                            : "Allow Accessibility so OmniSpeak can insert text at the cursor.",
+                            : "Allow Accessibility so OmniCadence can insert text at the cursor.",
                         state: model.accessibilityTrusted ? .passed : .failed
                     )
 
@@ -413,7 +507,7 @@ struct SettingsView: View {
 
             HStack {
                 Button("Choose Folder") {
-                    chooseDirectory(title: "Choose OmniSpeak Archive Folder", onSelect: model.setConversationArchiveFolderPath)
+                    chooseDirectory(title: "Choose OmniCadence Archive Folder", onSelect: model.setConversationArchiveFolderPath)
                 }
 
                 Button("Use Documents") {
@@ -451,7 +545,7 @@ struct SettingsView: View {
             .controlSize(.small)
             .buttonStyle(.bordered)
 
-            Text("Conversation transcripts are mirrored here as Markdown and JSON. OmniSpeak keeps its internal engine database in Application Support.")
+            Text("Conversation transcripts are mirrored here as Markdown and JSON. OmniCadence keeps its internal engine database in Application Support.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -575,9 +669,29 @@ struct SettingsView: View {
 
                 Divider().opacity(0.35)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Cleanup Style")
-                        .font(.callout)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Cleanup Style")
+                            .font(.callout)
+                        if let activeCustom = model.activeCustomStyle {
+                            OmniStatusPill(
+                                title: "Custom: \(activeCustom.name)",
+                                tint: Color(themeColor: activePalette.accentGraphic),
+                                systemImage: "slider.horizontal.3",
+                                theme: model.activeTheme
+                            )
+                        }
+                        Spacer()
+                        Button {
+                            editingCustomStyle = nil
+                            showCustomStyleEditor = true
+                        } label: {
+                            Label("New Style…", systemImage: "plus")
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .help("Combine your current options and custom AI instructions into a reusable style preset")
+                    }
                     Picker("Cleanup Style", selection: styleBinding) {
                         ForEach(StyleProfile.allCases, id: \.self) { style in
                             Text(style.displayName).tag(style)
@@ -585,7 +699,217 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    Text(model.preferences.style.cleanupStrategySummary)
+                    .opacity(model.activeCustomStyle == nil ? 1.0 : 0.72)
+
+                    if !model.preferences.nextGenVoice.customDictationStyles.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(model.preferences.nextGenVoice.customDictationStyles) { custom in
+                                    let isSelected = model.preferences.nextGenVoice.activeCustomStyleID == custom.id
+                                    HStack(spacing: 4) {
+                                        Button {
+                                            model.selectCustomStyle(id: custom.id)
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: isSelected ? "checkmark.circle.fill" : "sparkles")
+                                                    .font(.caption2)
+                                                Text(custom.name)
+                                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            editingCustomStyle = custom
+                                            showCustomStyleEditor = true
+                                        } label: {
+                                            Image(systemName: "pencil")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 20, height: 20)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Edit “\(custom.name)”")
+                                    }
+                                    .padding(.trailing, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(isSelected
+                                                ? Color(themeColor: activePalette.accentGraphic).opacity(0.22)
+                                                : Color.primary.opacity(0.06))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(isSelected
+                                                ? Color(themeColor: activePalette.accentGraphic).opacity(0.8)
+                                                : Color.primary.opacity(0.14), lineWidth: 1)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Text(model.activeStyleSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider().opacity(0.35)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("Smart AI cleanup (LLM)", isOn: llmCleanupEnabledBinding)
+                    if model.preferences.llmCleanupEnabled {
+                        Picker("Cleanup Source", selection: llmCleanupBackendBinding) {
+                            ForEach(CleanupLLMBackend.allCases, id: \.self) { backend in
+                                Text(backend.displayName).tag(backend)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if model.preferences.llmCleanupBackend == .aiConfiguration {
+                            HStack(alignment: .center, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "sparkles")
+                                            .foregroundStyle(Color(themeColor: model.activeTheme.accentColor))
+                                        Text("Using: \(model.resolvedUnifiedAILabel)")
+                                            .font(.callout.weight(.medium))
+                                    }
+                                    Text("Follows your Default AI Engine in Settings → AI (supports CLI Agents, API/OAuth providers, or Local MLX).")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Configure in AI") {
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        selectedTab = .integrations
+                                    }
+                                }
+                                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                            }
+                            .padding(10)
+                            .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+                        } else if model.preferences.llmCleanupBackend == .localMLX {
+                            Picker("Local Cleanup Model", selection: llmCleanupLocalModelBinding) {
+                                ForEach(CleanupModelRecommendation.allCases) { option in
+                                    Text("\(option.displayName) (\(option.badge))").tag(option.providerID)
+                                }
+                            }
+
+                            let selectedCleanupModel = CleanupModelRecommendation(providerID: model.preferences.llmCleanupLocalModelID)
+                            let cleanupStatus = model.modelStatus(forProviderID: selectedCleanupModel.providerID)
+                            let isDownloadingCleanup = cleanupStatus?.downloadState == "downloading"
+                                || (model.modelDownloadStatus?.providerID == selectedCleanupModel.providerID && model.modelDownloadStatus?.state == "downloading")
+                            HStack {
+                                if cleanupStatus?.installed == true {
+                                    Label("Installed locally", systemImage: "checkmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                    Spacer()
+                                    Button("Delete Model", role: .destructive) {
+                                        Task { await model.deleteModel(providerID: selectedCleanupModel.providerID) }
+                                    }
+                                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                                } else if isDownloadingCleanup {
+                                    ProgressView().controlSize(.small)
+                                    Text(cleanupStatus?.downloadMessage ?? model.modelDownloadStatus?.message ?? "Downloading \(selectedCleanupModel.displayName)…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                } else {
+                                    Button("Download \(selectedCleanupModel.displayName)") {
+                                        Task { await model.downloadSelectedCleanupModel() }
+                                    }
+                                    .buttonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small))
+                                    Spacer()
+                                    if let size = cleanupStatus?.size {
+                                        Text(size)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+
+                            Text(selectedCleanupModel.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Idle Auto-Cooldown")
+                                        .font(.callout)
+                                    Text("Automatically unloads local MLX GPU weights after inactivity to reclaim unified RAM.")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Picker("Idle Auto-Cooldown", selection: Binding(
+                                    get: { model.preferences.idleMLXAutoUnloadMinutes },
+                                    set: { model.setIdleMLXAutoUnloadMinutes($0) }
+                                )) {
+                                    Text("Off").tag(0)
+                                    Text("5 min").tag(5)
+                                    Text("15 min").tag(15)
+                                    Text("30 min").tag(30)
+                                    Text("60 min").tag(60)
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: 120)
+                            }
+                        } else if model.preferences.llmCleanupBackend == .agent {
+                            let registry = AgentRegistry(custom: model.preferences.customAgents)
+                            let discoveredIDs = Set(model.discoveredAgents.map(\.id))
+                            HStack(spacing: 8) {
+                                Picker("Cleanup AI Agent", selection: Binding(
+                                    get: { model.preferences.llmCleanupAgentID },
+                                    set: { model.setLLMCleanupAgentID($0) }
+                                )) {
+                                    ForEach(registry.all, id: \.id) { agent in
+                                        let badge = discoveredIDs.contains(agent.id) ? " ✓" : ""
+                                        Text("\(agent.displayName) (\(agent.binaryName))\(badge)").tag(agent.id)
+                                    }
+                                }
+
+                                Button(model.isScanningAgents ? "Scanning…" : "Rescan") {
+                                    Task { await model.discoverSystemAgents() }
+                                }
+                                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                                .disabled(model.isScanningAgents)
+                            }
+
+                            Text("Routes dictation cleanup through any installed CLI agent subscription on your Mac — no extra API key required.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Picker("Cleanup LLM Provider", selection: llmCleanupProviderBinding) {
+                                Text("Default (\(model.preferences.textLLMDefaultProvider.displayName))")
+                                    .tag(Optional<TextLLMProviderKind>.none)
+                                ForEach(TextLLMProviderKind.allCases, id: \.self) { provider in
+                                    Text(provider.displayName).tag(Optional(provider))
+                                }
+                            }
+                            if model.preferences.resolvedLLMCleanupConfig() == nil {
+                                Text("Configure the selected Text LLM provider in Settings → AI. Falls back to instant local polish when unavailable.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            } else {
+                                Text("Polishes grammar, self-corrections, tone, and formatting for the active app. Falls back to instant local polish on timeout.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        Text("Optional: enable an AI pass for tone rewriting and deeper semantic formatting in Neutral, Professional, Concise, and Expanded styles.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Toggle("Live type draft into cursor", isOn: liveDraftInsertionEnabledBinding)
+                    Text("Streams draft text into plain native text fields while listening. Rich composers still commit the cleaned text on release.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -599,8 +923,31 @@ struct SettingsView: View {
                         Spacer()
                         if model.isCoreMLPunctuationInstalled {
                             OmniStatusPill(title: "CoreML ANE Ready", tint: .green, systemImage: "cpu", theme: model.activeTheme)
+                        } else if model.isDownloadingCoreMLPunctuation {
+                            OmniStatusPill(
+                                title: "Downloading \(Int((model.coreMLPunctuationDownloadProgress * 100).rounded()))%…",
+                                tint: Color(themeColor: activePalette.accentGraphic),
+                                systemImage: "arrow.down.circle",
+                                pulsing: true,
+                                theme: model.activeTheme
+                            )
+                        } else if model.preferences.localStreamPolish.punctuationEngine == .coreMLAuto {
+                            Button {
+                                Task { await model.downloadCoreMLPunctuationModel() }
+                            } label: {
+                                Label("Install CoreML ANE", systemImage: "arrow.down.circle.fill")
+                            }
+                            .buttonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .mini))
+                            .help("CoreML ANE is selected but Lark (~235 MB) isn't downloaded yet — click to install now (using Fast Rules + Harper until installed).")
                         } else {
-                            OmniStatusPill(title: "Built-In Rules + Harper", tint: .secondary, systemImage: "bolt.fill", theme: model.activeTheme)
+                            let activeLabel: String = {
+                                let punct = model.preferences.localStreamPolish.punctuationEngine.shortLabel
+                                let grammar = model.preferences.localStreamPolish.grammarEngine.shortLabel
+                                return "Active: \(punct) + \(grammar)"
+                            }()
+                            Text(activeLabel)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -624,9 +971,24 @@ struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Grammar Engine")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
+                        HStack {
+                            Text("Grammar Engine")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            let customCount = model.preferences.localStreamPolish.customizedRuleCount
+                            Button {
+                                showGrammarRulesSheet = true
+                            } label: {
+                                Label(
+                                    customCount > 0 ? "Configure Rules (\(customCount) custom)…" : "Configure Rules…",
+                                    systemImage: "slider.horizontal.below.rectangle"
+                                )
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                            .help("Toggle individual Dictation, macOS Native, and Harper Rust rules (including profanity censoring, commas, lists, and spelling)")
+                        }
                         Picker("Grammar Engine", selection: Binding(
                             get: { model.preferences.localStreamPolish.grammarEngine },
                             set: { model.setLocalGrammarEngine($0) }
@@ -679,8 +1041,7 @@ struct SettingsView: View {
                             Button("Download") {
                                 Task { await model.downloadCoreMLPunctuationModel() }
                             }
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small))
                         }
                     }
                     .padding(10)
@@ -689,161 +1050,14 @@ struct SettingsView: View {
 
                 Divider().opacity(0.35)
 
-                Toggle("Smart AI cleanup (LLM)", isOn: llmCleanupEnabledBinding)
-                if model.preferences.llmCleanupEnabled {
-                    Picker("Cleanup Source", selection: llmCleanupBackendBinding) {
-                        ForEach(CleanupLLMBackend.allCases, id: \.self) { backend in
-                            Text(backend.displayName).tag(backend)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    if model.preferences.llmCleanupBackend == .aiConfiguration {
-                        HStack(alignment: .center, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "sparkles")
-                                        .foregroundStyle(Color(themeColor: model.activeTheme.accentColor))
-                                    Text("Using: \(model.resolvedUnifiedAILabel)")
-                                        .font(.callout.weight(.medium))
-                                }
-                                Text("Follows your single Default AI Engine in Settings → AI (supports Agents like Gemini Antigravity, Claude, Codex, Gemini, API/OAuth providers, or Local MLX).")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Configure in AI") {
-                                withAnimation(.snappy(duration: 0.22)) {
-                                    selectedTab = .integrations
-                                }
-                            }
-                            .controlSize(.small)
-                            .buttonStyle(.bordered)
-                        }
-                        .padding(10)
-                        .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
-                    } else if model.preferences.llmCleanupBackend == .localMLX {
-                        Picker("Local Cleanup Model", selection: llmCleanupLocalModelBinding) {
-                            ForEach(CleanupModelRecommendation.allCases) { option in
-                                Text("\(option.displayName) (\(option.badge))").tag(option.providerID)
-                            }
-                        }
-
-                        let selectedCleanupModel = CleanupModelRecommendation(providerID: model.preferences.llmCleanupLocalModelID)
-                        let cleanupStatus = model.modelStatus(forProviderID: selectedCleanupModel.providerID)
-                        HStack {
-                            if cleanupStatus?.installed == true {
-                                Label("Installed locally", systemImage: "checkmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
-                                Spacer()
-                                Button("Delete Model", role: .destructive) {
-                                    Task {
-                                        await model.deleteModel(providerID: selectedCleanupModel.providerID)
-                                    }
-                                }
-                                .controlSize(.small)
-                                .buttonStyle(.bordered)
-                            } else {
-                                Button("Download \(selectedCleanupModel.displayName)") {
-                                    Task {
-                                        await model.downloadSelectedCleanupModel()
-                                    }
-                                }
-                                .controlSize(.small)
-                                .buttonStyle(.borderedProminent)
-                                Spacer()
-                                if let size = cleanupStatus?.size {
-                                    Text(size)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-
-                        Text(selectedCleanupModel.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Idle Auto-Cooldown")
-                                    .font(.callout)
-                                Text("Automatically unloads local MLX GPU weights after inactivity to reclaim unified RAM.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Picker("Idle Auto-Cooldown", selection: Binding(
-                                get: { model.preferences.idleMLXAutoUnloadMinutes },
-                                set: { model.setIdleMLXAutoUnloadMinutes($0) }
-                            )) {
-                                Text("Off").tag(0)
-                                Text("5 min").tag(5)
-                                Text("15 min").tag(15)
-                                Text("30 min").tag(30)
-                                Text("60 min").tag(60)
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: 120)
-                        }
-                    } else if model.preferences.llmCleanupBackend == .agent {
-                        let registry = AgentRegistry(custom: model.preferences.customAgents)
-                        let discoveredIDs = Set(model.discoveredAgents.map(\.id))
-                        HStack(spacing: 8) {
-                            Picker("Cleanup AI Agent", selection: Binding(
-                                get: { model.preferences.llmCleanupAgentID },
-                                set: { model.setLLMCleanupAgentID($0) }
-                            )) {
-                                ForEach(registry.all, id: \.id) { agent in
-                                    let badge = discoveredIDs.contains(agent.id) ? " ✓" : ""
-                                    Text("\(agent.displayName) (\(agent.binaryName))\(badge)").tag(agent.id)
-                                }
-                            }
-
-                            Button(model.isScanningAgents ? "Scanning…" : "Rescan") {
-                                Task { await model.discoverSystemAgents() }
-                            }
-                            .controlSize(.small)
-                            .buttonStyle(.bordered)
-                            .disabled(model.isScanningAgents)
-                        }
-
-                        Text("Routes dictation cleanup through any installed CLI agent subscription on your Mac (Gemini Antigravity, Claude, Codex, Gemini, Copilot, etc.)—no extra API key required.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Picker("Cleanup LLM Provider", selection: llmCleanupProviderBinding) {
-                            Text("Default (\(model.preferences.textLLMDefaultProvider.displayName))")
-                                .tag(Optional<TextLLMProviderKind>.none)
-                            ForEach(TextLLMProviderKind.allCases, id: \.self) { provider in
-                                Text(provider.displayName).tag(Optional(provider))
-                            }
-                        }
-                        if model.preferences.resolvedLLMCleanupConfig() == nil {
-                            Text("Configure the selected Text LLM provider (local Ollama/llama-server or cloud API) in AI Providers. Falls back to instant rule-based cleanup when unavailable.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
-                        } else {
-                            Text("Uses the selected LLM to polish grammar, self-corrections, tone, and formatting for the active app. Automatically falls back to instant rule-based cleanup on timeout or error.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } else {
-                    Text("Optional: enable a local GGUF/Ollama or API LLM cleanup pass for Wispr-style semantic formatting and natural self-corrections.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider().opacity(0.35)
-
-                Toggle("Live type draft into cursor", isOn: liveDraftInsertionEnabledBinding)
-                Text("Streams draft text into plain native text fields while listening. Rich composers still commit the cleaned text on release.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                nextGenVoiceIntelligenceSection
+                    .id(SettingsTourStep.powerWorkflowsAndStudio.targetAnchorID)
+                    .padding(activeTourStep == .powerWorkflowsAndStudio ? 8 : 0)
+                    .tourSpotlight(active: activeTourStep == .powerWorkflowsAndStudio, accent: tourAccentColor)
             }
+            .id(SettingsTourStep.dictationStylesAndRules.targetAnchorID)
         }
+        .tourSpotlight(active: activeTourStep == .dictationStylesAndRules, accent: tourAccentColor)
     }
 
     @ViewBuilder
@@ -880,12 +1094,18 @@ struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Text(status?.label ?? recommendation.displayName)
                             .font(.callout.weight(.semibold))
                         Text(status?.recommendation ?? recommendation.badge)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color(themeColor: model.activeTheme.accentColor))
+                        OmniHelpPopoverButton(
+                            title: status?.label ?? recommendation.displayName,
+                            shortTip: "What this speech model does",
+                            detail: speechModelHelpDetail(for: recommendation),
+                            bullets: speechModelHelpBullets(for: recommendation)
+                        )
                     }
                     Text(status?.detail ?? recommendation.detail)
                         .font(.caption)
@@ -913,6 +1133,8 @@ struct SettingsView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             }
+
+            speechModelCapabilityBadges(recommendation)
 
             if let message = modelMessage(providerID: recommendation.providerID, status: status) {
                 Text(message)
@@ -992,6 +1214,47 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
+    private func speechModelCapabilityBadges(_ recommendation: SpeechModelRecommendation) -> some View {
+        let badges: [(String, Color)] = {
+            switch recommendation {
+            case .lfm3Omni2B:
+                var items: [(String, Color)] = [("Ears", .blue), ("Eyes Q8", .teal), ("Mouth 24kHz", .pink), ("ONNX", .green)]
+                if model.isOmniModelLoadedInRAM && model.omniLoadedProviderID == "lfm3-omni-2b" {
+                    items.append(("In RAM", .green))
+                }
+                return items
+            case .lfm3Audio2B:
+                var items: [(String, Color)] = [("Ears", .blue), ("Mouth 24kHz", .pink), ("ONNX", .green)]
+                if model.isOmniModelLoadedInRAM && model.omniLoadedProviderID == "lfm3-audio-2b" {
+                    items.append(("In RAM ~3.1 GB", .green))
+                }
+                return items
+            case .parakeetCoreMLANE:
+                var items: [(String, Color)] = [("Ears", .blue), ("CoreML ANE", .orange)]
+                if model.isParakeetLoadedInRAM {
+                    items.append(("In RAM", .orange))
+                }
+                return items
+            case .parakeetTDTMLX, .whisperLargeV3TurboMLX6Bit, .qwen3ASR17BMLX4Bit:
+                return [("Ears", .blue), ("MLX / Python", .secondary)]
+            case .canaryQwen25B:
+                return [("Ears", .blue), ("Python", .secondary)]
+            }
+        }()
+
+        HStack(spacing: 5) {
+            ForEach(badges, id: \.0) { title, tint in
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(tint.opacity(0.14)))
+                    .foregroundStyle(tint)
+            }
+        }
+    }
+
+    @ViewBuilder
     private var providerRecoveryActions: some View {
         HStack {
             Button("Open Models") {
@@ -1028,114 +1291,285 @@ struct SettingsView: View {
     private var hotkeySection: some View {
         overviewCard("Hotkeys", systemImage: "keyboard") {
             VStack(alignment: .leading, spacing: 10) {
-            HotkeyRecorderView(
-                title: "Dictation Hotkey",
-                binding: model.preferences.dictationHotkey,
-                theme: model.activeTheme,
-                onChange: model.setDictationHotkey
-            )
-
-            ForEach(Array(model.preferences.additionalDictationHotkeys.enumerated()), id: \.offset) { index, hotkey in
                 HotkeyRecorderView(
-                    title: "Dictation Alternate \(index + 2)",
-                    binding: hotkey,
+                    title: "Dictation Hotkey",
+                    binding: model.preferences.dictationHotkey,
                     theme: model.activeTheme,
-                    advancedTitle: "Remove",
-                    advancedSystemImage: "minus.circle",
-                    onAdvanced: {
-                        model.removeAdditionalDictationHotkey(at: index)
-                    },
-                    onChange: { binding in
-                        model.setAdditionalDictationHotkey(binding, at: index)
-                    }
+                    onChange: model.setDictationHotkey
                 )
-            }
 
-            Button {
-                model.addAdditionalDictationHotkey()
-            } label: {
-                Label("Add Dictation Hotkey", systemImage: "plus.circle")
-            }
-            .disabled(model.preferences.additionalDictationHotkeys.count >= OmniVoicePreferences.maxAdditionalDictationHotkeys)
-            .help("Add another keyboard shortcut that starts and stops dictation.")
-
-            HotkeyRecorderView(
-                title: "Style Hotkey",
-                binding: model.preferences.styleHotkey,
-                theme: model.activeTheme,
-                onChange: model.setStyleHotkey
-            )
-
-            HotkeyRecorderView(
-                title: "Hot Menu",
-                binding: model.preferences.hotMenuHotkey,
-                theme: model.activeTheme,
-                advancedTitle: "Advanced",
-                advancedSystemImage: hotMenuAdvancedExpanded ? "chevron.up" : "slider.horizontal.3",
-                onAdvanced: {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        hotMenuAdvancedExpanded.toggle()
-                    }
-                },
-                onChange: model.setHotMenuHotkey
-            )
-
-            HotkeyRecorderView(
-                title: "Transcript Cache",
-                binding: model.preferences.transcriptCacheHotkey,
-                theme: model.activeTheme,
-                onChange: model.setTranscriptCacheHotkey
-            )
-
-            if hotMenuAdvancedExpanded {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Hot Menu Actions")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                        hotMenuActionRow(.up)
-                        hotMenuActionRow(.left)
-                        hotMenuActionRow(.right)
-                        hotMenuActionRow(.down)
-                    }
+                ForEach(Array(model.preferences.additionalDictationHotkeys.enumerated()), id: \.offset) { index, hotkey in
+                    HotkeyRecorderView(
+                        title: "Dictation Alternate \(index + 2)",
+                        binding: hotkey,
+                        theme: model.activeTheme,
+                        advancedTitle: "Remove",
+                        advancedSystemImage: "minus.circle",
+                        onAdvanced: {
+                            model.removeAdditionalDictationHotkey(at: index)
+                        },
+                        onChange: { binding in
+                            model.setAdditionalDictationHotkey(binding, at: index)
+                        }
+                    )
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
-                .transition(.opacity.combined(with: .move(edge: .top)))
+
+                Button {
+                    model.addAdditionalDictationHotkey()
+                } label: {
+                    Label("Add Dictation Hotkey", systemImage: "plus.circle")
+                }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                .disabled(model.preferences.additionalDictationHotkeys.count >= OmniVoicePreferences.maxAdditionalDictationHotkeys)
+                .help("Add another keyboard shortcut that starts and stops dictation.")
+
+                HotkeyRecorderView(
+                    title: "Style Hotkey",
+                    binding: model.preferences.styleHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setStyleHotkey
+                )
+
+                HotkeyRecorderView(
+                    title: "Hot Menu",
+                    binding: model.preferences.hotMenuHotkey,
+                    theme: model.activeTheme,
+                    advancedTitle: "Advanced",
+                    advancedSystemImage: hotMenuAdvancedExpanded ? "chevron.up" : "slider.horizontal.3",
+                    onAdvanced: {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            hotMenuAdvancedExpanded.toggle()
+                        }
+                    },
+                    onChange: model.setHotMenuHotkey
+                )
+
+                HotkeyRecorderView(
+                    title: "Transcript Cache",
+                    binding: model.preferences.transcriptCacheHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setTranscriptCacheHotkey
+                )
+
+                if hotMenuAdvancedExpanded {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Hot Menu Actions")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                            hotMenuActionRow(.up)
+                            hotMenuActionRow(.left)
+                            hotMenuActionRow(.right)
+                            hotMenuActionRow(.down)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                Divider().opacity(0.35)
+
+                Text("Power Modes & Voice Flows")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                HotkeyRecorderView(
+                    title: "15-Second Retro-Capture",
+                    binding: model.preferences.nextGenVoice.retroCaptureHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setRetroCaptureHotkey
+                )
+
+                HotkeyRecorderView(
+                    title: "Target-Lock Text Box (Until Enter)",
+                    binding: model.preferences.nextGenVoice.targetLockHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setTargetLockHotkey
+                )
+
+                OptionalHotkeyRecorderView(
+                    title: "Ember Walkie-Talkie Loop",
+                    subtitle: "Start or stop hands-free Ember loop by keyboard",
+                    binding: model.preferences.nextGenVoice.walkieTalkieHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setWalkieTalkieHotkey
+                )
+
+                OptionalHotkeyRecorderView(
+                    title: "Command Mode (Computer-Use)",
+                    subtitle: "Toggle voice-controlled macOS Command Mode",
+                    binding: model.preferences.nextGenVoice.commandModeHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setCommandModeHotkey
+                )
+
+                OptionalHotkeyRecorderView(
+                    title: "Scrawl Capture & Memories HUD",
+                    subtitle: "Pop up cursor-anchored Area/Window/Screen capture & scrollable Memories (press again to stop & paste)",
+                    binding: model.preferences.nextGenVoice.scrawlHotkey,
+                    theme: model.activeTheme,
+                    onChange: model.setScrawlHotkey
+                )
+
+                if !model.preferences.nextGenVoice.voiceActionMacros.isEmpty {
+                    DisclosureGroup("Chained Voice Action Macro Hotkeys (\(model.preferences.nextGenVoice.voiceActionMacros.count))") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(model.preferences.nextGenVoice.voiceActionMacros) { macro in
+                                OptionalHotkeyRecorderView(
+                                    title: macro.name,
+                                    subtitle: "Say “\(macro.triggers.first ?? macro.name)”",
+                                    binding: macro.hotkey,
+                                    theme: model.activeTheme
+                                ) { newBinding in
+                                    model.setVoiceActionMacroHotkey(id: macro.id, binding: newBinding)
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption.weight(.medium))
+                }
             }
-            }
-            .controlSize(.small)
-            .buttonStyle(.bordered)
         }
     }
 
     @ViewBuilder
     private var mouseControlsSection: some View {
         overviewCard("Mouse Controls", systemImage: "computermouse") {
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Mouse push-to-talk", isOn: mousePushToTalkEnabledBinding)
-                    .help("Hold a configured extra mouse button to dictate without using the keyboard.")
-
-                MouseButtonRecorderView(
-                    title: "Push-to-talk Button",
+            VStack(alignment: .leading, spacing: 8) {
+                MouseControlRow(
+                    title: "Mouse Push-to-Talk",
+                    isEnabled: mousePushToTalkEnabledBinding,
                     binding: model.preferences.mousePushToTalkButton,
                     theme: model.activeTheme,
+                    helpText: "Hold a configured extra mouse button to dictate without using the keyboard.",
                     onChange: model.setMousePushToTalkButton
                 )
 
-                Toggle("Transcript cache picker", isOn: transcriptCacheMouseEnabledBinding)
-                    .help("Open a floating picker for recent dictations, then scroll and click to insert one.")
-
-                MouseButtonRecorderView(
-                    title: "Cache Picker Button",
+                MouseControlRow(
+                    title: "Transcript Cache Picker",
+                    isEnabled: transcriptCacheMouseEnabledBinding,
                     binding: model.preferences.transcriptCacheMouseButton,
                     theme: model.activeTheme,
+                    helpText: "Open a floating picker for recent dictations, then scroll and click to insert one.",
                     onChange: model.setTranscriptCacheMouseButton
                 )
 
-                Text("Mouse shortcuts only accept extra buttons so normal left, right, and middle clicks stay untouched.")
+                MouseControlRow(
+                    title: "Target-Lock Text Box (Until Enter)",
+                    isEnabled: Binding(
+                        get: { model.preferences.nextGenVoice.targetLockMouseEnabled },
+                        set: { model.setTargetLockMouseEnabled($0) }
+                    ),
+                    binding: model.preferences.nextGenVoice.targetLockMouseButton,
+                    theme: model.activeTheme,
+                    helpText: "Click any text box and press this mouse button to lock voice-to-text onto that box until you press Enter.",
+                    onChange: model.setTargetLockMouseButton
+                )
+
+                MouseControlRow(
+                    title: "15-Second Retro-Capture",
+                    isEnabled: Binding(
+                        get: { model.preferences.nextGenVoice.retroCaptureMouseEnabled },
+                        set: { model.setRetroCaptureMouseEnabled($0) }
+                    ),
+                    binding: model.preferences.nextGenVoice.retroCaptureMouseButton,
+                    theme: model.activeTheme,
+                    helpText: "Press an extra mouse button to transcribe the last 15 seconds from the RAM buffer.",
+                    onChange: model.setRetroCaptureMouseButton
+                )
+
+                MouseControlRow(
+                    title: "Ember Walkie-Talkie Loop",
+                    isEnabled: Binding(
+                        get: { model.preferences.nextGenVoice.walkieTalkieMouseEnabled },
+                        set: { model.setWalkieTalkieMouseEnabled($0) }
+                    ),
+                    binding: model.preferences.nextGenVoice.walkieTalkieMouseButton,
+                    theme: model.activeTheme,
+                    helpText: "Toggle hands-free Ember Walkie-Talkie loop with an extra mouse button.",
+                    onChange: model.setWalkieTalkieMouseButton
+                )
+
+                MouseControlRow(
+                    title: "Scrawl Capture & Memories HUD",
+                    isEnabled: Binding(
+                        get: { model.preferences.nextGenVoice.scrawlMouseEnabled },
+                        set: { model.setScrawlMouseEnabled($0) }
+                    ),
+                    binding: model.preferences.nextGenVoice.scrawlMouseButton,
+                    theme: model.activeTheme,
+                    helpText: "Open the cursor-anchored Scrawl HUD (Area/Window/Screen + hover-scrollable Memories + Paste Here) with an extra mouse button.",
+                    onChange: model.setScrawlMouseButton
+                )
+
+                Divider().padding(.vertical, 4)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Label("Scrawl Capture & Memories", systemImage: "scribble.variable")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button {
+                            model.onTriggerScrawlHUD?()
+                        } label: {
+                            Label("Open Quick HUD", systemImage: "sparkles.rectangle.stack")
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle())
+                    }
+
+                    Picker("Red-Ink Markup Key (Hold)", selection: Binding(
+                        get: { model.preferences.nextGenVoice.scrawlMarkupModifier },
+                        set: { model.setScrawlMarkupModifier($0) }
+                    )) {
+                        ForEach(ScrawlMarkupModifier.allCases) { modifier in
+                            Text(modifier.displayName).tag(modifier)
+                        }
+                    }
+                    .font(.caption)
+
+                    Toggle(
+                        "Paste contact-sheet.png image along with summary.md",
+                        isOn: Binding(
+                            get: { model.preferences.nextGenVoice.scrawlPasteAttachesContactSheet },
+                            set: { model.setScrawlPasteAttachesContactSheet($0) }
+                        )
+                    )
+                    .font(.caption)
+
+                    HStack(spacing: 8) {
+                        let resolvedDir = ScrawlBundleStore.resolvedCapturesDirectory(
+                            configuredPath: model.preferences.nextGenVoice.scrawlCapturesDirectory
+                        )
+                        Text("Captures folder: \(resolvedDir.path)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button("Open") {
+                            NSWorkspace.shared.open(resolvedDir)
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle())
+                        Button("Choose…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.allowsMultipleSelection = false
+                            panel.canCreateDirectories = true
+                            panel.directoryURL = resolvedDir
+                            if panel.runModal() == .OK, let url = panel.url {
+                                model.setScrawlCapturesDirectory(url.path)
+                            }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle())
+                    }
+                }
+
+                Text("Mouse shortcuts only accept extra side/thumb buttons so normal left, right, and middle clicks stay untouched.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -1177,6 +1611,307 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
+    private var omniModelsSection: some View {
+        let omniInstalled = model.isLfm3OmniInstalled
+        let audioInstalled = model.isLfm3AudioOnlyInstalled
+        let omniSelected = model.preferences.asrProvider == .lfm3Omni2B
+        let audioSelected = model.preferences.asrProvider == .lfm3Audio2B
+        let parakeetSelected = model.preferences.asrProvider == .parakeetCoreMLANE
+        let accent = Color(themeColor: activePalette.accentGraphic)
+
+        overviewCard("Multimodal Stack · Ears, Eyes, Mouth & ONNX", systemImage: "brain.head.profile") {
+            VStack(alignment: .leading, spacing: 12) {
+                // Summary comparing what is currently running vs LFM3-Omni-2B
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: omniInstalled ? "eye.fill" : (audioInstalled ? "ear.and.waveform" : "waveform.circle"))
+                        .font(.title3)
+                        .foregroundStyle(omniInstalled ? .green : (audioInstalled ? accent : .orange))
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(activeMultimodalHeadline(omniInstalled: omniInstalled, audioInstalled: audioInstalled, parakeetSelected: parakeetSelected))
+                            .font(.callout.weight(.semibold))
+                        Text(activeMultimodalSummary(omniInstalled: omniInstalled, audioInstalled: audioInstalled, omniSelected: omniSelected, audioSelected: audioSelected))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    Button {
+                        Task {
+                            await model.refreshLoadedModelMemoryState()
+                            await model.refreshOmniMemories()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    .help("Refresh loaded model RAM status")
+                }
+
+                // Equal 5-pillar capability row: Ears, Eyes, Mouth, Memories, ONNX
+                HStack(spacing: 8) {
+                    omniCapabilityTile(
+                        title: "Ears",
+                        detail: model.preferences.asrProvider.isLfm3OmniFamily ? "LFM3 Audio" : (parakeetSelected ? "Parakeet ANE" : model.preferences.asrProvider.displayName),
+                        icon: "ear",
+                        active: audioInstalled || omniInstalled || CoreMLParakeetTranscriber.shared.isModelCached,
+                        tint: .blue
+                    )
+                    omniCapabilityTile(
+                        title: "Eyes",
+                        detail: omniInstalled
+                            ? (model.isOmniVisionLoadedInRAM ? "Vision Warm" : "Q8 Lazy")
+                            : "Needs Omni-2B",
+                        icon: "eye",
+                        active: omniInstalled,
+                        tint: .teal
+                    )
+                    omniCapabilityTile(
+                        title: "Mouth",
+                        detail: (audioInstalled || omniInstalled) ? "24 kHz ONNX" : "System TTS",
+                        icon: "speaker.wave.2",
+                        active: audioInstalled || omniInstalled,
+                        tint: .pink
+                    )
+                    omniCapabilityTile(
+                        title: "Memories",
+                        detail: "\(model.omniMemories.count) saved",
+                        icon: "tray.full",
+                        active: true,
+                        tint: .purple
+                    )
+                    omniCapabilityTile(
+                        title: "ONNX",
+                        detail: model.isOmniModelLoadedInRAM ? "Loaded (~3.1 GB)" : ((audioInstalled || omniInstalled) ? "Ready (Idle)" : "Not installed"),
+                        icon: "cpu",
+                        active: model.isOmniModelLoadedInRAM,
+                        tint: .green
+                    )
+                }
+
+                // Live Memory Residency bar with direct Unload controls
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("LOADED IN RAM RIGHT NOW")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        memoryResidentPill(
+                            name: "LFM3 ONNX",
+                            loaded: model.isOmniModelLoadedInRAM,
+                            detail: model.isOmniModelLoadedInRAM
+                                ? (model.isOmniVisionLoadedInRAM ? "~3.3 GB (with Vision)" : "~3.1 GB")
+                                : "0 MB (Idle)",
+                            tint: .green
+                        ) {
+                            Task { await model.unloadLfm3AudioFromRAM() }
+                        }
+
+                        memoryResidentPill(
+                            name: "Parakeet ANE",
+                            loaded: model.isParakeetLoadedInRAM,
+                            detail: model.isParakeetLoadedInRAM ? "~250 MB resident" : "0 MB (Unloaded)",
+                            tint: .orange
+                        ) {
+                            Task { await model.unloadParakeetFromRAM() }
+                        }
+
+                        memoryResidentPill(
+                            name: "Qwen MLX",
+                            loaded: model.isMLXCleanupLoadedInRAM,
+                            detail: model.isMLXCleanupLoadedInRAM ? "Loaded (GPU/Unified)" : "0 MB (Idle)",
+                            tint: .indigo
+                        ) {
+                            Task { await model.unloadMLXCleanupFromRAM() }
+                        }
+                    }
+                }
+                .padding(9)
+                .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+
+                // Direct comparison between LFM3-Audio-2B and LFM3-Omni-2B
+                HStack(alignment: .top, spacing: 10) {
+                    omniBundleComparisonCard(
+                        recommendation: .lfm3Audio2B,
+                        caps: [("Ears", true), ("Mouth 24kHz", true), ("ONNX", true), ("Eyes Vision", false)],
+                        note: "audio_encoder + decoder_q4 (768-d) + depth/codec TTS (~2.5 GB disk)."
+                    )
+                    omniBundleComparisonCard(
+                        recommendation: .lfm3Omni2B,
+                        caps: [("Ears", true), ("Eyes Vision Q8", true), ("Mouth 24kHz", true), ("ONNX", true)],
+                        note: "Adds lazy vision_encoder_q8 + 2048-d multimodal backbone (~2.9 GB disk)."
+                    )
+                }
+            }
+        }
+    }
+
+    private func activeMultimodalHeadline(omniInstalled: Bool, audioInstalled: Bool, parakeetSelected: Bool) -> String {
+        if model.preferences.asrProvider == .lfm3Omni2B && omniInstalled {
+            return "Active: LFM3-Omni-2B (Full Eyes + Ears + Mouth · ONNX)"
+        }
+        if model.preferences.asrProvider == .lfm3Audio2B && audioInstalled {
+            return omniInstalled
+                ? "Active: LFM3-Audio-2B (LFM3-Omni-2B also installed — switch anytime)"
+                : "Active: LFM3-Audio-2B (Ears + Mouth · ONNX — no Eyes yet)"
+        }
+        if parakeetSelected {
+            return audioInstalled || omniInstalled
+                ? "Active Ears: Parakeet ANE · Tier-1 Brain/Mouth: \(omniInstalled ? "LFM3-Omni-2B" : "LFM3-Audio-2B")"
+                : "Active: Parakeet TDT CoreML (Apple Neural Engine)"
+        }
+        return "Active: \(model.preferences.asrProvider.displayName)"
+    }
+
+    private func activeMultimodalSummary(omniInstalled: Bool, audioInstalled: Bool, omniSelected: Bool, audioSelected: Bool) -> String {
+        if audioInstalled && !omniInstalled {
+            return "What you're running right now (LFM3-Audio-2B, 2.5 GB) includes Ears, 24 kHz Mouth, SQLite Memories, and ONNX Q4 decoding—without vision_encoder_q8. Download LFM3-Omni-2B (~2.9 GB) to enable Eyes (screenshots & visual questions)."
+        }
+        if omniInstalled && !omniSelected {
+            return "LFM3-Omni-2B is installed on disk with Eyes + Ears + 24 kHz Mouth. Click Use on LFM3-Omni-2B below to route dictation + Ask AI through one unified ONNX model."
+        }
+        if omniSelected && omniInstalled {
+            return "One ONNX bundle handles Ears (16 kHz audio), lazy Eyes (vision_encoder_q8 only loads when an image is attached), SQLite FTS5 Memories, and 24 kHz neural Mouth."
+        }
+        if !audioInstalled && !omniInstalled {
+            return "Download LFM3-Audio-2B or LFM3-Omni-2B to run the all-in-one Rust ONNX pipeline with zero Python."
+        }
+        return "Select LFM3-Audio-2B or LFM3-Omni-2B to run dictation, memories, routing, and 24 kHz TTS on a single ONNX stack."
+    }
+
+    private func omniCapabilityTile(title: String, detail: String, icon: String, active: Bool, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(active ? tint : .secondary)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(active ? .primary : .secondary)
+            }
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(active ? .secondary : .tertiary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(active ? tint.opacity(0.11) : Color.secondary.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(active ? tint.opacity(0.32) : Color.secondary.opacity(0.16), lineWidth: 1)
+        )
+    }
+
+    private func memoryResidentPill(
+        name: String,
+        loaded: Bool,
+        detail: String,
+        tint: Color,
+        onUnload: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(loaded ? tint : Color.secondary.opacity(0.35))
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                    .font(.caption2.weight(.semibold))
+                Text(detail)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 2)
+            if loaded {
+                Button("Unload") {
+                    onUnload()
+                }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(loaded ? tint.opacity(0.08) : Color.secondary.opacity(0.04))
+        )
+    }
+
+    private func omniBundleComparisonCard(
+        recommendation: SpeechModelRecommendation,
+        caps: [(String, Bool)],
+        note: String
+    ) -> some View {
+        let status = model.modelStatus(forProviderID: recommendation.providerID)
+        let isInstalled = status?.installed == true
+        let isSelected = model.preferences.asrProvider == recommendation.providerKind
+        let isRunning = isModelActionRunning(providerID: recommendation.providerID)
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(recommendation == .lfm3Omni2B ? "LFM3-Omni-2B" : "LFM3-Audio-2B")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Text(isSelected ? "Active" : (isInstalled ? "Installed" : "Not Installed"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isSelected ? .green : (isInstalled ? .blue : .secondary))
+            }
+
+            HStack(spacing: 4) {
+                ForEach(caps, id: \.0) { label, supported in
+                    Text(label)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule().fill(supported ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08))
+                        )
+                        .foregroundStyle(supported ? .primary : .tertiary)
+                }
+            }
+
+            Text(note)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if isRunning {
+                Text(model.localDownloadMessages[recommendation.providerID] ?? "Downloading...")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if let localMsg = model.localDownloadMessages[recommendation.providerID], !localMsg.isEmpty {
+                Text(localMsg)
+                    .font(.caption2)
+                    .foregroundStyle(localMsg.lowercased().contains("failed") || localMsg.lowercased().contains("http") ? .orange : .secondary)
+                    .lineLimit(2)
+            }
+
+            HStack(spacing: 6) {
+                Button(isSelected ? "Selected" : "Use") {
+                    model.setASRProvider(recommendation.providerKind)
+                }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                .disabled(isSelected)
+
+                Button(isRunning ? "Downloading..." : (isInstalled ? "Redownload" : "Download")) {
+                    Task { await model.downloadModel(providerID: recommendation.providerID) }
+                }
+                .buttonStyle(isInstalled ? AnyButtonStyle(OmniSecondaryButtonStyle(size: .small)) : AnyButtonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small)))
+                .disabled(isRunning)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+    }
+
+    @ViewBuilder
     private var serviceModeSection: some View {
         SettingsServiceModeCard(model: model)
     }
@@ -1184,10 +1919,21 @@ struct SettingsView: View {
     private var modelSection: some View {
         overviewCard("Speech Recognition Models", systemImage: "waveform") {
             VStack(alignment: .leading, spacing: 12) {
-                Picker("Active ASR Provider", selection: providerBinding) {
-                    ForEach(providerOrder, id: \.self) { provider in
-                        Text(model.label(for: provider)).tag(provider)
+                HStack(spacing: 8) {
+                    Picker("Active ASR Provider", selection: providerBinding) {
+                        ForEach(providerOrder, id: \.self) { provider in
+                            Text(model.label(for: provider)).tag(provider)
+                        }
                     }
+                    OmniHelpPopoverButton(
+                        title: "Speech Recognition (ASR) Models",
+                        shortTip: "Converts your microphone audio to text on-device",
+                        detail: "Speech models transcribe your voice locally on your Mac. Parakeet TDT CoreML runs directly on the Apple Neural Engine (~66 MB RAM, zero Python required) and is the fastest daily driver.",
+                        bullets: [
+                            "Green \"Selected (ANE)\" or \"Installed\" means the model is ready right now.",
+                            "You only need one Speech model installed — switch anytime if you want multilingual Whisper/Qwen3."
+                        ]
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -1196,50 +1942,80 @@ struct SettingsView: View {
                     }
                 }
 
-                if let info = model.providerInfo(for: model.preferences.asrProvider) {
-                    LabeledContent("Runtime", value: info.available ? "Available" : (info.reason ?? "Unavailable"))
-                }
-
-                if let modelStatus = selectedModelStatus {
+                // Active model inspection details — truthful for both CoreML ANE and managed HuggingFace models
+                if model.preferences.asrProvider == .parakeetCoreMLANE {
+                    let coreMLReady = CoreMLParakeetTranscriber().isModelCached
                     Divider().opacity(0.35)
-                    LabeledContent("Hugging Face", value: modelStatus.repoID)
-                    LabeledContent("Local Path", value: modelStatus.localPath)
-                    LabeledContent("Installed", value: modelStatus.installed ? "Yes" : "No")
-                    LabeledContent("Revision", value: modelStatus.installedRevision?.prefix(12).description ?? "Not installed")
-                    LabeledContent("Update", value: modelUpdateText(forProviderID: model.preferences.asrProvider.rawValue))
-
-                    HStack {
-                        Button("Check Update") {
-                            Task {
-                                await model.checkSelectedModelUpdate()
-                            }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Active Model Details (Apple Neural Engine)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            OmniStatusPill(
+                                title: coreMLReady ? "Installed & Ready" : "Auto-Downloads on First Use",
+                                tint: coreMLReady ? .green : .orange,
+                                systemImage: coreMLReady ? "checkmark.circle.fill" : "arrow.down.circle",
+                                theme: model.activeTheme
+                            )
                         }
-                        .disabled(isModelActionRunning)
+                        LabeledContent("Runtime", value: "In-Process Apple Neural Engine (Zero Python)")
+                        LabeledContent("Repository", value: "FluidInference/parakeet-tdt-0.6b-v3-coreml")
+                        LabeledContent("Cache Location", value: CoreMLParakeetTranscriber.cacheDirectoryPath)
+                        LabeledContent("Installed", value: coreMLReady ? "Yes (Verified on-device)" : "Not cached yet")
 
-                        Button(modelDownloadButtonTitle) {
-                            Task {
-                                await model.downloadSelectedModel()
+                        HStack {
+                            Button(isModelActionRunning(providerID: ASRProviderKind.parakeetCoreMLANE.rawValue) ? "Verifying…" : (coreMLReady ? "Re-verify ANE Model" : "Download ANE Model")) {
+                                Task {
+                                    await model.downloadModel(providerID: ASRProviderKind.parakeetCoreMLANE.rawValue)
+                                }
                             }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                            .disabled(isModelActionRunning(providerID: ASRProviderKind.parakeetCoreMLANE.rawValue))
                         }
-                        .disabled(isModelActionRunning)
                     }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-
-                    if let message = selectedModelMessage {
-                        Text(message)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-
-                    if model.selectedProviderIssue != nil {
-                        providerRecoveryActions
-                    }
+                } else if model.preferences.asrProvider == .appleSpeech {
+                    Divider().opacity(0.35)
+                    LabeledContent("Runtime", value: "Built-in macOS SpeechAnalyzer (On-Device)")
+                    LabeledContent("Installed", value: "Yes (System Built-In)")
                 } else {
-                    Text("In-process CoreML ANE and built-in Apple Speech models do not require a separate Python runtime download.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let info = model.providerInfo(for: model.preferences.asrProvider) {
+                        LabeledContent("Runtime", value: info.available ? "Available" : (info.reason ?? "Unavailable"))
+                    }
+
+                    if let modelStatus = selectedModelStatus {
+                        Divider().opacity(0.35)
+                        LabeledContent("Hugging Face", value: modelStatus.repoID)
+                        LabeledContent("Local Path", value: modelStatus.localPath)
+                        LabeledContent("Installed", value: modelStatus.installed ? "Yes" : "No")
+                        LabeledContent("Revision", value: modelStatus.installedRevision?.prefix(12).description ?? "Not installed")
+                        LabeledContent("Update", value: modelUpdateText(forProviderID: model.preferences.asrProvider.rawValue))
+
+                        HStack {
+                            Button("Check Update") {
+                                Task { await model.checkSelectedModelUpdate() }
+                            }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                            .disabled(isModelActionRunning)
+
+                            Button(modelDownloadButtonTitle) {
+                                Task { await model.downloadSelectedModel() }
+                            }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                            .disabled(isModelActionRunning)
+                        }
+
+                        if let message = selectedModelMessage {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+
+                        if model.selectedProviderIssue != nil {
+                            providerRecoveryActions
+                        }
+                    }
                 }
             }
         }
@@ -1247,24 +2023,53 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var cleanupModelsSection: some View {
-        overviewCard("Smart AI Cleanup Models (Apple Silicon MLX)", systemImage: "sparkles") {
+        overviewCard("Smart AI Cleanup & Translation Models (Apple Silicon MLX)", systemImage: "sparkles") {
             VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("Optional on-device language models that power local AI tone cleanup and zero-config Live Translation with zero API keys.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    OmniHelpPopoverButton(
+                        title: "Apple Silicon MLX Language Models",
+                        shortTip: "Powers private on-device AI cleanup & Live Translation",
+                        detail: "These local Qwen3 models run directly on Apple Silicon unified memory via MLX-Swift. Installing Qwen3 1.7B (~968 MB) unlocks both instant on-device Live Translation and offline Smart AI Cleanup.",
+                        bullets: [
+                            "Not required if you use Pure mode or an AI Agent (Claude, Codex, Gemini) in Settings → AI.",
+                            "Qwen3 1.7B is fastest (~100 ms); Qwen3 4B gives richer rewrites for Professional/Expanded styles."
+                        ]
+                    )
+                }
+
                 ForEach(CleanupModelRecommendation.allCases) { option in
                     let status = model.modelStatus(forProviderID: option.providerID)
                     let isInstalled = model.installedMLXModelIDs.contains(option.providerID) || status?.installed == true
                     let isSelected = model.preferences.llmCleanupLocalModelID == option.providerID
                     let isRunning = isModelActionRunning(providerID: option.providerID)
+                    let rightStatusText = isInstalled
+                        ? (isSelected ? "Selected · Installed" : "Installed")
+                        : (isSelected ? "Selected · Not Installed" : "Not Installed")
+                    let rightStatusColor: Color = isInstalled ? .green : (isSelected ? .orange : .secondary)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(status?.label ?? option.displayName)
                                         .font(.callout.weight(.semibold))
                                     OmniStatusPill(
-                                        title: isInstalled ? "Installed" : (status?.size ?? option.badge),
-                                        tint: isInstalled ? .green : Color(themeColor: model.activeTheme.accentColor),
+                                        title: status?.size ?? option.badge,
+                                        tint: Color(themeColor: model.activeTheme.accentColor),
                                         theme: model.activeTheme
+                                    )
+                                    OmniHelpPopoverButton(
+                                        title: status?.label ?? option.displayName,
+                                        shortTip: "Details for \(option.displayName)",
+                                        detail: option.detail,
+                                        bullets: [
+                                            "Runs 100% locally via Apple Silicon MLX (no cloud uploads).",
+                                            "Powers both Smart AI Cleanup (Local MLX) and zero-config Live Translation."
+                                        ]
                                     )
                                 }
                                 Text(option.detail)
@@ -1272,6 +2077,9 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Text(rightStatusText)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(rightStatusColor)
                         }
 
                         if isRunning {
@@ -1299,27 +2107,29 @@ struct SettingsView: View {
                             Button(isSelected ? "Selected" : "Use Preset") {
                                 model.setLLMCleanupLocalModelID(option.providerID)
                             }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                             .disabled(isSelected)
 
                             Button("Check Update") {
                                 Task { await model.checkModelUpdate(providerID: option.providerID) }
                             }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                             .disabled(isRunning)
 
                             Button(isRunning ? "Downloading..." : (isInstalled ? "Redownload" : "Download")) {
                                 Task { await model.downloadModel(providerID: option.providerID) }
                             }
+                            .buttonStyle(isInstalled ? AnyButtonStyle(OmniSecondaryButtonStyle(size: .small)) : AnyButtonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small)))
                             .disabled(isRunning)
 
                             if isInstalled {
                                 Button("Delete", role: .destructive) {
                                     Task { await model.deleteModel(providerID: option.providerID) }
                                 }
+                                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                                 .disabled(isRunning)
                             }
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
                     }
                     .padding(10)
                     .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
@@ -1330,9 +2140,25 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var diarizationModelSection: some View {
+        let diarInstalled = selectedDiarizationModelStatus?.installed == true
         overviewCard("Conversation Diarization", systemImage: "person.2.wave.2") {
             VStack(alignment: .leading, spacing: 10) {
-                Toggle("Speaker Diarization", isOn: conversationDiarizationEnabledBinding)
+                HStack(spacing: 8) {
+                    Toggle("Speaker Diarization", isOn: conversationDiarizationEnabledBinding)
+                    OmniHelpPopoverButton(
+                        title: "Speaker Diarization",
+                        shortTip: "Separates who said what during meetings & calls",
+                        detail: "Speaker Diarization analyzes meeting audio locally to label turns as Speaker 1, Speaker 2, etc. Combined with Local Speaker Voiceprint Memory, OmniCadence can automatically recognize returning teammates.",
+                        bullets: [
+                            "FP16 uses less RAM and runs faster on Apple Silicon.",
+                            "FP32 offers maximum accuracy for noisy multi-speaker rooms."
+                        ]
+                    )
+                    Spacer()
+                    Text(!model.conversationDiarizationEnabled ? "Disabled" : (diarInstalled ? "Installed" : "Not Installed"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(!model.conversationDiarizationEnabled ? Color.secondary : (diarInstalled ? Color.green : Color.orange))
+                }
 
                 Picker("Precision", selection: conversationDiarizationPrecisionBinding) {
                     ForEach(DiarizationPrecision.allCases, id: \.self) { precision in
@@ -1353,31 +2179,51 @@ struct SettingsView: View {
                     LabeledContent("Installed", value: modelStatus.installed ? "Yes" : "No")
                     LabeledContent("Revision", value: modelStatus.installedRevision?.prefix(12).description ?? "Not installed")
                     LabeledContent("Update", value: modelUpdateText(forProviderID: model.conversationDiarizationPrecision.providerID))
+                } else {
+                    Text("On-device MLX Sortformer speaker diarization model — click Download below to install for local multi-speaker labeling.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
-                    HStack {
-                        Button("Check Update") {
-                            Task {
-                                await model.checkSelectedDiarizationModelUpdate()
-                            }
-                        }
-                        .disabled(isDiarizationModelActionRunning)
-
-                        Button(diarizationModelDownloadButtonTitle) {
-                            Task {
-                                model.setConversationDiarizationEnabled(true)
-                                await model.downloadSelectedDiarizationModel()
-                            }
-                        }
-                        .disabled(isDiarizationModelActionRunning)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-
-                    if let message = selectedDiarizationModelMessage {
-                        Text(message)
-                            .font(.caption)
+                if isDiarizationModelActionRunning {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(selectedDiarizationModelMessage ?? "Downloading diarization model…")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                            .lineLimit(2)
+                    }
+                } else if let message = selectedDiarizationModelMessage, !message.isEmpty {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: 8) {
+                    Button("Check Update") {
+                        Task { await model.checkSelectedDiarizationModelUpdate() }
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    .disabled(isDiarizationModelActionRunning)
+
+                    Button(isDiarizationModelActionRunning ? "Downloading…" : (diarInstalled ? "Redownload" : "Download")) {
+                        Task {
+                            model.setConversationDiarizationEnabled(true)
+                            await model.downloadSelectedDiarizationModel()
+                        }
+                    }
+                    .buttonStyle(diarInstalled
+                        ? AnyButtonStyle(OmniSecondaryButtonStyle(size: .small))
+                        : AnyButtonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small)))
+                    .disabled(isDiarizationModelActionRunning)
+
+                    if diarInstalled {
+                        Button("Delete", role: .destructive) {
+                            Task { await model.deleteModel(providerID: model.conversationDiarizationPrecision.providerID) }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                        .disabled(isDiarizationModelActionRunning)
                     }
                 }
 
@@ -1399,20 +2245,36 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var customModelSection: some View {
+        let hasOverride = !model.preferences.customSpeechModelPath.isEmpty || !model.preferences.customTranslationModelPath.isEmpty
         overviewCard("External Local Models", systemImage: "folder") {
             VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 6) {
+                    Text("Advanced: point OmniCadence to manually downloaded model directories.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    OmniHelpPopoverButton(
+                        title: "External Local Model Folders",
+                        shortTip: "Optional manual folder overrides for power users",
+                        detail: "Leave these blank for normal use — OmniCadence manages its own model downloads automatically. Only set a custom folder if you want to test an external MLX/CoreML model checkpoint stored elsewhere on disk."
+                    )
+                    Spacer()
+                    Text(hasOverride ? "Override Active" : "Managed Defaults")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(hasOverride ? Color.cyan : Color.secondary)
+                }
+
                 TextField("Custom Speech Model", text: customSpeechModelPathBinding)
                     .textFieldStyle(.roundedBorder)
                 HStack {
                     Button("Choose Speech Model") {
                         chooseDirectory(title: "Choose Speech Model Folder", onSelect: model.setCustomSpeechModelPath)
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                     Button("Clear Speech Model") {
                         model.setCustomSpeechModelPath("")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
 
                 TextField("Custom Translation Model Folder", text: customTranslationModelPathBinding)
                     .textFieldStyle(.roundedBorder)
@@ -1420,34 +2282,128 @@ struct SettingsView: View {
                     Button("Choose Local Translation Folder") {
                         chooseDirectory(title: "Choose Translation Model Folder", onSelect: model.setCustomTranslationModelPath)
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                     Button("Clear Translation Model") {
                         model.setCustomTranslationModelPath("")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
-
-                Text("Custom model paths override managed downloads when you want OmniSpeak to use a manually installed model folder.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func speechModelHelpDetail(for recommendation: SpeechModelRecommendation) -> String {
+        switch recommendation {
+        case .parakeetCoreMLANE:
+            return "Runs NVIDIA Parakeet TDT v3 natively on the Apple Neural Engine via CoreML. Zero Python required, ~66 MB active RAM, sub-100 ms dictation."
+        case .lfm3Omni2B:
+            return "LiquidAI LFM3-Omni-2B via Rust ONNX Runtime. Adds lazy-loaded Vision (screenshots & images) on top of 16 kHz Ears, SQLite Memories, and 24 kHz Mouth (~2.9 GB)."
+        case .lfm3Audio2B:
+            return "LiquidAI LFM3-Audio-2B via Rust ONNX Runtime. Handles ASR, grammar & spelling cleanup, live translation, and optional 24 kHz spoken replies in one local model."
+        case .parakeetTDTMLX:
+            return "Apple Silicon MLX port of Parakeet TDT. Great accuracy and speed if you prefer the Python/MLX stack."
+        case .whisperLargeV3TurboMLX6Bit:
+            return "OpenAI Whisper Large v3 Turbo quantized for MLX. Best choice when dictating in non-English or mixed languages across 99 languages."
+        case .qwen3ASR17BMLX4Bit:
+            return "Qwen3-ASR 1.7B 4-bit via MLX. Strong multilingual & dialect transcription accuracy on Apple Silicon."
+        case .canaryQwen25B:
+            return "NVIDIA NeMo Canary-Qwen 2.5B English accuracy model. Heavier RAM footprint and requires the Canary runtime."
+        }
+    }
+
+    private func speechModelHelpBullets(for recommendation: SpeechModelRecommendation) -> [String] {
+        switch recommendation {
+        case .parakeetCoreMLANE:
+            return ["Recommended default for almost everyone.", "Auto-caches in Application Support/FluidAudio."]
+        case .lfm3Omni2B:
+            return ["Eyes + Ears + Mouth + SQLite Memories (~2.9 GB).", "Lazy-loads vision encoder only when screenshots/images are sent."]
+        case .lfm3Audio2B:
+            return ["100% Rust ONNX Runtime (zero Python).", "Combines ASR, cleanup, live translation, and Smart Complexity Router."]
+        case .whisperLargeV3TurboMLX6Bit, .qwen3ASR17BMLX4Bit:
+            return ["Great for 99-language / non-English dictation.", "Requires downloading weights in Models."]
+        default:
+            return ["Click Download to install locally, then click Use to switch."]
         }
     }
 
     @ViewBuilder
     private var translationSection: some View {
+        let readiness = model.translationReadinessStatus
         Section("Live Translation") {
+            // Clear Engine Readiness Banner (Red warning + direct Download Model button when missing; Green ready badge when available)
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: readiness.isReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.title3)
+                    .foregroundStyle(readiness.isReady ? .green : .red)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(readiness.isReady ? "Translation Ready · \(readiness.engineLabel)" : "Live Translation Engine Not Installed")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(readiness.isReady ? Color.primary : Color.red)
+                    Text(readiness.detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                if !readiness.isReady {
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            selectedTab = .models
+                        }
+                    } label: {
+                        Label("Download Model…", systemImage: "arrow.down.circle.fill")
+                    }
+                    .buttonStyle(OmniProminentButtonStyle(tint: .red, size: .small))
+                } else {
+                    HStack(spacing: 6) {
+                        OmniStatusPill(
+                            title: "\(readiness.languageCount) Languages Ready",
+                            tint: .green,
+                            systemImage: "globe",
+                            theme: model.activeTheme
+                        )
+                        OmniHelpPopoverButton(
+                            title: "All \(readiness.languageCount) Ready Languages",
+                            shortTip: "See every language supported by \(readiness.engineLabel)",
+                            detail: "\(readiness.engineLabel) supports all \(readiness.languageCount) languages in the Translate To picker — plus you can speak any language name inline (e.g. “in Spanish, …” or “translate to Korean, …”).",
+                            bullets: [
+                                model.translationTargetLanguageOptions.map { "\($0.name) (\($0.code))" }.joined(separator: ", ")
+                            ]
+                        )
+                    }
+                }
+            }
+            .padding(12)
+            .background(
+                (readiness.isReady ? Color.green : Color.red).opacity(readiness.isReady ? 0.10 : 0.14),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke((readiness.isReady ? Color.green : Color.red).opacity(0.45), lineWidth: 1)
+            }
+
             Toggle("Translate dictated speech", isOn: liveTranslationEnabledBinding)
 
-            Text("Zero-config local translation runs automatically via Apple Silicon MLX Qwen3 (no Hugging Face token needed) or your configured AI provider. You can also say \u{201C}in Spanish, …\u{201D} or \u{201C}translate to Japanese, …\u{201D} inline anytime.")
+            Text("When enabled, every dictation is automatically translated into the target language below. You can also leave this Off and say \u{201C}in Spanish, …\u{201D} or \u{201C}translate to Japanese, …\u{201D} inline anytime.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             // Quick 1-click language chip bar matching the floating Crystal Quick Bar
             VStack(alignment: .leading, spacing: 8) {
-                Text("Quick Target Language")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text("Quick Target Language (click to toggle on/off)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    OmniHelpPopoverButton(
+                        title: "Available Languages",
+                        shortTip: "Click a flag to turn Live Translation on for that language",
+                        detail: "With Apple Silicon MLX Qwen3 or any configured AI Engine, all \(max(model.translationTargetLanguageOptions.count, 8))+ languages in the \"Translate To\" dropdown are available immediately — clicking a flag chip activates that language right away, and clicking it again turns Live Translation off."
+                    )
+                }
 
                 HStack(spacing: 6) {
                     ForEach(["es", "fr", "ja", "de", "zh", "it", "pt", "ko"], id: \.self) { code in
@@ -1460,9 +2416,9 @@ struct SettingsView: View {
                             Text(info.map { "\($0.flag) \($0.code.uppercased())" } ?? code.uppercased())
                                 .font(.caption.weight(selected ? .bold : .medium))
                         }
-                        .buttonStyle(.bordered)
-                        .tint(selected ? Color(themeColor: model.activeTheme.accentColor) : .secondary)
-                        .controlSize(.small)
+                        .buttonStyle(selected
+                            ? AnyButtonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .mini))
+                            : AnyButtonStyle(OmniSecondaryButtonStyle(size: .mini)))
                     }
                 }
             }
@@ -1510,10 +2466,14 @@ struct SettingsView: View {
 
             DisclosureGroup("TranslateGemma & Hugging Face (Advanced)") {
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker("Provider", selection: translationProviderBinding) {
-                        ForEach(TranslationProviderKind.allCases) { provider in
-                            Text(provider.displayName).tag(provider)
+                    if TranslationProviderKind.userSelectableCases.count > 1 {
+                        Picker("Provider", selection: translationProviderBinding) {
+                            ForEach(TranslationProviderKind.userSelectableCases) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
                         }
+                    } else {
+                        LabeledContent("Provider", value: TranslationProviderKind.translateGemmaMLX.displayName)
                     }
 
                     if let info = selectedTranslationProviderInfo {
@@ -1540,29 +2500,46 @@ struct SettingsView: View {
                         }
 
                         HStack {
-                            Button("Open Agreement") {
-                                model.openSelectedTranslationModelAgreement()
-                            }
-                            Button("HF Tokens") {
-                                model.openHuggingFaceTokenSettings()
-                            }
-                            Button("Check Update") {
-                                Task { await model.checkSelectedTranslationModelUpdate() }
-                            }
+                            Button("Open Agreement") { model.openSelectedTranslationModelAgreement() }
+                            Button("HF Tokens") { model.openHuggingFaceTokenSettings() }
+                            Button("Check Update") { Task { await model.checkSelectedTranslationModelUpdate() } }
                             Button(translationModelDownloadButtonTitle) {
                                 Task { await model.downloadSelectedTranslationModel() }
                             }
                             .disabled(isTranslationModelActionRunning)
                         }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                     }
 
-                    SecureField("Hugging Face Token", text: $model.huggingFaceTokenDraft)
-                        .textFieldStyle(.roundedBorder)
-                    HStack {
-                        Button("Load Saved Token") { model.loadHuggingFaceTokenFromKeychain() }
-                        Button("Save Token") { model.saveHuggingFaceTokenToKeychain() }
-                        Button("Validate Access") { Task { await model.validateHuggingFaceAccess() } }
-                        Button("Clear") { model.clearHuggingFaceToken() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text("Hugging Face Access Token")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                model.openHuggingFaceTokenSettings()
+                            } label: {
+                                Label("Open Hugging Face API Console", systemImage: "arrow.up.right.square")
+                            }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                            .help("Opens https://huggingface.co/settings/tokens in your browser to create or copy an API token")
+                        }
+
+                        Text("Sign in to Hugging Face, create a Read token in the API Console, and paste it below. Gated models like TranslateGemma also require accepting the model agreement once.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                        SecureField("hf_… (Hugging Face Token)", text: $model.huggingFaceTokenDraft)
+                            .textFieldStyle(.roundedBorder)
+
+                        HStack {
+                            Button("Load Saved Token") { model.loadHuggingFaceTokenFromKeychain() }
+                            Button("Save Token") { model.saveHuggingFaceTokenToKeychain() }
+                            Button("Validate Access") { Task { await model.validateHuggingFaceAccess() } }
+                            Button("Clear") { model.clearHuggingFaceToken() }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                     }
 
                     if let status = model.huggingFaceAuthStatus {
@@ -1589,43 +2566,55 @@ struct SettingsView: View {
                             model.setCustomTranslationModelPath("")
                         }
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                 }
                 .padding(.top, 6)
             }
 
-            HStack {
+            HStack(spacing: 8) {
                 Button("Test Translation") {
                     Task { await model.runTranslationTest() }
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+
                 Button("Validate Languages") {
                     Task { await model.runTranslationLanguageValidation() }
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+
                 Button("Refresh Providers") {
                     Task { await model.refreshProviderAndModelStatus() }
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
             }
 
-            Text(model.lastTestResult)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
+            if !model.translationTestResult.isEmpty {
+                Text(model.translationTestResult)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
         }
     }
 
     @ViewBuilder
     private var integrationsSection: some View {
-        Section("Default AI Engine (Used Everywhere)") {
-            let registry = AgentRegistry(custom: model.preferences.customAgents)
-            let discoveredIDs = Set(model.discoveredAgents.map(\.id))
+        let activeCategory = model.preferences.defaultAIRoute.category
+        let perTask = model.preferences.nextGenVoice.perTaskAIRoutingEnabled
+        let registry = AgentRegistry(custom: model.preferences.customAgents)
+        let discoveredIDs = Set(model.discoveredAgents.map(\.id))
 
+        Section("Default AI Engine") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
-                    Text("Single source of truth for Dictation Cleanup, Ask AI (voice & workspace), Conversations, Meeting Co-Pilot, Editor AI, Translation, Voice Edit, Command Mode, and Service Mode.")
+                    Text(perTask
+                        ? "Default fallback AI engine — individual tasks below can override this with their own engine."
+                        : "Single AI engine used everywhere: Dictation Cleanup, Ask AI, Conversations, Editor AI, Translation, and Command Mode.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
                     OmniStatusPill(
-                        title: model.resolvedUnifiedAILabel,
+                        title: perTask ? "Per-Task Routing" : model.resolvedUnifiedAILabel,
                         tint: model.isUnifiedAIRouteReady(model.preferences.defaultAIRoute) ? .green : .orange,
                         systemImage: "sparkles",
                         theme: model.activeTheme
@@ -1644,7 +2633,7 @@ struct SettingsView: View {
 
                 switch model.preferences.defaultAIRoute {
                 case .auto:
-                    Text("Auto selects the best available engine: a configured API/OAuth provider first, then an installed AI Agent CLI, then Built-in Local MLX.")
+                    Text("Auto picks the first ready engine: a configured API/OAuth provider, then an installed AI Agent CLI, then Built-in Local MLX.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -1659,29 +2648,36 @@ struct SettingsView: View {
                         )) {
                             ForEach(registry.all, id: \.id) { agent in
                                 let badge = discoveredIDs.contains(agent.id) ? " ✓" : ""
-                                let acpTag = agent.supportsACP ? " · ACP" : ""
+                                let acpTag: String = {
+                                    switch agent.warmTransport {
+                                    case .acpStdio: return " · ACP"
+                                    case .claudeStreamJSON: return " · Warm"
+                                    case nil: return ""
+                                    }
+                                }()
                                 Text("\(agent.displayName) (\(agent.binaryName))\(acpTag)\(badge)").tag(agent.id)
                             }
                         }
 
-                        if selectedDescriptor?.supportsACP == true {
+                        if let transport = selectedDescriptor?.warmTransport {
                             let ready = acpCleanupState.isReady || acpInteractiveState.isReady
                             let warming = acpCleanupState.isWarming || acpInteractiveState.isWarming
+                            let readyTitle = transport == .acpStdio ? "ACP Warm" : "Warm Pool"
+                            let warmingTitle = transport == .acpStdio ? "Warming ACP…" : "Warming Pool…"
                             if ready {
-                                OmniStatusPill(title: "ACP Warm", tint: .green, systemImage: "bolt.fill", theme: model.activeTheme)
+                                OmniStatusPill(title: readyTitle, tint: .green, systemImage: "bolt.fill", theme: model.activeTheme)
                             } else if warming {
-                                OmniStatusPill(title: "Warming ACP…", tint: .cyan, systemImage: "flame", theme: model.activeTheme)
+                                OmniStatusPill(title: warmingTitle, tint: .cyan, systemImage: "flame", theme: model.activeTheme)
                             }
                         }
 
                         Button(model.isScanningAgents ? "Scanning…" : "Rescan") {
                             Task { await model.discoverSystemAgents() }
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                         .disabled(model.isScanningAgents)
                     }
-                    Text("Uses your existing CLI subscription everywhere an LLM is needed. ACP-capable agents warm up silently in the background — while cold-starting, dictation skips editing so your text inserts immediately with zero wait.")
+                    Text("Uses your installed CLI subscription everywhere an LLM is needed — API/OAuth setup isn't required.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -1698,315 +2694,301 @@ struct SettingsView: View {
                     }
 
                     if !model.preferences.textLLMConfiguration(for: provider).isConfigured {
-                        Text("\(model.preferences.textLLMConfiguration(for: provider).displayName) needs an API key, OAuth sign-in, or local endpoint configured below.")
+                        Text("\(model.preferences.textLLMConfiguration(for: provider).displayName) needs an API key, OAuth sign-in, or local endpoint configured in API / OAuth below.")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
 
                 case .localMLX:
-                    Picker("Local MLX Model", selection: llmCleanupLocalModelBinding) {
-                        ForEach(CleanupModelRecommendation.allCases) { option in
-                            Text("\(option.displayName) (\(option.badge))").tag(option.providerID)
+                    HStack(spacing: 8) {
+                        Picker("Local MLX Model", selection: llmCleanupLocalModelBinding) {
+                            ForEach(CleanupModelRecommendation.allCases) { option in
+                                Text("\(option.displayName) (\(option.badge))").tag(option.providerID)
+                            }
                         }
+                        Button("Manage in Models") {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                selectedTab = .models
+                            }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                     }
                     Text("Runs 100% on-device on Apple Silicon with zero network calls or API keys.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Divider().opacity(0.35)
+
+                Toggle("Use different AI engines per task (e.g. Computer Use vs. Ask AI)", isOn: Binding(
+                    get: { model.preferences.nextGenVoice.perTaskAIRoutingEnabled },
+                    set: { model.setPerTaskAIRoutingEnabled($0) }
+                ))
+                .font(.callout)
+
+                if perTask {
+                    VStack(alignment: .leading, spacing: 8) {
+                        perTaskRoutePicker(
+                            label: "Dictation Cleanup",
+                            route: model.preferences.nextGenVoice.cleanupAIRouteOverride,
+                            onChange: model.setCleanupAIRouteOverride
+                        )
+                        perTaskRoutePicker(
+                            label: "Ask AI (Voice & Chat)",
+                            route: model.preferences.nextGenVoice.askAIRouteOverride,
+                            onChange: model.setAskAIRouteOverride
+                        )
+                        perTaskRoutePicker(
+                            label: "Command Mode (Computer Use)",
+                            route: model.preferences.nextGenVoice.commandModeAIRouteOverride,
+                            onChange: model.setCommandModeAIRouteOverride
+                        )
+                        perTaskRoutePicker(
+                            label: "Live Translation",
+                            route: model.preferences.nextGenVoice.translationAIRouteOverride,
+                            onChange: model.setTranslationAIRouteOverride
+                        )
+                    }
+                    .padding(10)
+                    .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+                }
             }
         }
 
-        Section("Ember & Inferno Integration") {
+        // Command Mode promoted right below Default AI Engine where it matters!
+        Section("Command Mode (Built-in Native Computer-Use)") {
+            HStack(spacing: 8) {
+                Text("Backing Planner LLM")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                OmniStatusPill(
+                    title: model.resolvedCommandModePlannerLabel,
+                    tint: model.isUnifiedAIRouteReady(model.effectiveCommandModeAIRoute) ? .green : .orange,
+                    systemImage: "cpu",
+                    theme: model.activeTheme
+                )
+            }
+
+            Text("Simple commands run instantly via native rules; multi-step requests run a closed-loop verify-and-replan cycle over the live Accessibility tree (with automatic vision screenshot fallback when UI labels are sparse).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if model.isCommandModePlannerUsingLocalMLX,
+               let recommended = model.recommendedCommandModeFastRoute {
+                HStack(spacing: 8) {
+                    Image(systemName: "lightbulb.fill")
+                        .foregroundStyle(.yellow)
+                        .font(.caption)
+                    Text("Tip: Small local MLX models can struggle with multi-step JSON UI plans. Assign a fast cloud or CLI planner for much higher accuracy.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("Use \(model.concreteAIRouteLabel(recommended))") {
+                        model.applyRecommendedCommandModePlanner()
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    model.onToggleCommandMode?()
+                } label: {
+                    Label(
+                        model.isCommandModeActive ? "Exit Command Mode" : "Start Command Mode",
+                        systemImage: model.isCommandModeActive ? "xmark.circle.fill" : "command.square.fill"
+                    )
+                }
+                .buttonStyle(OmniProminentButtonStyle(
+                    tint: model.isCommandModeActive ? .red : Color(themeColor: activePalette.accentGraphic),
+                    size: .small
+                ))
+
+                if model.isCommandModeActive {
+                    OmniStatusPill(title: "Active", tint: .green, systemImage: "waveform", theme: model.activeTheme)
+                }
+
+                Spacer()
+
+                InlineHotkeyRecorderPill(
+                    binding: model.preferences.nextGenVoice.commandModeHotkey,
+                    theme: model.activeTheme,
+                    allowClear: true
+                ) { newBinding in
+                    model.setCommandModeHotkey(newBinding)
+                }
+            }
+
+            Picker("Window Corner", selection: Binding(
+                get: { model.preferences.commandModeCorner },
+                set: { model.setCommandModeCorner($0) }
+            )) {
+                ForEach(CommandModeCorner.allCases, id: \.self) { corner in
+                    Text(corner.displayName).tag(corner)
+                }
+            }
+        }
+
+        // Mode-aware configuration panels: show the active engine's config cleanly, tuck inactive ones out of the way!
+        if activeCategory == .agent || activeCategory == .auto || perTask {
+            agentConfigurationsSection
+        } else {
+            Section {
+                DisclosureGroup("Voice-Triggered CLI Agents (`ask claude`, `ask codex`…) · \(model.discoveredAgents.count) detected") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        agentConfigurationsBody
+                    }
+                    .padding(.top, 8)
+                }
+            }
+        }
+
+        if activeCategory == .textLLM || activeCategory == .auto || perTask {
+            apiAndOAuthConfigurationsSections
+        } else {
+            Section {
+                DisclosureGroup("API & OAuth Providers (Not required while using \(activeCategory.displayName))") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        apiConfigurationsBody
+                        Divider().opacity(0.35)
+                        oauthConfigurationsBody
+                    }
+                    .padding(.top, 8)
+                }
+            }
+        }
+
+        Section("Ember Integration") {
+            let emberEnv = model.emberInfernoEnvironment
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    if model.emberInfernoEnvironment.isInfernoAvailable {
-                        OmniStatusPill(title: "Inferno Ready", tint: .orange, systemImage: "flame.fill", theme: model.activeTheme)
+                    if emberEnv.localEngineRunning {
+                        let ver = emberEnv.localEngineVersion.map { " v\($0)" } ?? ""
+                        OmniStatusPill(title: "Ember Engine Online\(ver)", tint: .green, systemImage: "flame.fill", theme: model.activeTheme)
+                    } else if emberEnv.emberAppPath != nil {
+                        OmniStatusPill(title: "Ember.app Installed", tint: .cyan, systemImage: "checkmark.circle.fill", theme: model.activeTheme)
+                    } else if model.preferences.emberDelegation.isConfigured {
+                        OmniStatusPill(title: "Remote Server Configured", tint: .green, systemImage: "network", theme: model.activeTheme)
                     } else {
-                        OmniStatusPill(title: "Inferno Not Installed", tint: .secondary, systemImage: "flame", theme: model.activeTheme)
+                        OmniStatusPill(title: "Ember Not Detected", tint: .secondary, systemImage: "magnifyingglass", theme: model.activeTheme)
                     }
 
-                    if model.emberInfernoEnvironment.emberAppPath != nil {
-                        OmniStatusPill(title: "Ember.app Ready", tint: .green, systemImage: "checkmark.circle.fill", theme: model.activeTheme)
-                    } else if model.emberInfernoEnvironment.isEmberOrFuegoDetectedLocally {
-                        OmniStatusPill(title: "Fuego / Ember Detected", tint: .green, systemImage: "checkmark.circle.fill", theme: model.activeTheme)
-                    } else if model.preferences.emberDelegation.isConfigured {
-                        OmniStatusPill(title: "Ember Remote Configured", tint: .cyan, systemImage: "cloud.fill", theme: model.activeTheme)
+                    if emberEnv.cloudConnected {
+                        OmniStatusPill(
+                            title: emberEnv.discoveredCloudHost.map { "Cloud · \($0)" } ?? "Cloud Linked",
+                            tint: .green,
+                            systemImage: "cloud.fill",
+                            theme: model.activeTheme
+                        )
+                    }
+
+                    if emberEnv.omniVoiceLinked {
+                        OmniStatusPill(title: "Voice Bridge Linked", tint: .mint, systemImage: "waveform.circle.fill", theme: model.activeTheme)
                     }
 
                     Spacer()
 
-                    if model.emberInfernoEnvironment.isInfernoAvailable {
-                        Button("Open Inferno") {
-                            model.openInfernoApp()
-                        }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
+                    Button {
+                        Task { await model.refreshEmberInfernoEnvironment() }
+                    } label: {
+                        Label("Re-discover", systemImage: "arrow.clockwise")
                     }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
-                    Button("Open Ember") {
-                        model.openEmberOrFuegoDesktop()
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
+                    Button("Open Ember") { model.openEmberOrFuegoDesktop() }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
                 }
 
-                Toggle("Delegate Ask AI to Ember", isOn: Binding(
+                VStack(alignment: .leading, spacing: 4) {
+                    if emberEnv.localEngineRunning {
+                        let surfacesText = emberEnv.connectedSurfaceLabels.isEmpty
+                            ? ""
+                            : " · Surfaces: \(emberEnv.connectedSurfaceLabels.joined(separator: ", "))"
+                        Text("Auto-discovered via \(emberEnv.discoverySource) at \(emberEnv.localEngineURL)\(surfacesText). No manual URL, Company ID, or token needed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if emberEnv.emberAppPath != nil {
+                        Text("Ember.app is installed locally — OmniCadence will auto-start and connect to its local engine on demand.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Install Ember.app on this Mac for zero-config auto-discovery (checks EMBER_ENGINE_URL, discovery.json, localhost:8780, and Bonjour _ember._tcp), or configure a remote Ember server below.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+
+                Toggle("Override Ask AI to delegate to Ember", isOn: Binding(
                     get: { model.preferences.emberDelegation.enabled },
                     set: { model.setEmberDelegationEnabled($0) }
                 ))
 
-                Text("Say \u{201C}ember\u{201D}, \u{201C}call ember\u{201D}, or \u{201C}talk to ember\u{201D} anytime to bring up the Ember agent. When delegation is enabled, \u{201C}ask ai …\u{201D} and Ask AI Workspace also route to Ember (automatically using local Ember.app when running, or remote Fuego below). Command Mode always stays native to OmniSpeak.")
+                Text("When Off, your Default AI Engine handles Ask AI while saying \u{201C}ember\u{201D} or \u{201C}talk to ember\u{201D} still summons Ember directly. Turn this On only if you want \u{201C}ask ai …\u{201D} and Ask AI Workspace routed to Ember instead.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                TextField("Ember Server URL", text: Binding(
-                    get: { model.preferences.emberDelegation.serverURL },
-                    set: { model.setEmberServerURL($0) }
-                ), prompt: Text("https://fuego.curtishome.org"))
-                .textFieldStyle(.roundedBorder)
+                DisclosureGroup("Remote Server Fallback (Only if Ember.app isn't installed locally)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Ember Server URL", text: Binding(
+                            get: { model.preferences.emberDelegation.serverURL },
+                            set: { model.setEmberServerURL($0) }
+                        ), prompt: Text(EmberDelegationConfiguration.placeholderServerURL))
+                        .textFieldStyle(.roundedBorder)
 
-                HStack(spacing: 8) {
-                    TextField("Company ID", text: Binding(
-                        get: { model.preferences.emberDelegation.companyID },
-                        set: { model.setEmberCompanyID($0) }
-                    ), prompt: Text("Company ID"))
-                    .textFieldStyle(.roundedBorder)
+                        HStack(spacing: 8) {
+                            TextField("Company ID", text: Binding(
+                                get: { model.preferences.emberDelegation.companyID },
+                                set: { model.setEmberCompanyID($0) }
+                            ), prompt: Text("Company ID"))
+                            .textFieldStyle(.roundedBorder)
 
-                    TextField("Ember Agent ID", text: Binding(
-                        get: { model.preferences.emberDelegation.agentID },
-                        set: { model.setEmberAgentID($0) }
-                    ), prompt: Text("Agent ID"))
-                    .textFieldStyle(.roundedBorder)
-                }
-
-                SecureField("Ember API / Session Token (saved in Keychain)", text: Binding(
-                    get: { model.emberAPIToken },
-                    set: { model.setEmberAPIToken($0) }
-                ))
-                .textFieldStyle(.roundedBorder)
-
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await model.testEmberConnection() }
-                    } label: {
-                        if model.isTestingEmberConnection {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("Test Ember Connection", systemImage: "network")
+                            TextField("Ember Agent ID", text: Binding(
+                                get: { model.preferences.emberDelegation.agentID },
+                                set: { model.setEmberAgentID($0) }
+                            ), prompt: Text("Agent ID"))
+                            .textFieldStyle(.roundedBorder)
                         }
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.bordered)
-                    .disabled(model.isTestingEmberConnection || !model.isEmberBackendReady)
 
-                    if let status = model.emberConnectionStatus {
-                        Text(status)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                }
+                        SecureField("Ember API / Session Token (saved in Keychain)", text: Binding(
+                            get: { model.emberAPIToken },
+                            set: { model.setEmberAPIToken($0) }
+                        ))
+                        .textFieldStyle(.roundedBorder)
 
-                if model.emberInfernoEnvironment.isInfernoAvailable {
-                    Divider().opacity(0.35)
-
-                    HStack(spacing: 8) {
-                        Text("Inferno Agent (\u{201C}ask inferno …\u{201D})")
-                            .font(.callout)
-                        Spacer()
-                        Picker("Inferno Agent", selection: Binding(
-                            get: { model.preferences.emberDelegation.trimmedInfernoAgentID },
-                            set: { model.setInfernoDefaultAgentID($0) }
-                        )) {
-                            let agentIDs = model.infernoInstalledAgents.isEmpty
-                                ? ["claude", "codex", "antigravity", "copilot", "kimi"]
-                                : model.infernoInstalledAgents.map(\.id)
-                            ForEach(agentIDs, id: \.self) { id in
-                                let label = model.infernoInstalledAgents.first(where: { $0.id == id })?.name ?? id.capitalized
-                                Text(label).tag(id)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 200)
-                    }
-                }
-            }
-        }
-
-        Section("API configurations") {
-            HStack {
-                Text("Providers that authenticate with an API key.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                if !addableTextLLMProviders.isEmpty {
-                    Menu {
-                        ForEach(addableTextLLMProviders) { provider in
+                        HStack(spacing: 8) {
                             Button {
-                                model.addTextLLMProvider(provider)
+                                Task { await model.testEmberConnection() }
                             } label: {
-                                Label(addProviderLabel(for: provider), systemImage: provider.systemImage)
+                                if model.isTestingEmberConnection {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label("Test Ember Connection", systemImage: "network")
+                                }
+                            }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                            .disabled(model.isTestingEmberConnection || !model.isEmberBackendReady)
+
+                            if let status = model.emberConnectionStatus {
+                                Text(status)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
                             }
                         }
-                    } label: {
-                        Label("Add Provider", systemImage: "plus.circle")
                     }
+                    .padding(.top, 8)
                 }
             }
-
-            let apiProviders = visibleTextLLMProviders.filter {
-                model.preferences.textLLMConfiguration(for: $0).authMode == .apiKey
-            }
-            if apiProviders.isEmpty {
-                Text("No API-key providers yet. Use Add Provider to add one.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(apiProviders) { provider in
-                        textLLMProviderCard(provider)
-                    }
-                }
-            }
-
-            Text(model.lastTestResult)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-        }
-
-        Section("OAuth configurations") {
-            Text("Providers that sign in with OAuth (e.g. Claude Pro/Max, Codex). Add a provider above, then set its Auth Mode to OAuth.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            let oauthProviders = visibleTextLLMProviders.filter {
-                model.preferences.textLLMConfiguration(for: $0).authMode == .oauth
-            }
-            if oauthProviders.isEmpty {
-                Text("No OAuth providers configured.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(oauthProviders) { provider in
-                        textLLMProviderCard(provider)
-                    }
-                }
-            }
-        }
-
-        Section("Agent configurations") {
-            HStack(alignment: .center, spacing: 8) {
-                Text("Detected automatically on launch from your system PATH and added to Voice Patterns so you can say \u{201C}ask <agent> …\u{201D} or select one below.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Spacer(minLength: 8)
-
-                Button {
-                    Task { await model.discoverSystemAgents() }
-                } label: {
-                    if model.isScanningAgents {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("Rescan", systemImage: "arrow.clockwise")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.isScanningAgents)
-            }
-
-            if model.isScanningAgents && model.discoveredAgents.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Scanning system for installed AI agents…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if model.discoveredAgents.isEmpty {
-                Text("No local AI agent CLIs detected on PATH yet. Install a CLI like Claude, Gemini, Codex, or Antigravity and click Rescan.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(model.discoveredAgents) { agent in
-                    let isDefaultAI = model.preferences.defaultAIRoute == .agent(agentID: agent.id)
-                    let displayPath = agent.resolvedPath.replacingOccurrences(
-                        of: NSHomeDirectory(),
-                        with: "~"
-                    )
-                    HStack(alignment: .center, spacing: 10) {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 7, height: 7)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(agent.displayName)
-                                    .font(.body.weight(.medium))
-                                Text("ask \(agent.primaryKeyword)")
-                                    .font(.caption2.monospaced())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                            }
-                            Text(displayPath)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-
-                        Spacer()
-
-                        if isDefaultAI {
-                            Label("Default AI", systemImage: "checkmark.circle.fill")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.green)
-                        } else {
-                            Button("Set as Default AI") {
-                                model.selectAgentForDefaultAsk(agent)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-                }
-            }
-
-            ForEach(model.preferences.customAgents) { agent in
-                let isDefaultAI = model.preferences.defaultAIRoute == .agent(agentID: agent.id)
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(agent.displayName)
-                        Text("say \u{201C}ask \(agent.keyword)\u{201D} · \(agent.binaryPath)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if isDefaultAI {
-                        Label("Default AI", systemImage: "checkmark.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.green)
-                    } else {
-                        Button("Set as Default AI") {
-                            model.setDefaultAIRoute(.agent(agentID: agent.id))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    Button("Remove") { model.removeCustomAgent(id: agent.id) }
-                        .controlSize(.small)
-                }
-            }
-
-            DisclosureGroup("Add a custom agent") {
-                AddCustomAgentForm { model.addCustomAgent($0) }
+            .task {
+                await model.refreshEmberInfernoEnvironment()
             }
         }
 
@@ -2032,38 +3014,7 @@ struct SettingsView: View {
             } label: {
                 Label("Add keyword", systemImage: "plus.circle")
             }
-        }
-
-        Section("Command Mode (Built-in Native Computer-Use)") {
-            Text("Say \u{201C}go into command mode\u{201D} (or click below / open the Option+Shift Hot Menu) to control macOS natively in-process using Accessibility + CGEvent. Say \u{201C}exit command mode\u{201D} to return to normal dictation.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            HStack {
-                Button {
-                    model.onToggleCommandMode?()
-                } label: {
-                    Label(
-                        model.isCommandModeActive ? "Exit Command Mode" : "Start Command Mode",
-                        systemImage: model.isCommandModeActive ? "xmark.circle.fill" : "command.square.fill"
-                    )
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                if model.isCommandModeActive {
-                    OmniStatusPill(title: "Active", tint: .green, systemImage: "waveform", theme: model.activeTheme)
-                }
-            }
-
-            Picker("Window Corner", selection: Binding(
-                get: { model.preferences.commandModeCorner },
-                set: { model.setCommandModeCorner($0) }
-            )) {
-                ForEach(CommandModeCorner.allCases, id: \.self) { corner in
-                    Text(corner.displayName).tag(corner)
-                }
-            }
+            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
         }
 
         Section("Smart Dictation & Voice Snippets") {
@@ -2092,8 +3043,7 @@ struct SettingsView: View {
                     }
                     Spacer()
                     Button("Remove") { model.removeVoiceSnippet(id: snippet.id) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
                 }
             }
 
@@ -2109,11 +3059,242 @@ struct SettingsView: View {
                 Button("Open Raycast Folder") {
                     openProjectResource("integrations/raycast")
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                 Button("Open Integration Notes") {
                     openProjectResource("docs/INTEGRATIONS.md")
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
             }
+        }
+    }
+
+    @ViewBuilder
+    private func perTaskRoutePicker(
+        label: String,
+        route: UnifiedAIRoute?,
+        onChange: @escaping (UnifiedAIRoute?) -> Void
+    ) -> some View {
+        let registry = AgentRegistry(custom: model.preferences.customAgents)
+        HStack {
+            Text(label)
+                .font(.caption.weight(.medium))
+            Spacer()
+            Picker(label, selection: Binding<String>(
+                get: { route?.pickerID ?? "inherit" },
+                set: { selected in
+                    if selected == "inherit" {
+                        onChange(nil)
+                    } else {
+                        onChange(UnifiedAIRoute(pickerID: selected))
+                    }
+                }
+            )) {
+                Text("Use Default (\(model.resolvedUnifiedAILabel))").tag("inherit")
+                Text("Local MLX (On-Device)").tag("local_mlx")
+                ForEach(registry.all, id: \.id) { agent in
+                    Text("Agent: \(agent.displayName)").tag("agent:\(agent.id)")
+                }
+                ForEach(visibleTextLLMProviders) { provider in
+                    Text("API/OAuth: \(model.preferences.textLLMConfiguration(for: provider).displayName)").tag("llm:\(provider.rawValue)")
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 260)
+        }
+    }
+
+    @ViewBuilder
+    private var apiAndOAuthConfigurationsSections: some View {
+        Section("API Configurations") {
+            apiConfigurationsBody
+        }
+        Section("OAuth Configurations") {
+            oauthConfigurationsBody
+        }
+    }
+
+    @ViewBuilder
+    private var apiConfigurationsBody: some View {
+        HStack {
+            Text("Cloud or local OpenAI/Anthropic endpoints authenticated with an API key.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            if !addableTextLLMProviders.isEmpty {
+                Menu {
+                    ForEach(addableTextLLMProviders) { provider in
+                        Button {
+                            model.addTextLLMProvider(provider)
+                        } label: {
+                            Label(addProviderLabel(for: provider), systemImage: provider.systemImage)
+                        }
+                    }
+                } label: {
+                    Label("Add Provider", systemImage: "plus.circle")
+                }
+            }
+        }
+
+        let apiProviders = visibleTextLLMProviders.filter {
+            model.preferences.textLLMConfiguration(for: $0).authMode == .apiKey
+        }
+        if apiProviders.isEmpty {
+            Text("No API-key providers yet. Use Add Provider to add one.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(spacing: 10) {
+                ForEach(apiProviders) { provider in
+                    textLLMProviderCard(provider)
+                }
+            }
+        }
+
+        if !model.apiProviderTestResult.isEmpty {
+            Text(model.apiProviderTestResult)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
+    private var oauthConfigurationsBody: some View {
+        Text("Providers that sign in with OAuth (e.g. Claude Pro/Max, Codex, GitHub Copilot). Add a provider above, then set its Auth Mode to OAuth.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        let oauthProviders = visibleTextLLMProviders.filter {
+            model.preferences.textLLMConfiguration(for: $0).authMode == .oauth
+        }
+        if oauthProviders.isEmpty {
+            Text("No OAuth providers configured.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(spacing: 10) {
+                ForEach(oauthProviders) { provider in
+                    textLLMProviderCard(provider)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var agentConfigurationsSection: some View {
+        Section("Agent Configurations") {
+            agentConfigurationsBody
+        }
+    }
+
+    @ViewBuilder
+    private var agentConfigurationsBody: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text("Detected automatically on launch from your system PATH and added to Voice Patterns so you can say \u{201C}ask <agent> …\u{201D} or select one below.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer(minLength: 8)
+
+            Button {
+                Task { await model.discoverSystemAgents() }
+            } label: {
+                if model.isScanningAgents {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("Rescan", systemImage: "arrow.clockwise")
+                }
+            }
+            .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+            .disabled(model.isScanningAgents)
+        }
+
+        if model.isScanningAgents && model.discoveredAgents.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Scanning system for installed AI agents…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if model.discoveredAgents.isEmpty {
+            Text("No local AI agent CLIs detected on PATH yet. Install a CLI like Claude, Gemini, Codex, or Antigravity and click Rescan.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            ForEach(model.discoveredAgents) { agent in
+                let isDefaultAI = model.preferences.defaultAIRoute == .agent(agentID: agent.id)
+                let displayPath = agent.resolvedPath.replacingOccurrences(
+                    of: NSHomeDirectory(),
+                    with: "~"
+                )
+                HStack(alignment: .center, spacing: 10) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 7, height: 7)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(agent.displayName)
+                                .font(.body.weight(.medium))
+                            Text("ask \(agent.primaryKeyword)")
+                                .font(.caption2.monospaced())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                        Text(displayPath)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer()
+
+                    if isDefaultAI {
+                        Label("Default AI", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Button("Set as Default AI") {
+                            model.selectAgentForDefaultAsk(agent)
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    }
+                }
+            }
+        }
+
+        ForEach(model.preferences.customAgents) { agent in
+            let isDefaultAI = model.preferences.defaultAIRoute == .agent(agentID: agent.id)
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(agent.displayName)
+                    Text("say \u{201C}ask \(agent.keyword)\u{201D} · \(agent.binaryPath)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if isDefaultAI {
+                    Label("Default AI", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                } else {
+                    Button("Set as Default AI") {
+                        model.setDefaultAIRoute(.agent(agentID: agent.id))
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                }
+                Button("Remove") { model.removeCustomAgent(id: agent.id) }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+            }
+        }
+
+        DisclosureGroup("Add a custom agent") {
+            AddCustomAgentForm { model.addCustomAgent($0) }
         }
     }
 
@@ -2263,7 +3444,7 @@ struct SettingsView: View {
                         Text("API Key")
                             .foregroundStyle(.secondary)
 
-                        SecureField("Stored locally in OmniSpeak preferences", text: textLLMAPIKeyBinding(provider))
+                        SecureField("Stored locally in OmniCadence preferences", text: textLLMAPIKeyBinding(provider))
                             .textFieldStyle(.roundedBorder)
                     }
                 }
@@ -2278,7 +3459,7 @@ struct SettingsView: View {
             if provider == .githubCopilot {
                 DisclosureGroup("Advanced OAuth App") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Device Sync uses OmniSpeak's built-in GitHub Copilot device client. Override this only for development or a registered OmniSpeak OAuth app.")
+                        Text("Device Sync uses OmniCadence's built-in GitHub Copilot device client. Override this only for development or a registered OmniCadence OAuth app.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -2416,12 +3597,23 @@ struct SettingsView: View {
     private var dictionarySection: some View {
         overviewCard("Personal Dictionary", systemImage: "book.closed") {
             VStack(alignment: .leading, spacing: 10) {
-                TextEditor(text: dictionaryTermsBinding)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 130)
-                    .padding(6)
-                    .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
-                Text("Add names, products, acronyms, and terms OmniSpeak should preserve. Use one term per line.")
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: dictionaryTermsBinding)
+                        .font(.system(.body, design: .monospaced))
+                        .frame(minHeight: 130)
+                        .padding(6)
+                        .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
+
+                    if model.preferences.dictionaryTerms.isEmpty {
+                        Text("Type custom terms here (one per line)…")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 12)
+                            .allowsHitTesting(false)
+                    }
+                }
+                Text("Add names, products, acronyms, and terms OmniCadence should preserve. Use one term per line.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -2429,29 +3621,38 @@ struct SettingsView: View {
 
                 let learned = model.preferences.dictionaryEntries.filter { $0.source == .learned }
                 if learned.isEmpty {
-                    Text("Learned words appear here after OmniSpeak picks up a correction (say a word, fix it, and it remembers). Undo within 5s, or remove one here anytime. ⌃⌥T teaches one manually.")
+                    Text("Learned words appear here after OmniCadence picks up a correction (say a word, fix it, and it remembers). Undo within 5s, or remove one here anytime. ⌃⌥T teaches one manually.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(learned) { entry in
-                        HStack(alignment: .top) {
-                            VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .center, spacing: 8) {
+                            HStack(spacing: 6) {
                                 Text(entry.canonical)
+                                    .font(.callout.weight(.medium))
                                 if !entry.aliases.isEmpty {
-                                    Text("heard as: \(entry.aliases.joined(separator: ", "))")
+                                    Text("= heard as: \(entry.aliases.joined(separator: ", "))")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
                             }
-                            Spacer()
+                            Spacer(minLength: 8)
                             Toggle("", isOn: learnedEnabledBinding(entry)).labelsHidden()
                             Button(role: .destructive) {
                                 model.removeDictionaryEntry(id: entry.id)
                             } label: {
                                 Image(systemName: "trash")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.red.opacity(0.88))
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(.plain)
+                            .help("Remove “\(entry.canonical)” from learned dictionary")
                         }
+                        .padding(.vertical, 1)
                     }
                 }
             }
@@ -2478,9 +3679,26 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var quickReferenceSection: some View {
-        Section("Help") {
-            OmniVoiceHelpGuide(theme: model.activeTheme) { capability in
-                selectedCapability = capability
+        Section {
+            OmniVoiceHelpGuide(
+                theme: model.activeTheme,
+                onSelect: { capability in
+                    selectedCapability = capability
+                }
+            )
+        } header: {
+            HStack {
+                Text("Help & Guides")
+                Spacer()
+                Button {
+                    navigateToTourStep(.dictationStylesAndRules)
+                } label: {
+                    Label("Take a Tour", systemImage: "map.fill")
+                }
+                .buttonStyle(OmniProminentButtonStyle(
+                    tint: Color(themeColor: activePalette.accentGraphic),
+                    size: .small
+                ))
             }
         }
     }
@@ -2494,19 +3712,20 @@ struct SettingsView: View {
                         await model.runCleanupTest()
                     }
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                 Button("Run Translation Test") {
                     Task {
                         await model.runTranslationTest()
                     }
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
 
                 Button("Show Caption") {
                     showTestCaption()
                 }
+                .buttonStyle(OmniSecondaryButtonStyle(size: .small))
             }
-            .controlSize(.small)
-            .buttonStyle(.bordered)
 
             Text(model.lastTestResult)
                 .font(.callout)
@@ -2571,66 +3790,10 @@ struct SettingsView: View {
         )
     }
 
-    private var themeIDBinding: Binding<OmniVoiceThemeID> {
-        Binding(
-            get: { model.preferences.themeID },
-            set: { model.setThemeID($0) }
-        )
-    }
-
-    private var appearanceModeBinding: Binding<AppAppearanceMode> {
-        Binding(
-            get: { model.preferences.appearanceMode },
-            set: { model.setAppearanceMode($0) }
-        )
-    }
-
-    private var waveformModeBinding: Binding<WaveformMode> {
-        Binding(
-            get: { model.preferences.waveformMode },
-            set: { model.setWaveformMode($0) }
-        )
-    }
-
-    private var engineFrameSideBinding: Binding<EngineFrameSide> {
-        Binding(
-            get: { model.preferences.engineFrameSide },
-            set: { model.setEngineFrameSide($0) }
-        )
-    }
-
-    private var recordingSoundCuesEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { model.preferences.recordingSoundCuesEnabled },
-            set: { model.setRecordingSoundCuesEnabled($0) }
-        )
-    }
-
     private var muteBackgroundAudioWhileDictatingBinding: Binding<Bool> {
         Binding(
             get: { model.preferences.muteBackgroundAudioWhileDictating },
             set: { model.setMuteBackgroundAudioWhileDictating($0) }
-        )
-    }
-
-    private var recordingCueTimingBinding: Binding<RecordingCueTiming> {
-        Binding(
-            get: { model.preferences.recordingCueTiming },
-            set: { model.setRecordingCueTiming($0) }
-        )
-    }
-
-    private var recordingCueSetBinding: Binding<RecordingCueSet> {
-        Binding(
-            get: { model.preferences.recordingCueSet },
-            set: { model.setRecordingCueSet($0) }
-        )
-    }
-
-    private var recordingCueVolumeBinding: Binding<Double> {
-        Binding(
-            get: { model.preferences.recordingCueVolume },
-            set: { model.setRecordingCueVolume($0) }
         )
     }
 
@@ -2646,6 +3809,437 @@ struct SettingsView: View {
             get: { model.preferences.transcriptCacheMouseEnabled },
             set: { model.setTranscriptCacheMouseEnabled($0) }
         )
+    }
+
+    @ViewBuilder
+    private var nextGenVoiceIntelligenceSection: some View {
+        let nextGen = model.preferences.nextGenVoice
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("Next-Gen Voice Intelligence", systemImage: "wand.and.stars")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                OmniStatusPill(
+                    title: "Local-First",
+                    tint: Color(themeColor: model.activeTheme.accentColor),
+                    systemImage: "lock.shield.fill",
+                    theme: model.activeTheme
+                )
+            }
+
+            // #1 Zero-Latency Instant Paste + Silent Upgrade
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Instant Paste + Silent AI Upgrade", isOn: Binding(
+                    get: { nextGen.instantPasteSilentUpgradeEnabled },
+                    set: { model.setInstantPasteSilentUpgradeEnabled($0) }
+                ))
+                .font(.callout)
+                Text("In Professional, Concise, and Expanded styles, inserts the <15 ms local polish immediately and silently upgrades in place if AI finishes before you type.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            // LFM3-Audio-2B Smart Complexity Router
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Toggle("LFM3 Smart Complexity Router (Local + Frontier)", isOn: Binding(
+                        get: { nextGen.omniSmartRouterEnabled },
+                        set: { model.setOmniSmartRouterEnabled($0) }
+                    ))
+                    .font(.callout)
+                    Spacer()
+                    Button("Live Data Path") {
+                        model.onOpenDataPath?()
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    if model.isLfm3AudioInstalled {
+                        Button("Unload LFM3 RAM") {
+                            Task { await model.unloadLfm3AudioFromRAM() }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    }
+                }
+                Toggle("Speak simple LFM3 replies aloud (24 kHz)", isOn: Binding(
+                    get: { nextGen.omniSpeakSimpleRepliesEnabled },
+                    set: { model.setOmniSpeakSimpleRepliesEnabled($0) }
+                ))
+                .font(.caption)
+                .padding(.leading, 18)
+                .disabled(!nextGen.omniSmartRouterEnabled)
+                Text("Answers simple spoken/visual \"Ask AI\" queries directly on-device with LFM3 (and speaks replies via 24 kHz neural TTS), while escalating complex reasoning or coding tasks to Claude/Codex with recalled memories.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text("Long-Term Memories (SQLite FTS5): \(model.omniMemories.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh") {
+                        Task { await model.refreshOmniMemories() }
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    if !model.omniMemories.isEmpty {
+                        Button("Clear Memories") {
+                            Task { await model.clearOmniMemories() }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    }
+                }
+                .padding(.top, 2)
+                if !model.omniMemories.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(model.omniMemories.prefix(4)) { mem in
+                            HStack(spacing: 6) {
+                                Text("[\(mem.category)]")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Text(mem.content)
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button {
+                                    Task { await model.deleteOmniMemory(id: mem.id) }
+                                } label: {
+                                    Image(systemName: "xmark.circle")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+            }
+
+            // #3 Prosody-Aware Punctuation
+            VStack(alignment: .leading, spacing: 2) {
+                Toggle("Prosody-aware punctuation (? / ! / …)", isOn: Binding(
+                    get: { nextGen.prosodyPunctuationEnabled },
+                    set: { model.setProsodyPunctuationEnabled($0) }
+                ))
+                .font(.callout)
+                Text("Analyzes acoustic pitch rise, emphasis, and trailing cadence directly from your 16 kHz mic buffer in <1 ms.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            // #4 Live Repo / Git-Aware Code Speak
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Live Repo / Git-Aware Code Speak", isOn: Binding(
+                    get: { nextGen.codeSpeakEnabled },
+                    set: { model.setCodeSpeakEnabled($0) }
+                ))
+                .font(.callout)
+                if nextGen.codeSpeakEnabled {
+                    Toggle("Wrap matched filenames & symbols in backticks", isOn: Binding(
+                        get: { nextGen.codeSpeakWrapBackticks },
+                        set: { model.setCodeSpeakWrapBackticks($0) }
+                    ))
+                    .font(.caption)
+                    .padding(.leading, 18)
+                }
+                Text("Inside IDEs and terminals, indexes active git files & symbols so spoken names format like `AppDelegate.swift` and `finishDictation`.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            // #2 15-Second Time Machine Retro-Capture Ring Buffer (Opt-In)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Toggle("15-Second Time Machine Retro-Capture", isOn: Binding(
+                        get: { nextGen.retroCaptureEnabled },
+                        set: { model.setRetroCaptureEnabled($0) }
+                    ))
+                    .font(.callout)
+                    Spacer()
+                    InlineHotkeyRecorderPill(
+                        binding: nextGen.retroCaptureHotkey,
+                        theme: model.activeTheme,
+                        allowClear: false
+                    ) { newBinding in
+                        if let newBinding {
+                            model.setRetroCaptureHotkey(newBinding)
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("Opt-in, RAM-only circular buffer (never written to disk; auto-pauses during calls). Press \(nextGen.retroCaptureHotkey.displayName) to transcribe what you just said.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if nextGen.retroCaptureEnabled {
+                        Spacer(minLength: 4)
+                        Button("Capture Now") {
+                            model.onTriggerRetroCapture?()
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
+                    }
+                }
+            }
+            .padding(10)
+            .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+
+            // #5 Local-Only Speaker Voiceprint Memory (Opt-In)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Toggle("Local Speaker Voiceprint Memory", isOn: Binding(
+                        get: { nextGen.speakerVoiceprintsEnabled },
+                        set: { model.setSpeakerVoiceprintsEnabled($0) }
+                    ))
+                    .font(.callout)
+                    Spacer()
+                    OmniStatusPill(
+                        title: "\(model.enrolledSpeakerVoiceprints.count) Saved",
+                        tint: nextGen.speakerVoiceprintsEnabled ? .green : .secondary,
+                        systemImage: "person.wave.2.fill",
+                        theme: model.activeTheme
+                    )
+                }
+                Text("Strictly opt-in & local-only (0600 file, never uploaded). Renaming a speaker in a call enrolls their voiceprint to auto-label future calls.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if !model.enrolledSpeakerVoiceprints.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(model.enrolledSpeakerVoiceprints) { profile in
+                            HStack(spacing: 8) {
+                                Image(systemName: "person.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                Text(profile.displayName)
+                                    .font(.caption.weight(.medium))
+                                Text("(\(profile.sampleCount) sample\(profile.sampleCount == 1 ? "" : "s"))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    model.deleteSpeakerVoiceprint(id: profile.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                            }
+                        }
+                        HStack {
+                            Spacer()
+                            Button("Delete All Voiceprints", role: .destructive) {
+                                model.deleteAllSpeakerVoiceprints()
+                            }
+                            .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(10)
+            .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+
+            // Target-Locked Dictation Mode (Pin Voice-to-Text to a Specific Text Box Until Enter)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Label("Target-Locked Dictation (Until Enter)", systemImage: "lock.rectangle.on.rectangle")
+                        .font(.callout.weight(.medium))
+                    Spacer()
+                    if model.isTargetLocked {
+                        OmniStatusPill(
+                            title: "Locked: \(model.lockedTargetAppName ?? "Field")",
+                            tint: .green,
+                            systemImage: "lock.fill",
+                            pulsing: true,
+                            theme: model.activeTheme
+                        )
+                    }
+                    InlineHotkeyRecorderPill(
+                        binding: nextGen.targetLockHotkey,
+                        theme: model.activeTheme,
+                        allowClear: false
+                    ) { newBinding in
+                        if let newBinding {
+                            model.setTargetLockHotkey(newBinding)
+                        }
+                    }
+                }
+                Text("Click any text box and press \(nextGen.targetLockHotkey.displayName) (or a configured mouse button in Personalize → Mouse Controls) to pin voice-to-text onto that box until you press Enter or Esc.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+
+            // #6 Chained Voice Action Macros ("Pipeline Snippets") + Resizable Visual Flow Studio
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Toggle("Chained Voice Action Macros", isOn: Binding(
+                        get: { nextGen.voiceActionMacrosEnabled },
+                        set: { model.setVoiceActionMacrosEnabled($0) }
+                    ))
+                    .font(.callout)
+                    Spacer()
+                    Button {
+                        VoiceFlowStudioWindowController.shared.show(
+                            model: model,
+                            initialMacroID: nextGen.voiceActionMacros.first?.id
+                        )
+                    } label: {
+                        Label("Flow Studio…", systemImage: "point.3.connected.trianglepath.dotted")
+                    }
+                    .buttonStyle(OmniProminentButtonStyle(
+                        tint: Color(themeColor: activePalette.accentGraphic),
+                        size: .mini
+                    ))
+                }
+                Text("Spoken multi-step workflows that chain meeting summaries, active window context, AI, Notes, and Ember. Build or wire custom flows visually in Flow Studio, or bind a manual keyboard hotkey to any flow.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if nextGen.voiceActionMacrosEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(nextGen.voiceActionMacros) { macro in
+                            HStack(spacing: 8) {
+                                Toggle(isOn: Binding(
+                                    get: { macro.enabled },
+                                    set: { model.setVoiceActionMacroEnabled(id: macro.id, enabled: $0) }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(macro.name)
+                                            .font(.caption.weight(.medium))
+                                        Text("Say “\(macro.triggers.first ?? macro.name)” · \(macro.steps.count) step\(macro.steps.count == 1 ? "" : "s")")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+
+                                Spacer()
+
+                                InlineHotkeyRecorderPill(
+                                    binding: macro.hotkey,
+                                    theme: model.activeTheme,
+                                    allowClear: true
+                                ) { newBinding in
+                                    model.setVoiceActionMacroHotkey(id: macro.id, binding: newBinding)
+                                }
+
+                                Button("Edit Flow") {
+                                    VoiceFlowStudioWindowController.shared.show(
+                                        model: model,
+                                        initialMacroID: macro.id
+                                    )
+                                }
+                                .buttonStyle(OmniSecondaryButtonStyle(size: .mini))
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+
+            // #7 Continuous Hands-Free Ember Walkie-Talkie Mode
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Ember Walkie-Talkie Mode", systemImage: "flame.fill")
+                            .font(.callout.weight(.medium))
+                        Text("Say “walkie talkie with ember” for hands-free back-and-forth voice chat with local Ember. Say “goodbye ember” to end.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    InlineHotkeyRecorderPill(
+                        binding: nextGen.walkieTalkieHotkey,
+                        theme: model.activeTheme,
+                        allowClear: true
+                    ) { newBinding in
+                        model.setWalkieTalkieHotkey(newBinding)
+                    }
+                    Button(model.isEmberWalkieTalkieActive ? "End Loop" : "Start Loop") {
+                        model.onToggleEmberWalkieTalkie?()
+                    }
+                    .buttonStyle(OmniProminentButtonStyle(
+                        tint: model.isEmberWalkieTalkieActive ? .red : .orange,
+                        size: .small
+                    ))
+                }
+
+                Toggle("Speak Ember's replies aloud automatically", isOn: Binding(
+                    get: { nextGen.emberWalkieTalkieAutoSpeakEnabled },
+                    set: { model.setEmberWalkieTalkieAutoSpeakEnabled($0) }
+                ))
+                .font(.caption)
+            }
+            .padding(10)
+            .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+
+            // Guided Mic & Voice Profiler
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Mic & Voice Profiler", systemImage: "waveform.and.mic")
+                            .font(.callout.weight(.medium))
+                        Text("Guided 15-second calibration that measures room noise, SNR, pitch baseline, and question cadence per microphone.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(model.activeMicVoiceProfile == nil ? "Calibrate Mic…" : "Re-Calibrate…") {
+                        showMicProfilerSheet = true
+                    }
+                    .buttonStyle(OmniProminentButtonStyle(
+                        tint: Color(themeColor: activePalette.accentGraphic),
+                        size: .small
+                    ))
+                }
+
+                if let activeProfile = model.activeMicVoiceProfile {
+                    HStack(spacing: 8) {
+                        OmniStatusPill(
+                            title: activeProfile.grade.displayName,
+                            tint: activeProfile.grade == .studio || activeProfile.grade == .good ? .green : .orange,
+                            systemImage: "checkmark.seal.fill",
+                            theme: model.activeTheme
+                        )
+                        Text("\(activeProfile.microphoneName) · \(Int(activeProfile.snrDecibels.rounded())) dB SNR · \(Int(activeProfile.baselineF0Hz.rounded())) Hz")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if !nextGen.micVoiceProfiles.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(nextGen.micVoiceProfiles) { profile in
+                            HStack(spacing: 8) {
+                                Image(systemName: "mic.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(profile.microphoneName)
+                                    .font(.caption.weight(.medium))
+                                Text("\(profile.grade.displayName) · \(Int(profile.snrDecibels.rounded())) dB")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    model.deleteMicVoiceProfile(id: profile.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .themeSurface(model.activeTheme, cornerRadius: 10, strong: false)
+            .sheet(isPresented: $showMicProfilerSheet) {
+                MicProfilerSheet(model: model)
+            }
+        }
     }
 
     private func hotMenuActionBinding(for direction: HotMenuDirection, slot: Int) -> Binding<HotMenuAction> {
@@ -2712,7 +4306,7 @@ struct SettingsView: View {
 
     private var translationProviderBinding: Binding<TranslationProviderKind> {
         Binding(
-            get: { model.preferences.translationProvider },
+            get: { model.preferences.translationProvider.normalizedForUserSelection },
             set: { model.setTranslationProvider($0) }
         )
     }
@@ -2755,38 +4349,11 @@ struct SettingsView: View {
         )
     }
 
-    private func textLLMEnabledBinding(_ provider: TextLLMProviderKind) -> Binding<Bool> {
-        Binding(
-            get: { model.preferences.textLLMConfiguration(for: provider).enabled },
-            set: { newValue in
-                updateTextLLMConfiguration(provider) { $0.enabled = newValue }
-            }
-        )
-    }
-
     private func textLLMCustomNameBinding(_ provider: TextLLMProviderKind) -> Binding<String> {
         Binding(
             get: { model.preferences.textLLMConfiguration(for: provider).customName },
             set: { newValue in
                 updateTextLLMConfiguration(provider) { $0.customName = newValue }
-            }
-        )
-    }
-
-    private func textLLMTransportBinding(_ provider: TextLLMProviderKind) -> Binding<TextLLMTransport> {
-        Binding(
-            get: { model.preferences.textLLMConfiguration(for: provider).transport },
-            set: { newValue in
-                updateTextLLMConfiguration(provider) { $0.transport = newValue }
-            }
-        )
-    }
-
-    private func textLLMAuthModeBinding(_ provider: TextLLMProviderKind) -> Binding<TextLLMAuthMode> {
-        Binding(
-            get: { model.preferences.textLLMConfiguration(for: provider).authMode },
-            set: { newValue in
-                updateTextLLMConfiguration(provider) { $0.authMode = newValue }
             }
         )
     }
@@ -2832,15 +4399,6 @@ struct SettingsView: View {
             get: { model.preferences.textLLMConfiguration(for: provider).oauthAccessToken },
             set: { newValue in
                 updateTextLLMConfiguration(provider) { $0.oauthAccessToken = newValue }
-            }
-        )
-    }
-
-    private func textLLMOAuthRefreshTokenBinding(_ provider: TextLLMProviderKind) -> Binding<String> {
-        Binding(
-            get: { model.preferences.textLLMConfiguration(for: provider).oauthRefreshToken },
-            set: { newValue in
-                updateTextLLMConfiguration(provider) { $0.oauthRefreshToken = newValue }
             }
         )
     }
@@ -3398,26 +4956,38 @@ private struct OmniVoiceHelpGuide: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 240), spacing: 10)], spacing: 10) {
                     HelpPhraseCard(
                         icon: "text.quote",
-                        phrase: "No wait, I mean...",
-                        detail: "Replaces the previous thought instead of appending the correction.",
+                        phrase: "No wait, Thursday at 3 PM.",
+                        detail: "Instantly replaces the mistaken clause instead of appending every word you spoke.",
+                        theme: theme
+                    )
+                    HelpPhraseCard(
+                        icon: "list.bullet",
+                        phrase: "Make bullet points. One, build. Two, ship.",
+                        detail: "Formats spoken numbered or bulleted lists automatically with zero LLM wait.",
                         theme: theme
                     )
                     HelpPhraseCard(
                         icon: "globe",
-                        phrase: "Translation on. Translate to Spanish.",
-                        detail: "Turns live translation on and shows the active target above captions.",
+                        phrase: "In Spanish, see you at five.",
+                        detail: "Translates a single utterance inline without toggling global Live Translation.",
                         theme: theme
                     )
                     HelpPhraseCard(
                         icon: "sparkle.magnifyingglass",
-                        phrase: "Ask Claude, write a quick reply...",
-                        detail: "Sends the spoken request to the configured AI provider and inserts the answer.",
+                        phrase: "Ask Claude, summarize my clipboard.",
+                        detail: "Routes spoken prompts directly to any installed CLI agent, API, or Local MLX.",
                         theme: theme
                     )
                     HelpPhraseCard(
-                        icon: "person.2.wave.2",
-                        phrase: "Start conversation mode.",
-                        detail: "Records speaker turns, keeps a transcript, and lets Ask AI answer questions about it.",
+                        icon: "command.square",
+                        phrase: "Go into command mode.",
+                        detail: "Controls macOS windows, clicks, and apps hands-free with native Accessibility.",
+                        theme: theme
+                    )
+                    HelpPhraseCard(
+                        icon: "point.3.connected.trianglepath.dotted",
+                        phrase: "File a bug / Quick note this.",
+                        detail: "Runs multi-step Voice Action Macros built in Voice Flow Studio.",
                         theme: theme
                     )
                 }
@@ -3477,7 +5047,7 @@ private struct HelpHeroCard: View {
                 Text("Speak once. Use it anywhere.")
                     .font(.title3.weight(.bold))
 
-                Text("OmniSpeak listens locally, shows captions while you talk, cleans the result, and puts the final text where your cursor already is.")
+                Text("OmniCadence listens on your Apple Neural Engine, shows live captions, polishes punctuation & grammar locally in <15 ms, and lands crisp text right at your cursor.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -3659,7 +5229,7 @@ private enum HelpWorkflow: String, CaseIterable, Identifiable {
         case .dictate:
             "Hold the dictation hotkey, talk naturally, release to insert polished text at the cursor."
         case .translate:
-            "Enable live translation, pick a target language, and OmniSpeak captions the translated result."
+            "Enable live translation, pick a target language, and OmniCadence captions the translated result."
         case .converse:
             "Record a meeting, split speaker turns when diarization is enabled, then ask questions about the transcript."
         case .write:
@@ -4236,58 +5806,58 @@ private enum CapabilityInfo: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .dictation:
-            "Dictation"
+            "Pure & Custom Styles"
         case .liveCaptions:
-            "Live Captions"
+            "Target-Lock & Live Captions"
         case .corrections:
-            "Corrections"
+            "Self-Corrections & Rules"
         case .quotes:
-            "Quotes"
+            "Quotes & Smart Lists"
         case .punctuation:
-            "Punctuation"
+            "Local Punctuation & Grammar"
         case .commandMode:
-            "Command Mode"
+            "Command Mode (Computer-Use)"
         case .literalMode:
-            "Literal Mode"
+            "Code Speak & Literal Mode"
         case .personalDictionary:
-            "Personal Dictionary"
+            "Personal Dictionary & Auto-Learn"
         case .modelControl:
-            "Model Control"
+            "Neural Engine & MLX Models"
         case .translation:
-            "Translation"
+            "Zero-Config Translation"
         case .aiHandoff:
-            "AI Handoff"
+            "Ask AI & Voice Flow Studio"
         case .conversationHistory:
-            "Conversation History"
+            "Calls, Voiceprints & Cache"
         }
     }
 
     var summary: String {
         switch self {
         case .dictation:
-            "Hold the hotkey, speak, release to insert cleaned text."
+            "Hold hotkey for zero-lag Pure dictation, or build Custom Styles in Dictation."
         case .liveCaptions:
-            "See streaming text while OmniSpeak listens."
+            "Stream live captions or pin voice-to-text to one text box until Enter (⌃⌥L)."
         case .corrections:
-            "Replace mistakes with no-wait, scratch-that, and correction phrasing."
+            "Spoken self-corrections plus 971 Harper, macOS, and profanity rules."
         case .quotes:
-            "Speak quote markers and get real quotation marks."
+            "Speak quote markers, numbered lists, or bullet points naturally."
         case .punctuation:
-            "Speak punctuation and paragraph controls naturally."
+            "Instant <15 ms punctuation, prosody (? / !), and customizable rules."
         case .commandMode:
-            "Open apps and run safe OmniSpeak actions by voice."
+            "Control macOS windows, clicks, and apps natively by voice."
         case .literalMode:
-            "Preserve exact words, paths, names, and code-like text."
+            "Git-aware Code Speak formats filenames & symbols like AppDelegate.swift."
         case .personalDictionary:
-            "Preserve product names, acronyms, and casing."
+            "Auto-learns your manual edits while ignoring URLs and preserving acronyms."
         case .modelControl:
-            "Install, update, and choose local speech models."
+            "Parakeet CoreML on Apple Neural Engine plus optional MLX cleanup models."
         case .translation:
-            "Configure source/target language and a local translation model."
+            "Translate via Apple Silicon MLX or your AI Engine, or inline (“in Spanish, …”)."
         case .aiHandoff:
-            "Route spoken prompts to Claude, Codex, OpenRouter, or OpenAI-compatible APIs."
+            "Ask installed CLI agents, route per-task AI, or build visual Voice Flows."
         case .conversationHistory:
-            "Review, copy, or insert recent transcripts."
+            "15s Time Machine retro-capture, Transcript Cache, and speaker voiceprints."
         }
     }
 
@@ -4355,33 +5925,33 @@ private enum CapabilityInfo: String, CaseIterable, Identifiable {
             ]
         case .literalMode:
             [
-                "Raw dictation slash users slash michael slash desktop.",
-                "Literal mode npm run build colon watch.",
+                "Pure dictation slash users slash michael slash desktop.",
+                "Code Speak inside IDEs formats AppDelegate.swift and finishDictation automatically.",
             ]
         case .personalDictionary:
             [
-                "Add OmniSpeak, MLX, Parakeet TDT, or client names one per line.",
-                "Dictionary terms are sent into cleanup so casing and names are preserved.",
+                "Add OmniCadence, MLX, Parakeet TDT, or client names one per line.",
+                "Manual edits you make right after dictation are learned automatically (⌃⌥T teaches one manually).",
             ]
         case .modelControl:
             [
-                "Use Models to download Parakeet TDT from Hugging Face.",
-                "Set a custom speech model folder when testing an external runtime.",
+                "Parakeet TDT CoreML runs directly on the Apple Neural Engine (~66 MB RAM, zero Python).",
+                "Click any ? icon in Models for a plain-English explanation of what each model does.",
             ]
         case .translation:
             [
-                "Source language: auto. Target language: es.",
-                "Choose a local translation model folder before enabling runtime translation.",
+                "Say “in Spanish, see you at five” for instant inline translation anytime.",
+                "Or enable Live Translation via Apple Silicon MLX Qwen3 or your configured AI Engine.",
             ]
         case .aiHandoff:
             [
-                "Ask Claude, write a quick reply to Jane.",
-                "Say: Have OpenRouter take a look at the current window and respond in Spanish.",
+                "Say “Ask Claude, summarize my clipboard” or “File a bug”.",
+                "Open Voice Flow Studio to drag nodes, wire custom flows, and bind hotkeys.",
             ]
         case .conversationHistory:
             [
-                "Open History, then copy a transcript.",
-                "Open History, then Insert a transcript at the current cursor.",
+                "Press ⌃⌥R for 15-Second Time Machine Retro-Capture or open the Transcript Cache drawer.",
+                "Rename a speaker in a call to enroll their local voiceprint automatically.",
             ]
         }
     }
@@ -4424,7 +5994,7 @@ private enum CapabilityInfo: String, CaseIterable, Identifiable {
         case .dictation:
             "Turns a held hotkey into a local speech-to-text session, cleans the result, and inserts the final text into the foreground app."
         case .liveCaptions:
-            "Shows a lightweight caption overlay while audio is being processed, so you can see that OmniSpeak is hearing you before final insertion."
+            "Shows a lightweight caption overlay while audio is being processed, so you can see that OmniCadence is hearing you before final insertion."
         case .corrections:
             "Detects self-correction phrases and rewrites the previous clause instead of blindly appending every word you spoke."
         case .quotes:
@@ -4461,7 +6031,7 @@ private enum CapabilityInfo: String, CaseIterable, Identifiable {
         case .punctuation:
             "The words that name punctuation are transformed into formatting, giving you readable prose without manual cleanup."
         case .commandMode:
-            "OmniSpeak performs the action, reports status, and avoids dumping the command words into the active text field."
+            "OmniCadence performs the action, reports status, and avoids dumping the command words into the active text field."
         case .literalMode:
             "Cleanup backs off and preserves spacing, symbols, casing, and command-shaped text as closely as possible."
         case .personalDictionary:

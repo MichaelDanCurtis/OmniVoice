@@ -32,6 +32,8 @@ final class EngineSupervisor {
     private var didAttemptStart = false
     var preferredBackendMode: EngineBackendMode = .auto
     var selectedASRProvider: ASRProviderKind = .parakeetTDTMLX
+    var voiceBridgeCredentials: (url: String, token: String)?
+    var onEngineBecameOnline: (() -> Void)?
     private(set) var activeBackendMode: EngineBackendMode = .pythonLegacy
 
     var isUsingRustBackend: Bool {
@@ -62,21 +64,24 @@ final class EngineSupervisor {
         case .pythonLegacy:
             return false
         case .auto:
-            return isRustBinaryAvailable && (!selectedASRProvider.isEngineBacked || !isPythonLauncherAvailable)
+            return isRustBinaryAvailable && (!selectedASRProvider.requiresPythonLegacyRuntime || !isPythonLauncherAvailable)
         }
     }
 
     func startIfNeeded(healthAttempts: Int = 120) async -> EngineStartResult {
         if await isHealthy() {
+            onEngineBecameOnline?()
             return .alreadyOnline
         }
 
         if process?.isRunning == true {
-            return await waitForHealth(attempts: healthAttempts)
+            let result = await waitForHealth(attempts: healthAttempts)
+            if case .started = result { onEngineBecameOnline?() }
+            return result
         }
 
         guard !didAttemptStart else {
-            return .unavailable("Engine is offline. Use the dashboard or relaunch OmniSpeak after checking the engine log.")
+            return .unavailable("Engine is offline. Use the dashboard or relaunch OmniCadence after checking the engine log.")
         }
         didAttemptStart = true
 
@@ -85,7 +90,9 @@ final class EngineSupervisor {
                 do {
                     try launchRustEngine(using: rustURL)
                     activeBackendMode = .rustNative
-                    return await waitForHealth(attempts: healthAttempts)
+                    let result = await waitForHealth(attempts: healthAttempts)
+                    if case .started = result { onEngineBecameOnline?() }
+                    return result
                 } catch {
                     return .failed("Rust engine launch failed: \(error.localizedDescription)")
                 }
@@ -161,13 +168,18 @@ final class EngineSupervisor {
 
         let logHandle = try FileHandle(forWritingTo: logURL)
         try logHandle.seekToEnd()
-        logHandle.write(Data("\n--- OmniSpeak \(engineLabel) launch \(Date()) ---\n".utf8))
+        logHandle.write(Data("\n--- OmniCadence \(engineLabel) launch \(Date()) ---\n".utf8))
 
         let engineToken = EngineAuthTokenStore.generateToken()
         EngineAuthTokenStore.shared.token = engineToken
+        publishDiscoveryManifest(supportURL: supportURL, token: engineToken, port: 8765)
 
         var environment = ProcessInfo.processInfo.environment
         environment[EngineAuthTokenStore.environmentKey] = engineToken
+        if let bridge = voiceBridgeCredentials {
+            environment["OMNIVOICE_SWIFT_BRIDGE_URL"] = bridge.url
+            environment["OMNIVOICE_SWIFT_BRIDGE_TOKEN"] = bridge.token
+        }
         environment["OMNIVOICE_APP_SUPPORT_DIR"] = supportURL.path
         environment["OMNIVOICE_MODEL_ROOT"] = modelRoot.path
         environment["OMNIVOICE_PARAKEET_MODEL_DIR"] = modelRoot.appending(path: "parakeet-tdt").path
@@ -200,6 +212,10 @@ final class EngineSupervisor {
         try launched.run()
 
         process = launched
+        if let supportURL = try? applicationSupportURL(),
+           let token = EngineAuthTokenStore.shared.token {
+            publishDiscoveryManifest(supportURL: supportURL, token: token, port: 8765, enginePID: launched.processIdentifier)
+        }
     }
 
     private func launchEngine(using launcherURL: URL) throws {
@@ -277,8 +293,8 @@ final class EngineSupervisor {
     private func isOmniVoiceEngineCommand(_ command: String) -> Bool {
         command.contains("omnivoice_engine.main:app")
             || command.contains("omnivoice-engine")
-            || command.contains("Application Support/OmniSpeak/engine-venv")
-            || command.contains("/OmniSpeak/engine/.venv/bin/uvicorn")
+            || command.contains("Application Support/OmniCadence/engine-venv")
+            || command.contains("/OmniCadence/engine/.venv/bin/uvicorn")
             || command.contains("scripts/run-engine.sh")
     }
 
@@ -341,8 +357,45 @@ final class EngineSupervisor {
             appropriateFor: nil,
             create: true
         )
-        let url = baseURL.appending(path: "OmniSpeak", directoryHint: .isDirectory)
+        let url = baseURL.appending(path: "OmniCadence", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    /// Writes `engine-token` and a standard `discovery.json` manifest (0600) so Ember and
+    /// other Omni ecosystem apps can auto-discover OmniCadence's local engine zero-config.
+    private func publishDiscoveryManifest(
+        supportURL: URL,
+        token: String,
+        port: Int,
+        enginePID: Int32? = nil
+    ) {
+        let tokenURL = supportURL.appending(path: "engine-token")
+        let manifestURL = supportURL.appending(path: "discovery.json")
+        let fm = FileManager.default
+        let attrs: [FileAttributeKey: Any] = [.posixPermissions: 0o600]
+
+        if let tokenData = token.data(using: .utf8) {
+            fm.createFile(atPath: tokenURL.path, contents: tokenData, attributes: attrs)
+        }
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var payload: [String: Any] = [
+            "schemaVersion": 1,
+            "service": "omnicadence-engine",
+            "engineUrl": "http://127.0.0.1:\(port)",
+            "tokenPath": tokenURL.path,
+            "tokenHeader": EngineAuthTokenStore.headerName,
+            "capabilities": ["asr", "tts", "cleanup", "scrawl"],
+            "appPid": Int(getpid()),
+            "updatedAt": formatter.string(from: Date()),
+        ]
+        if let enginePID {
+            payload["pid"] = Int(enginePID)
+        }
+        if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+            fm.createFile(atPath: manifestURL.path, contents: jsonData, attributes: attrs)
+        }
     }
 }

@@ -195,7 +195,7 @@ public enum WindowVocabularyExtractor {
     private static func classificationPriority(for token: String) -> Int? {
         let lower = token.lowercased()
 
-        // Tier 0: CamelCase / PascalCase words (NeroNook, OmniSpeak, FuegoDev, CoreMLPunctuationService, SwiftUI, macOS, iPhone)
+        // Tier 0: CamelCase / PascalCase words (NeroNook, OmniCadence, FuegoDev, CoreMLPunctuationService, SwiftUI, macOS, iPhone)
         if isCamelOrPascalCase(token) {
             return 0
         }

@@ -18,7 +18,7 @@ enum UnifiedAIError: LocalizedError {
     }
 }
 
-/// Single source of truth for AI routing and execution across OmniSpeak:
+/// Single source of truth for AI routing and execution across OmniCadence:
 /// Dictation Cleanup, Ask AI (voice + workspace), Conversation Chat & Insights,
 /// Meeting Co-Pilot, Editor AI, Translation, Voice Edit, Command Mode, and Service Mode.
 extension AppModel {

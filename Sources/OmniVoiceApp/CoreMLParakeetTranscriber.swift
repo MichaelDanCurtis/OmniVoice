@@ -5,12 +5,28 @@ import Foundation
 /// Native CoreML / Apple Neural Engine Parakeet TDT v3 transcriber powered by `FluidAudio`.
 /// Runs directly in-process on Apple Silicon ANE without requiring the Python engine.
 actor CoreMLParakeetTranscriber {
+    static let shared = CoreMLParakeetTranscriber()
+
     private var manager: AsrManager?
     private var loadingTask: Task<AsrManager, Error>?
     private let converter = AudioConverter(sampleRate: 16_000)
 
+    var isLoadedInMemory: Bool {
+        manager != nil
+    }
+
+    func unload() {
+        loadingTask?.cancel()
+        loadingTask = nil
+        manager = nil
+    }
+
     nonisolated var isModelCached: Bool {
         AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: .v3))
+    }
+
+    nonisolated static var cacheDirectoryPath: String {
+        AsrModels.defaultCacheDirectory(for: .v3).path
     }
 
     func prepareIfNeeded() async throws {

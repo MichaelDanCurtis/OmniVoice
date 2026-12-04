@@ -11,6 +11,7 @@ struct MenuBarControlsView: View {
     let openAskAI: () -> Void
     var openControlPanel: (() -> Void)? = nil
     var openHistory: (() -> Void)? = nil
+    var openDataPath: (() -> Void)? = nil
     var checkForUpdates: (() -> Void)? = nil
     var canCheckForUpdates: Bool = false
 
@@ -55,6 +56,58 @@ struct MenuBarControlsView: View {
                 )
             }
 
+            HStack(spacing: 8) {
+                Button {
+                    model.onToggleEmberWalkieTalkie?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "flame.fill")
+                            .foregroundStyle(model.isEmberWalkieTalkieActive ? .red : .orange)
+                        Text(model.isEmberWalkieTalkieActive ? "End Ember Loop" : "Ember Walkie")
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+
+                Button {
+                    model.onTriggerRetroCapture?()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock.arrow.circlepath")
+                        Text("Last 15s (\(model.preferences.nextGenVoice.retroCaptureHotkey.displayName))")
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(!model.preferences.nextGenVoice.retroCaptureEnabled)
+            }
+            .font(.caption)
+
+            if model.preferences.nextGenVoice.retroCaptureEnabled {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text("15s Retro-Capture is holding the mic open")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Release Mic") {
+                        model.setRetroCaptureEnabled(false)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .themeSurface(theme, cornerRadius: 7, strong: false)
+            }
+
             if !model.accessibilityTrusted {
                 accessibilityAlertBanner(theme: theme)
             }
@@ -74,7 +127,7 @@ struct MenuBarControlsView: View {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(accent)
-                    Text("OmniSpeak")
+                    Text("OmniCadence")
                         .font(.headline)
                         .fontDesign(theme.look.headerFontDesign)
                 }
@@ -197,7 +250,7 @@ struct MenuBarControlsView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Accessibility Required")
                         .font(.caption.weight(.semibold))
-                    Text("Allow Accessibility so OmniSpeak can insert text.")
+                    Text("Allow Accessibility so OmniCadence can insert text.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -218,7 +271,9 @@ struct MenuBarControlsView: View {
     private var footerActions: some View {
         VStack(spacing: 7) {
             HStack(spacing: 6) {
-                SettingsLink {
+                Button {
+                    openControlPanel?()
+                } label: {
                     Label("Settings", systemImage: "gearshape")
                         .frame(maxWidth: .infinity)
                 }
@@ -261,6 +316,12 @@ struct MenuBarControlsView: View {
                 Button("History") {
                     openHistory?()
                     Task { await model.refreshTranscripts(updateStatus: false) }
+                }
+                .buttonStyle(.link)
+                .font(.caption2)
+
+                Button("Data Path") {
+                    openDataPath?()
                 }
                 .buttonStyle(.link)
                 .font(.caption2)

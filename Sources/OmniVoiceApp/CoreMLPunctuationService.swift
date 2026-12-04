@@ -44,7 +44,7 @@ actor CoreMLPunctuationService {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return appSupport
-            .appendingPathComponent("OmniSpeak", isDirectory: true)
+            .appendingPathComponent("OmniCadence", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
             .appendingPathComponent("lark-punctuation-coreml-ane", isDirectory: true)
     }
@@ -172,7 +172,11 @@ actor CoreMLPunctuationService {
         }
         if loadedModel == nil {
             let config = MLModelConfiguration()
-            config.computeUnits = .all
+            // Run on Metal GPU + CPU rather than `.all` (ANE): on macOS 26 Apple Neural Engine,
+            // FP16 scaledDotProductAttention/layerNorm in XLM-RoBERTa FullStop overflows and
+            // predicts class 1 (".") on every token, while `.cpuAndGPU` produces exact logits
+            // matching FP32 CPU in ~12-20 ms.
+            config.computeUnits = .cpuAndGPU
             loadedModel = try MLModel(contentsOf: Self.compiledModelURL, configuration: config)
         }
     }
@@ -257,6 +261,16 @@ actor CoreMLPunctuationService {
             wordCursor = i
         }
 
+        // Sanity guardrail against degenerate neural predictions (e.g. period after every word):
+        // if >= 5 words are punctuated with terminal '.'/'?' on >= 65% of words, bail out so
+        // the caller falls back cleanly to deterministic StreamPunctuator.
+        if slices.count >= 5 {
+            let terminalCount = predictedLabels.filter { $0 == 1 || $0 == 3 }.count
+            if Double(terminalCount) / Double(slices.count) >= 0.65 {
+                return nil
+            }
+        }
+
         // Reconstruct output preserving every original spoken word verbatim
         var outputWords: [String] = []
         outputWords.reserveCapacity(slices.count)
@@ -276,23 +290,29 @@ actor CoreMLPunctuationService {
                 word.append(preserved)
                 if preserved == "!" { capitalizeNext = true }
             } else {
-                switch label {
-                case 1: // "."
-                    if !isLastWord || isFinal {
-                        word.append(".")
-                        capitalizeNext = true
+                let endsWithQuotedTerminal = (word.last == "\"" || word.last == "'")
+                    && word.dropLast().last.map({ ".!?".contains($0) }) == true
+                if endsWithQuotedTerminal {
+                    capitalizeNext = true
+                } else {
+                    switch label {
+                    case 1: // "."
+                        if !isLastWord || isFinal {
+                            word.append(".")
+                            capitalizeNext = true
+                        }
+                    case 2: // ","
+                        if !isLastWord {
+                            word.append(",")
+                        }
+                    case 3: // "?"
+                        if !isLastWord || isFinal {
+                            word.append("?")
+                            capitalizeNext = true
+                        }
+                    default:
+                        break
                     }
-                case 2: // ","
-                    if !isLastWord {
-                        word.append(",")
-                    }
-                case 3: // "?"
-                    if !isLastWord || isFinal {
-                        word.append("?")
-                        capitalizeNext = true
-                    }
-                default:
-                    break
                 }
             }
 
@@ -409,7 +429,7 @@ actor CoreMLPunctuationService {
             ) {
                 // Move out of URLSession's ephemeral temp location before returning
                 let stableTmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("omnispeak-punct-\(UUID().uuidString)")
+                    .appendingPathComponent("omnicadence-punct-\(UUID().uuidString)")
                 do {
                     try FileManager.default.copyItem(at: location, to: stableTmp)
                     let resp = downloadTask.response ?? URLResponse(

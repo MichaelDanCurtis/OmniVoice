@@ -24,6 +24,152 @@ public struct TranscribeResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct OmniRuntimeStatus: Codable, Equatable, Sendable {
+    public let providerID: String
+    public let installed: Bool
+    public let loaded: Bool
+    public let visionCapable: Bool?
+    public let visionLoaded: Bool?
+    public let precision: String
+    public let modelDir: String
+    public let missingFiles: [String]
+    public let loadTimeMs: Int?
+    public let lastUsedSecondsAgo: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case providerID = "provider_id"
+        case installed
+        case loaded
+        case visionCapable = "vision_capable"
+        case visionLoaded = "vision_loaded"
+        case precision
+        case modelDir = "model_dir"
+        case missingFiles = "missing_files"
+        case loadTimeMs = "load_time_ms"
+        case lastUsedSecondsAgo = "last_used_seconds_ago"
+    }
+}
+
+public struct OmniMemoryRecord: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let createdAt: String
+    public let updatedAt: String
+    public let category: String
+    public let content: String
+    public let tags: [String]
+    public let source: String
+    public let importance: Int
+    public let recallCount: Int
+}
+
+public struct OmniDictateRequest: Encodable, Sendable {
+    public let audioBase64: String
+    public let style: String
+    public let language: String?
+    public let vocabulary: [String]
+    public let appContext: String
+    public let maxTokens: Int?
+
+    public init(
+        audioBase64: String,
+        style: String,
+        language: String? = nil,
+        vocabulary: [String] = [],
+        appContext: String = "",
+        maxTokens: Int? = nil
+    ) {
+        self.audioBase64 = audioBase64
+        self.style = style
+        self.language = language
+        self.vocabulary = vocabulary
+        self.appContext = appContext
+        self.maxTokens = maxTokens
+    }
+}
+
+public struct OmniDictateResult: Codable, Equatable, Sendable {
+    public let text: String
+    public let provider: String
+    public let mode: String
+    public let llmApplied: Bool
+    public let latencyMs: Int
+}
+
+public struct OmniTranslateRequest: Encodable, Sendable {
+    public let audioBase64: String
+    public let sourceLanguage: String
+    public let targetLanguage: String
+    public let speak: Bool
+    public let voice: String
+
+    public init(
+        audioBase64: String,
+        sourceLanguage: String = "auto",
+        targetLanguage: String,
+        speak: Bool = false,
+        voice: String = "female"
+    ) {
+        self.audioBase64 = audioBase64
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
+        self.speak = speak
+        self.voice = voice
+    }
+}
+
+public struct OmniTranslateResult: Codable, Equatable, Sendable {
+    public let text: String
+    public let sourceLanguage: String
+    public let targetLanguage: String
+    public let wavBase64: String?
+    public let latencyMs: Int
+}
+
+public struct OmniRouteRequest: Encodable, Sendable {
+    public let audioBase64: String?
+    public let imageBase64: String?
+    public let text: String?
+    public let vocabulary: [String]
+    public let speak: Bool
+    public let voice: String
+    public let hasActiveContext: Bool
+    public let recallMemories: Bool
+
+    public init(
+        audioBase64: String? = nil,
+        imageBase64: String? = nil,
+        text: String? = nil,
+        vocabulary: [String] = [],
+        speak: Bool = false,
+        voice: String = "female",
+        hasActiveContext: Bool = false,
+        recallMemories: Bool = true
+    ) {
+        self.audioBase64 = audioBase64
+        self.imageBase64 = imageBase64
+        self.text = text
+        self.vocabulary = vocabulary
+        self.speak = speak
+        self.voice = voice
+        self.hasActiveContext = hasActiveContext
+        self.recallMemories = recallMemories
+    }
+}
+
+public struct OmniRouteResult: Codable, Equatable, Sendable {
+    public let decision: String
+    public let text: String
+    public let transcript: String?
+    public let refinedQuery: String?
+    public let reason: String
+    public let toolName: String?
+    public let complexityScore: Double
+    public let wavBase64: String?
+    public let latencyMs: Int
+    public let recalledMemories: [OmniMemoryRecord]?
+    public let savedMemory: OmniMemoryRecord?
+}
+
 public struct EngineHealth: Codable, Equatable, Sendable {
     public let status: String
 
@@ -104,10 +250,46 @@ public struct EngineEventRecord: Codable, Equatable, Identifiable, Sendable {
 public struct GrammarCheckRequest: Codable, Equatable, Sendable {
     public let text: String
     public let protectedTerms: [String]
+    public let ruleOverrides: [String: Bool]
 
-    public init(text: String, protectedTerms: [String] = []) {
+    public init(
+        text: String,
+        protectedTerms: [String] = [],
+        ruleOverrides: [String: Bool] = [:]
+    ) {
         self.text = text
         self.protectedTerms = protectedTerms
+        self.ruleOverrides = ruleOverrides
+    }
+}
+
+public struct GrammarRuleInfo: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let description: String
+    public let defaultEnabled: Bool
+
+    public init(id: String, description: String, defaultEnabled: Bool) {
+        self.id = id
+        self.description = description
+        self.defaultEnabled = defaultEnabled
+    }
+
+    /// Formats CamelCase rule identifiers (`"AvoidCurses"`) into readable titles (`"Avoid Curses"`).
+    public var displayName: String {
+        var result = ""
+        let chars = Array(id)
+        for idx in chars.indices {
+            let ch = chars[idx]
+            if idx > 0, ch.isUppercase {
+                let prev = chars[idx - 1]
+                let nextIsLower = (idx + 1 < chars.count) && chars[idx + 1].isLowercase
+                if prev.isLowercase || (prev.isUppercase && nextIsLower) {
+                    result.append(" ")
+                }
+            }
+            result.append(ch)
+        }
+        return result.replacingOccurrences(of: "_", with: " ")
     }
 }
 
@@ -471,6 +653,37 @@ public struct EngineTranscriptRecord: Codable, Equatable, Identifiable, Sendable
         return cleaned.isEmpty ? rawText : cleaned
     }
 
+    public var createdDate: Date {
+        Self.parseTimestamp(createdAt) ?? .distantPast
+    }
+
+    /// Returns transcripts ordered strictly newest → oldest (top-down), preserving
+    /// stable order for identical timestamps.
+    public static func sortedNewestFirst(_ records: [EngineTranscriptRecord]) -> [EngineTranscriptRecord] {
+        records.enumerated().sorted { lhs, rhs in
+            let leftDate = lhs.element.createdDate
+            let rightDate = rhs.element.createdDate
+            if leftDate != rightDate {
+                return leftDate > rightDate
+            }
+            if lhs.element.createdAt != rhs.element.createdAt {
+                return lhs.element.createdAt > rhs.element.createdAt
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    private static func parseTimestamp(_ value: String) -> Date? {
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractional.date(from: value) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: value)
+    }
+
     public init(
         id: String,
         createdAt: String,
@@ -492,6 +705,31 @@ public struct EngineTranscriptRecord: Codable, Equatable, Identifiable, Sendable
         self.style = style
         self.audioBytes = audioBytes
         self.sampleRate = sampleRate
+        self.durationMs = durationMs
+    }
+}
+
+public struct EngineTranscriptCreateRequest: Codable, Equatable, Sendable {
+    public let source: String
+    public let rawText: String
+    public let cleanedText: String?
+    public let provider: String?
+    public let style: String?
+    public let durationMs: Int?
+
+    public init(
+        source: String = "dictation",
+        rawText: String,
+        cleanedText: String? = nil,
+        provider: String? = nil,
+        style: String? = nil,
+        durationMs: Int? = nil
+    ) {
+        self.source = source
+        self.rawText = rawText
+        self.cleanedText = cleanedText
+        self.provider = provider
+        self.style = style
         self.durationMs = durationMs
     }
 }
@@ -562,7 +800,20 @@ public struct EngineClient: Sendable {
 
         let (data, response) = try await performGET(endpoint)
         try validate(response, data: data)
-        return try EngineCoding.decoder.decode([EngineTranscriptRecord].self, from: data)
+        let decoded = try EngineCoding.decoder.decode([EngineTranscriptRecord].self, from: data)
+        return EngineTranscriptRecord.sortedNewestFirst(decoded)
+    }
+
+    public func recordTranscript(_ request: EngineTranscriptCreateRequest) async throws -> EngineTranscriptRecord {
+        let endpoint = baseURL.appending(path: "api").appending(path: "transcripts")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(request)
+
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(EngineTranscriptRecord.self, from: data)
     }
 
     public func createConversation(_ request: ConversationSessionCreateRequest) async throws -> ConversationSession {
@@ -942,18 +1193,190 @@ public struct EngineClient: Sendable {
         return try EngineCoding.decoder.decode([EngineEventRecord].self, from: data)
     }
 
-    public func checkGrammar(text: String, protectedTerms: [String] = []) async throws -> GrammarCheckResponse {
+    public func checkGrammar(
+        text: String,
+        protectedTerms: [String] = [],
+        ruleOverrides: [String: Bool] = [:]
+    ) async throws -> GrammarCheckResponse {
         let endpoint = baseURL.appending(path: "api").appending(path: "grammar")
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
         urlRequest.timeoutInterval = 1.5
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try EngineCoding.encoder.encode(
-            GrammarCheckRequest(text: text, protectedTerms: protectedTerms)
+            GrammarCheckRequest(
+                text: text,
+                protectedTerms: protectedTerms,
+                ruleOverrides: ruleOverrides
+            )
         )
         let (data, response) = try await perform(urlRequest)
         try validate(response, data: data)
         return try EngineCoding.decoder.decode(GrammarCheckResponse.self, from: data)
+    }
+
+    public func grammarRules() async throws -> [GrammarRuleInfo] {
+        let endpoint = baseURL.appending(path: "api").appending(path: "grammar").appending(path: "rules")
+        let (data, response) = try await performGET(endpoint)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode([GrammarRuleInfo].self, from: data)
+    }
+
+    // MARK: - LFM3-Audio-2B Omni & Smart Complexity Router
+
+    public func omniStatus() async throws -> OmniRuntimeStatus {
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "status")
+        let (data, response) = try await performGET(endpoint)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniRuntimeStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func omniUnload() async throws -> Bool {
+        struct UnloadResponse: Decodable { let unloaded: Bool }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "unload")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(UnloadResponse.self, from: data).unloaded
+    }
+
+    public func omniDictate(_ request: OmniDictateRequest, timeoutSeconds: Double = 60.0) async throws -> OmniDictateResult {
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "dictate")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(request)
+
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(OmniDictateResult.self, from: data)
+    }
+
+    public func omniTranslate(_ request: OmniTranslateRequest, timeoutSeconds: Double = 60.0) async throws -> OmniTranslateResult {
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "translate")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(request)
+
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(OmniTranslateResult.self, from: data)
+    }
+
+    public func omniRoute(_ request: OmniRouteRequest, timeoutSeconds: Double = 45.0) async throws -> OmniRouteResult {
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "route")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(request)
+
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(OmniRouteResult.self, from: data)
+    }
+
+    public func omniTTS(text: String, language: String = "en-US", voice: String = "female") async throws -> Data {
+        struct TtsPayload: Encodable {
+            let text: String
+            let language: String
+            let voice: String
+        }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "tts")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = 45.0
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(TtsPayload(text: text, language: language, voice: voice))
+
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return data
+    }
+
+    public func omniMemories() async throws -> [OmniMemoryRecord] {
+        struct MemoriesEnvelope: Decodable {
+            let memories: [OmniMemoryRecord]
+        }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "memories")
+        let (data, response) = try await performGET(endpoint)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(MemoriesEnvelope.self, from: data).memories
+    }
+
+    @discardableResult
+    public func saveOmniMemory(
+        category: String = "fact",
+        content: String,
+        tags: [String] = [],
+        source: String = "user",
+        importance: Int = 4
+    ) async throws -> OmniMemoryRecord {
+        struct SaveRequest: Encodable {
+            let category: String
+            let content: String
+            let tags: [String]
+            let source: String
+            let importance: Int
+        }
+        struct SaveEnvelope: Decodable {
+            let memory: OmniMemoryRecord
+        }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "memories")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(
+            SaveRequest(category: category, content: content, tags: tags, source: source, importance: importance)
+        )
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(SaveEnvelope.self, from: data).memory
+    }
+
+    public func recallOmniMemories(query: String, limit: Int = 6) async throws -> [OmniMemoryRecord] {
+        struct RecallRequest: Encodable {
+            let query: String
+            let limit: Int
+        }
+        struct MemoriesEnvelope: Decodable {
+            let memories: [OmniMemoryRecord]
+        }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "memories").appending(path: "recall")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try EngineCoding.encoder.encode(RecallRequest(query: query, limit: limit))
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try EngineCoding.decoder.decode(MemoriesEnvelope.self, from: data).memories
+    }
+
+    @discardableResult
+    public func deleteOmniMemory(id: String) async throws -> Bool {
+        struct DeleteEnvelope: Decodable { let deleted: Bool }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "memories").appending(path: id)
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "DELETE"
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(DeleteEnvelope.self, from: data).deleted
+    }
+
+    @discardableResult
+    public func clearOmniMemories() async throws -> Int {
+        struct ClearEnvelope: Decodable { let cleared: Int }
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "memories")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "DELETE"
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(ClearEnvelope.self, from: data).cleared
     }
 
     private func performGET(_ url: URL) async throws -> (Data, URLResponse) {

@@ -4,7 +4,7 @@ import OSLog
 
 @MainActor
 final class TextInsertionService {
-    private let logger = Logger(subsystem: "com.omnispeak.OmniVoiceApp", category: "Insertion")
+    private let logger = Logger(subsystem: "com.omnicadence.app", category: "Insertion")
 
     struct Target {
         let application: NSRunningApplication?
@@ -44,7 +44,7 @@ final class TextInsertionService {
             case .accessibilityPermissionRequired:
                 "Accessibility permission is required to insert dictated text."
             case .noInsertionToUndo:
-                "There is no recent OmniSpeak insertion to undo."
+                "There is no recent OmniCadence insertion to undo."
             case .insertionChanged:
                 "Text changed after dictation; nothing was undone."
             case .pasteboardUnavailable:
@@ -119,6 +119,11 @@ final class TextInsertionService {
            application.processIdentifier != NSWorkspace.shared.frontmostApplication?.processIdentifier {
             application.activate()
             try await Task.sleep(nanoseconds: 60_000_000)
+        }
+
+        // If a locked/captured element is provided, ensure focus returns to that exact field.
+        if let focusedElement = target?.focusedElement {
+            _ = AXUIElementSetAttributeValue(focusedElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
 
         if target?.insertionStrategy == .pasteboardOnly {
@@ -237,6 +242,100 @@ final class TextInsertionService {
         }
         _ = setCaretLocation(record.previousCursorLocation, in: record.element)
         lastDirectInsertion = nil
+    }
+
+    /// Safely replaces the immediately preceding dictation insertion in-place (for Zero-Latency
+    /// "Instant Paste + Silent Upgrade") ONLY when the target app is still frontmost and the
+    /// user has NOT typed or moved the cursor since paste. Returns `true` if upgraded cleanly,
+    /// or `false` if aborted without modifying the document.
+    @discardableResult
+    func replaceRecentInsertion(
+        previousText: String,
+        with upgradedText: String,
+        target: Target?
+    ) async -> Bool {
+        let trimmedPrevious = TextInsertionEdit.sanitizedInsertionText(previousText)
+        let trimmedUpgrade = TextInsertionEdit.sanitizedInsertionText(upgradedText)
+        guard !trimmedPrevious.isEmpty,
+              !trimmedUpgrade.isEmpty,
+              trimmedUpgrade != trimmedPrevious,
+              AXIsProcessTrusted()
+        else {
+            return false
+        }
+
+        // Never steal focus or upgrade if the user switched applications.
+        if let targetApp = target?.application,
+           targetApp.processIdentifier != NSWorkspace.shared.frontmostApplication?.processIdentifier
+        {
+            return false
+        }
+
+        // Path A: Exact direct-accessibility match (guaranteed zero user typing).
+        if let record = lastDirectInsertion,
+           let currentState = Self.textState(for: record.element),
+           currentState.currentValue == record.insertedValue
+        {
+            let expectedSpanEnd = record.previousCursorLocation + (trimmedPrevious as NSString).length
+            let currentCaret = currentState.selectedRange?.location
+            if currentCaret == nil || currentCaret == expectedSpanEnd {
+                if let edit = TextInsertionEdit.make(
+                    currentValue: record.previousText,
+                    selectedRange: NSRange(location: record.previousCursorLocation, length: 0),
+                    insertion: trimmedUpgrade,
+                    placeholderValues: Self.placeholderValues(for: record.element)
+                ),
+                AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, edit.text as CFString) == .success {
+                    _ = setCaretLocation(edit.cursorLocation, in: record.element)
+                    lastDirectInsertion = DirectInsertionRecord(
+                        application: record.application,
+                        element: record.element,
+                        previousText: record.previousText,
+                        insertedValue: edit.text,
+                        previousCursorLocation: record.previousCursorLocation
+                    )
+                    logger.info("Silently upgraded direct-accessibility insertion in place")
+                    return true
+                }
+            }
+            return false
+        }
+
+        // Path B: Focused element still ends with `trimmedPrevious` right before the caret
+        // (verified via AXValue + AXSelectedTextRange). Select that exact span and paste.
+        guard let focused = Self.focusedElement(),
+              let state = Self.textState(for: focused),
+              let selectedRange = state.selectedRange,
+              selectedRange.length == 0
+        else {
+            return false
+        }
+
+        let nsCurrent = state.currentValue as NSString
+        let prevLen = (trimmedPrevious as NSString).length
+        guard prevLen > 0, selectedRange.location >= prevLen, selectedRange.location <= nsCurrent.length else {
+            return false
+        }
+
+        let span = NSRange(location: selectedRange.location - prevLen, length: prevLen)
+        guard nsCurrent.substring(with: span) == trimmedPrevious else {
+            return false
+        }
+
+        var cfSpan = CFRange(location: span.location, length: span.length)
+        guard let spanValue = AXValueCreate(.cfRange, &cfSpan),
+              AXUIElementSetAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, spanValue) == .success
+        else {
+            return false
+        }
+
+        do {
+            try insertWithPasteboard(trimmedUpgrade)
+            logger.info("Silently upgraded focused insertion via verified AX span + pasteboard")
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static func focusedElement() -> AXUIElement? {
@@ -546,17 +645,56 @@ final class TextInsertionService {
         return appKitFrame(fromAccessibilityFrame: CGRect(origin: position, size: size))
     }
 
-    private static func appKitFrame(fromAccessibilityFrame frame: CGRect) -> CGRect {
-        let desktopFrame = NSScreen.screens.reduce(CGRect.null) { partial, screen in
-            partial.union(screen.frame)
+    /// Resolves the best AppKit screen-space target point for visual commit effects like
+    /// **Comet Tail**: prefers the live text caret right where dictated text landed, then
+    /// the pre-captured caret, then a compact focused text field center, falling back to
+    /// the current mouse cursor.
+    func resolveCursorPoint(for target: Target?) -> CGPoint {
+        if AXIsProcessTrusted() {
+            if let element = target?.focusedElement ?? Self.focusedElement() {
+                if let state = Self.textState(for: element),
+                   let liveCaret = Self.caretFrame(
+                       for: state.selectedRange,
+                       currentValue: state.currentValue,
+                       in: element
+                   )
+                {
+                    return CGPoint(x: liveCaret.midX, y: liveCaret.midY)
+                }
+
+                if let captured = target?.caretFrame, !captured.isEmpty {
+                    return CGPoint(x: captured.midX, y: captured.midY)
+                }
+
+                if let box = Self.elementFrame(for: element), !box.isEmpty {
+                    let mouse = NSEvent.mouseLocation
+                    // For large editor panes (VS Code/Antigravity/Chrome webviews), if the mouse
+                    // is inside the pane, aim at the mouse; for compact input boxes (Slack/Messages/
+                    // search bars), aim cleanly inside the focused box.
+                    if box.width <= 560 && box.height <= 240 {
+                        return CGPoint(x: box.midX, y: box.midY)
+                    }
+                    if box.contains(mouse) {
+                        return mouse
+                    }
+                    return CGPoint(x: box.minX + min(140, box.width * 0.25), y: box.midY)
+                }
+            } else if let captured = target?.caretFrame, !captured.isEmpty {
+                return CGPoint(x: captured.midX, y: captured.midY)
+            }
         }
-        guard !desktopFrame.isNull else {
+        return NSEvent.mouseLocation
+    }
+
+    private static func appKitFrame(fromAccessibilityFrame frame: CGRect) -> CGRect {
+        // macOS Accessibility coordinates have (0,0) at the top-left of the PRIMARY display
+        // (NSScreen.screens.first), NOT the union desktop maxY — critical for multi-monitor accuracy!
+        guard let primaryScreen = NSScreen.screens.first else {
             return frame
         }
-
         return CGRect(
             x: frame.minX,
-            y: desktopFrame.maxY - frame.maxY,
+            y: primaryScreen.frame.maxY - frame.maxY,
             width: frame.width,
             height: frame.height
         )
@@ -578,6 +716,8 @@ final class TextInsertionService {
     }
 
     private func insertWithPasteboard(_ text: String) throws {
+        // Clear any stale direct-AX insertion record so we never hold old AXUIElements or doc copies.
+        lastDirectInsertion = nil
         let pasteboard = NSPasteboard.general
         let previousItems: [NSPasteboardItem]
         if let pending = pendingPasteboardRestore {
@@ -624,10 +764,10 @@ final class TextInsertionService {
         cmdKeyUp.post(tap: .cghidEventTap)
 
         let workItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, let pending = self.pendingPasteboardRestore else { return }
             self.pendingPasteboardRestore = nil
-            if pasteboard.changeCount == ownChangeCount {
-                self.restore(previousItems, to: pasteboard)
+            if pasteboard.changeCount == pending.expectedChangeCount {
+                self.restore(pending.originalItems, to: pasteboard)
             }
         }
         pendingPasteboardRestore = PendingPasteboardRestore(
@@ -639,14 +779,23 @@ final class TextInsertionService {
     }
 
     private func snapshotPasteboardItems(from pasteboard: NSPasteboard) -> [NSPasteboardItem] {
-        pasteboard.pasteboardItems?.map { item -> NSPasteboardItem in
+        // Cap snapshot memory (8 MB per type / 24 MB total) so copying a giant image or PDF
+        // in another app never spikes RAM during dictation pasteboard save/restore.
+        let maxBytesPerType = 8 * 1024 * 1024
+        let maxTotalBytes = 24 * 1024 * 1024
+        var totalBytes = 0
+        return pasteboard.pasteboardItems?.compactMap { item -> NSPasteboardItem? in
             let copy = NSPasteboardItem()
+            var copiedAny = false
             for type in item.types {
-                if let data = item.data(forType: type) {
+                guard totalBytes < maxTotalBytes else { break }
+                if let data = item.data(forType: type), data.count <= maxBytesPerType {
+                    totalBytes += data.count
                     copy.setData(data, forType: type)
+                    copiedAny = true
                 }
             }
-            return copy
+            return copiedAny ? copy : nil
         } ?? []
     }
 

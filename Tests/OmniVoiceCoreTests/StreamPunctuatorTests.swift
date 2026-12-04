@@ -128,4 +128,246 @@ final class StreamPunctuatorTests: XCTestCase {
         let livePartial = "First I want to know how long it is. Second, I want to know how big it is"
         XCTAssertFalse(StreamPunctuator.punctuate(livePartial, isFinal: false).contains("\n1. "))
     }
+
+    func testBareCardinalNumberedListsFormatCleanly() {
+        let userDictation = "One, Comet Trail seems to be fine. Two magic poof happens wherever the overlay box is. It doesn't poof into existence wherever the words are going to be placed. Three glyph stream doesn't show any glyphs. Four beam snap is fine."
+        let expected = """
+        1. Comet Trail seems to be fine.
+        2. Magic poof happens wherever the overlay box is. It doesn't poof into existence wherever the words are going to be placed.
+        3. Glyph stream doesn't show any glyphs.
+        4. Beam snap is fine.
+        """
+        XCTAssertEqual(StreamPunctuator.formatNumberedLists(userDictation), expected)
+        XCTAssertEqual(StreamPunctuator.punctuate(userDictation, isFinal: true), expected)
+
+        let withLeadIn = "Here is my feedback. One, check the contrast. Two, fix the alignment. And three, ship it."
+        XCTAssertEqual(
+            StreamPunctuator.formatNumberedLists(withLeadIn),
+            """
+            Here is my feedback.
+            1. Check the contrast.
+            2. Fix the alignment.
+            3. Ship it.
+            """
+        )
+    }
+
+    func testSpokenBulletPointsWithDirectiveAndExplicitBulletMarkers() {
+        let directiveWithBulletPointNumbers = "Make bullet points, bullet point number one check the logs. Number two restart the service. Number three verify metrics."
+        XCTAssertEqual(
+            StreamPunctuator.formatNumberedLists(directiveWithBulletPointNumbers),
+            """
+            - Check the logs.
+            - Restart the service.
+            - Verify metrics.
+            """
+        )
+
+        let directiveWithBareCardinals = "Here is the checklist. Make bullet points. One, build the binary. Two, sign the bundle. Three, launch the app."
+        XCTAssertEqual(
+            StreamPunctuator.formatNumberedLists(directiveWithBareCardinals),
+            """
+            Here is the checklist.
+            - Build the binary.
+            - Sign the bundle.
+            - Launch the app.
+            """
+        )
+
+        let repeatedBullets = "Shopping list. Bullet point milk. Bullet point eggs. Bullet point sourdough bread."
+        XCTAssertEqual(
+            StreamPunctuator.formatNumberedLists(repeatedBullets),
+            """
+            Shopping list.
+            - Milk.
+            - Eggs.
+            - Sourdough bread.
+            """
+        )
+    }
+
+    func testCardinalAndBulletGuardrailsProtectNormalProse() {
+        let inlineCount = "You will notice when I give numbers one, two, three, four, it does not format prose."
+        XCTAssertEqual(StreamPunctuator.formatNumberedLists(inlineCount), inlineCount)
+
+        let unitProse = "One day we started the refactor. Two weeks later it shipped."
+        XCTAssertEqual(StreamPunctuator.formatNumberedLists(unitProse), unitProse)
+
+        let metaDiscussion = "What would be interesting is say make bullet points, and then say bullet point number one number two number three and instead of being numbers it would be bullets."
+        XCTAssertEqual(StreamPunctuator.formatNumberedLists(metaDiscussion), metaDiscussion)
+
+        let singleBulletMention = "Let's add a bullet point about pricing before sending."
+        XCTAssertEqual(StreamPunctuator.formatNumberedLists(singleBulletMention), singleBulletMention)
+    }
+
+    func testFineGrainedLocalPolishRulesRoundTripAndCountCustomizations() throws {
+        var config = LocalStreamPolishConfiguration.defaults
+        XCTAssertEqual(config.customizedRuleCount, 0)
+
+        config.harperRuleOverrides["AvoidCurses"] = true
+        config.harperRuleOverrides["RepeatedWords"] = false
+        config.macOSAutocorrectEnabled = false
+        config.stripHesitationFillersEnabled = false
+        config.smartListsAndBulletsEnabled = false
+
+        XCTAssertEqual(config.customizedRuleCount, 5)
+
+        var prefs = OmniVoicePreferences.defaults
+        prefs.localStreamPolish = config
+
+        let data = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(OmniVoicePreferences.self, from: data)
+        XCTAssertEqual(decoded.localStreamPolish, config)
+        XCTAssertEqual(decoded.localStreamPolish.harperRuleOverrides["AvoidCurses"], true)
+        XCTAssertEqual(decoded.localStreamPolish.harperRuleOverrides["RepeatedWords"], false)
+        XCTAssertFalse(decoded.localStreamPolish.macOSAutocorrectEnabled)
+        XCTAssertFalse(decoded.localStreamPolish.stripHesitationFillersEnabled)
+        XCTAssertFalse(decoded.localStreamPolish.smartListsAndBulletsEnabled)
+
+        let snakeDecoded = try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: data)
+        XCTAssertEqual(snakeDecoded.localStreamPolish, config)
+
+        let ruleInfo = GrammarRuleInfo(
+            id: "AvoidCurses",
+            description: "Flags profane language.",
+            defaultEnabled: false
+        )
+        XCTAssertEqual(ruleInfo.displayName, "Avoid Curses")
+    }
+
+    func testPunctuateRespectsIndividualFormattingRuleToggles() {
+        let introWithoutCommas = StreamPunctuator.punctuate(
+            "however we should ship this before noon",
+            isFinal: true,
+            applyCommas: false
+        )
+        XCTAssertEqual(introWithoutCommas, "However we should ship this before noon.")
+
+        let withoutTerminal = StreamPunctuator.punctuate(
+            "however we should ship this before noon",
+            isFinal: true,
+            applyTerminalPunctuation: false
+        )
+        XCTAssertEqual(withoutTerminal, "However, we should ship this before noon")
+
+        let listInput = "First, check the logs. Second, restart the service. Third, verify metrics."
+        let withoutLists = StreamPunctuator.punctuate(
+            listInput,
+            isFinal: true,
+            applyLists: false
+        )
+        XCTAssertEqual(withoutLists, listInput)
+    }
+
+    func testNextGenVoiceHotkeysMouseAndPerTaskAIRoutingRoundTrip() throws {
+        var config = NextGenVoiceConfiguration.defaults
+        config.retroCaptureHotkey = HotkeyBinding(keyCode: 15, modifiers: 2_304)
+        config.targetLockHotkey = HotkeyBinding(keyCode: 37, modifiers: 2_304)
+        config.walkieTalkieHotkey = HotkeyBinding(keyCode: 14, modifiers: 6_144)
+        config.commandModeHotkey = HotkeyBinding(keyCode: 8, modifiers: 6_144)
+        config.retroCaptureMouseEnabled = true
+        config.retroCaptureMouseButton = MouseButtonBinding(buttonNumber: 4)
+        config.walkieTalkieMouseEnabled = true
+        config.walkieTalkieMouseButton = MouseButtonBinding(buttonNumber: 6)
+        config.perTaskAIRoutingEnabled = true
+        config.cleanupAIRouteOverride = .localMLX
+        config.askAIRouteOverride = .agent(agentID: "claude")
+        config.commandModeAIRouteOverride = .agent(agentID: "codex")
+        config.translationAIRouteOverride = .localMLX
+        if !config.voiceActionMacros.isEmpty {
+            config.voiceActionMacros[0].hotkey = HotkeyBinding(keyCode: 18, modifiers: 6_144)
+        }
+
+        var prefs = OmniVoicePreferences.defaults
+        prefs.nextGenVoice = config
+
+        let data = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(OmniVoicePreferences.self, from: data)
+        XCTAssertEqual(decoded.nextGenVoice, config)
+        XCTAssertEqual(decoded.nextGenVoice.voiceActionMacros.first?.hotkey, HotkeyBinding(keyCode: 18, modifiers: 6_144))
+
+        let snakeDecoded = try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: data)
+        XCTAssertEqual(snakeDecoded.nextGenVoice, config)
+        XCTAssertTrue(snakeDecoded.nextGenVoice.perTaskAIRoutingEnabled)
+        XCTAssertEqual(snakeDecoded.nextGenVoice.askAIRouteOverride, .agent(agentID: "claude"))
+        XCTAssertEqual(snakeDecoded.nextGenVoice.commandModeAIRouteOverride, .agent(agentID: "codex"))
+    }
+
+    func testTranslationProviderUserSelectableCasesHidePlannedNLLB() {
+        XCTAssertTrue(TranslationProviderKind.userSelectableCases.contains(.translateGemmaMLX))
+        XCTAssertFalse(TranslationProviderKind.userSelectableCases.contains(.nllbDistilled600M))
+        XCTAssertEqual(TranslationProviderKind.nllbDistilled600M.normalizedForUserSelection, .translateGemmaMLX)
+    }
+
+    func testSpokenDotJoinsAppsDomainsFilesVersionsAndCodeWithoutBreakingProse() {
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("Talk to Ember dot app and OmniCadence dot app."),
+            "Talk to Ember.app and OmniCadence.app."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("Check fuego dot example dot org right now"),
+            "Check fuego.example.org right now"
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("Open SettingsView dot swift and Cargo dot toml"),
+            "Open SettingsView.swift and Cargo.toml"
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("Listening on 127 dot 0 dot 0 dot 1 version v2 dot 5"),
+            "Listening on 127.0.0.1 version v2.5"
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("Call console dot log and edit dot env and dot gitignore"),
+            "Call console.log and edit .env and .gitignore"
+        )
+        // Normal English prose must remain untouched
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("She wore a polka dot dress with a red dot on the sleeve."),
+            "She wore a polka dot dress with a red dot on the sleeve."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenDots("Put a dot between those words."),
+            "Put a dot between those words."
+        )
+    }
+
+    func testSpokenQuotesHandlesPairedAndStandaloneQuotesWhileGuardingProse() {
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("He said open quote hello world close quote."),
+            "He said \"hello world\"."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("He said, open quote, hello world, close quote."),
+            "He said, \"hello world\"."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("She replied quote let's go now unquote."),
+            "She replied \"let's go now\"."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("I told him quote, fix the bug, end quote."),
+            "I told him \"fix the bug\"."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("Type open single quote foo close single quote here."),
+            "Type 'foo' here."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("It was quote unquote finished."),
+            "It was \"finished\"."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("He shouted open quote watch out"),
+            "He shouted \"watch out"
+        )
+        // Normal English prose about quotes/quotation marks must remain untouched
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("It also doesn't seem to know how to do quotation marks."),
+            "It also doesn't seem to know how to do quotation marks."
+        )
+        XCTAssertEqual(
+            StreamPunctuator.applySpokenQuotes("Can you give me a quote for the roof?"),
+            "Can you give me a quote for the roof?"
+        )
+    }
 }

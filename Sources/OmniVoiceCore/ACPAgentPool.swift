@@ -71,7 +71,7 @@ public actor ACPAgentPool {
 
     private struct Entry {
         var state: ACPWorkerState = .idle
-        var connection: ACPStdioConnection?
+        var connection: WarmConnection?
         var sessionID: String?
         var activeModelID: String?
         var turnCount: Int = 0
@@ -80,10 +80,39 @@ public actor ACPAgentPool {
         var isBusy: Bool = false
     }
 
+    private enum WarmConnection {
+        case acp(ACPStdioConnection)
+        case claudeStreamJSON(ClaudeStreamJSONConnection)
+
+        var isAlive: Bool {
+            switch self {
+            case .acp(let conn): return conn.isAlive
+            case .claudeStreamJSON(let conn): return conn.isAlive
+            }
+        }
+
+        func terminate() {
+            switch self {
+            case .acp(let conn): conn.terminate()
+            case .claudeStreamJSON(let conn): conn.terminate()
+            }
+        }
+
+        func isSameInstance(as other: WarmConnection) -> Bool {
+            switch (self, other) {
+            case (.acp(let lhs), .acp(let rhs)): return lhs === rhs
+            case (.claudeStreamJSON(let lhs), .claudeStreamJSON(let rhs)): return lhs === rhs
+            default: return false
+            }
+        }
+    }
+
     private static let failureCooldownSeconds: TimeInterval = 20
     private static let maxCleanupTurnsBeforeRotate = 25
     private static let cleanupPrimePrompt =
         "You are a fast dictation text polisher. For every subsequent user message containing a raw transcript and instructions, return ONLY the cleaned final text with no commentary, quotes, or markdown fences. Reply OK now."
+    private static let claudeCleanupSystemPrompt =
+        "You are a fast dictation text polisher. For every user message containing a raw transcript and instructions, return ONLY the cleaned final text with no commentary, quotes, or markdown fences."
 
     private var entries: [WorkerKey: Entry] = [:]
     private let processTracker = ACPProcessTracker()
@@ -188,7 +217,7 @@ public actor ACPAgentPool {
     }
 
     /// Interactive entrypoint for Ask AI, Conversation Chat & Insights, Meeting Co-Pilot,
-    /// Editor AI, and Command Mode: awaits any in-flight warm-up and runs over the warm ACP session.
+    /// Editor AI, and Command Mode: awaits any in-flight warm-up and runs over the warm session.
     public func promptWaitingForWarmup(
         _ descriptor: AgentDescriptor,
         prompt: String,
@@ -198,6 +227,47 @@ public actor ACPAgentPool {
     ) async throws -> String {
         guard descriptor.supportsACP else { throw ACPError.unsupported }
         let key = WorkerKey(agentID: descriptor.id, purpose: purpose)
+
+        // Claude stream-json holds one conversation per process. For interactive turns,
+        // claim the pre-warmed standby process exclusively so threads never bleed context,
+        // immediately spin up a fresh standby in the background, and terminate the claimed
+        // process once this turn finishes.
+        if descriptor.warmTransport == .claudeStreamJSON, purpose == .interactive {
+            let claimedConn: ClaudeStreamJSONConnection
+            if let existing = entries[key],
+               case .ready = existing.state,
+               case .claudeStreamJSON(let standby) = existing.connection,
+               standby.isAlive,
+               !existing.isBusy {
+                claimedConn = standby
+                var cleared = Entry()
+                cleared.state = .idle
+                entries[key] = cleared
+                // Immediately pre-warm the next standby worker in the background.
+                _ = startWarmupTask(for: descriptor, purpose: .interactive)
+            } else {
+                // Spawn a dedicated fresh connection immediately (also warm a standby for next time).
+                guard let executablePath = ExecutableResolver.resolve(descriptor) else {
+                    throw ACPError.notFound
+                }
+                let args = Self.claudeLaunchArguments(for: descriptor, purpose: .interactive)
+                claimedConn = try ClaudeStreamJSONConnection(
+                    executablePath: executablePath,
+                    arguments: args,
+                    tracker: processTracker
+                )
+                if entries[key]?.state != .warming {
+                    _ = startWarmupTask(for: descriptor, purpose: .interactive)
+                }
+            }
+
+            defer { claimedConn.terminate() }
+            return try await claimedConn.prompt(
+                text: prompt,
+                timeoutSeconds: timeoutSeconds,
+                onChunk: onChunk
+            )
+        }
 
         if let existing = entries[key],
            case .ready = existing.state,
@@ -223,23 +293,30 @@ public actor ACPAgentPool {
             throw ACPError.processExited("Warm-up did not produce a live ACP session.")
         }
 
-        // For interactive requests, create a fresh lightweight session (~0.6s on a warm process)
+        // For interactive requests on ACP stdio, create a fresh lightweight session (~0.6s on a warm process)
         // when the primary session is busy or has already been used, so unrelated Ask AI /
         // Conversation threads never bleed context into each other.
         let sessionID: String
-        if purpose == .interactive, (entry.isBusy || entry.turnCount > 0) {
-            let created = try await connection.createSession(cwd: "/tmp")
-            sessionID = created.sessionID
-        } else if let existingSessionID = entry.sessionID {
+        switch connection {
+        case .acp(let acpConn):
+            if purpose == .interactive, (entry.isBusy || entry.turnCount > 0) {
+                let created = try await acpConn.createSession(cwd: "/tmp")
+                sessionID = created.sessionID
+            } else if let existingSessionID = entry.sessionID {
+                entry.isBusy = true
+                entries[key] = entry
+                sessionID = existingSessionID
+            } else {
+                let created = try await acpConn.createSession(cwd: "/tmp")
+                sessionID = created.sessionID
+                entry.sessionID = sessionID
+                entry.isBusy = true
+                entries[key] = entry
+            }
+        case .claudeStreamJSON:
             entry.isBusy = true
             entries[key] = entry
-            sessionID = existingSessionID
-        } else {
-            let created = try await connection.createSession(cwd: "/tmp")
-            sessionID = created.sessionID
-            entry.sessionID = sessionID
-            entry.isBusy = true
-            entries[key] = entry
+            sessionID = entry.sessionID ?? "claude-stream"
         }
 
         defer {
@@ -260,11 +337,15 @@ public actor ACPAgentPool {
             if var current = entries[key], current.sessionID == sessionID {
                 current.turnCount += 1
                 entries[key] = current
+                if purpose == .cleanup, current.turnCount >= Self.maxCleanupTurnsBeforeRotate {
+                    scheduleSessionRotation(descriptor: descriptor, key: key)
+                }
             }
             return reply
         } catch {
             if !connection.isAlive {
                 resetEntry(for: key, newState: .idle)
+                warmUpIfSupported(descriptor, purpose: purpose)
             }
             throw error
         }
@@ -315,8 +396,8 @@ public actor ACPAgentPool {
     }
 
     private func performWarmup(descriptor: AgentDescriptor, key: WorkerKey) async {
-        guard let acpArgs = descriptor.acpArgs else {
-            markFailed(key: key, reason: "ACP not supported")
+        guard let transport = descriptor.warmTransport, let acpArgs = descriptor.acpArgs else {
+            markFailed(key: key, reason: "Warm worker transport not supported")
             return
         }
         guard let executablePath = ExecutableResolver.resolve(descriptor) else {
@@ -325,64 +406,140 @@ public actor ACPAgentPool {
         }
 
         do {
-            let connection = try ACPStdioConnection(
-                executablePath: executablePath,
-                arguments: acpArgs,
-                tracker: processTracker
-            )
+            switch transport {
+            case .acpStdio:
+                let connection = try ACPStdioConnection(
+                    executablePath: executablePath,
+                    arguments: acpArgs,
+                    tracker: processTracker
+                )
 
-            // 1. ACP initialize handshake
-            try await connection.initialize(timeoutSeconds: 15.0)
-            try Task.checkCancellation()
-
-            // 2. Create session
-            let sessionInfo = try await connection.createSession(cwd: "/tmp", timeoutSeconds: 15.0)
-            try Task.checkCancellation()
-
-            var chosenModelID = sessionInfo.currentModelID
-
-            // 3. For cleanup sessions, select fastest preferred model if available, then prime KV cache.
-            if key.purpose == .cleanup {
-                if let fastModel = Self.pickFastModel(
-                    available: sessionInfo.availableModelIDs,
-                    preferences: descriptor.acpFastModelPreference
-                ), fastModel != chosenModelID {
-                    if (try? await connection.setModel(sessionID: sessionInfo.sessionID, modelID: fastModel, timeoutSeconds: 8.0)) != nil {
-                        chosenModelID = fastModel
-                    }
-                }
+                // 1. ACP initialize handshake
+                try await connection.initialize(timeoutSeconds: 15.0)
                 try Task.checkCancellation()
 
-                // Prime provider-side prompt cache so subsequent dictations hit cached prefix immediately.
-                _ = try? await connection.prompt(
-                    sessionID: sessionInfo.sessionID,
-                    text: Self.cleanupPrimePrompt,
-                    timeoutSeconds: 25.0,
-                    onChunk: { _ in }
+                // 2. Create session
+                let sessionInfo = try await connection.createSession(cwd: "/tmp", timeoutSeconds: 15.0)
+                try Task.checkCancellation()
+
+                var chosenModelID = sessionInfo.currentModelID
+
+                // 3. For cleanup sessions, select fastest preferred model if available, then prime KV cache.
+                if key.purpose == .cleanup {
+                    if let fastModel = Self.pickFastModel(
+                        available: sessionInfo.availableModelIDs,
+                        preferences: descriptor.acpFastModelPreference
+                    ), fastModel != chosenModelID {
+                        if (try? await connection.setModel(sessionID: sessionInfo.sessionID, modelID: fastModel, timeoutSeconds: 8.0)) != nil {
+                            chosenModelID = fastModel
+                        }
+                    }
+                    try Task.checkCancellation()
+
+                    // Prime provider-side prompt cache so subsequent dictations hit cached prefix immediately.
+                    _ = try? await connection.prompt(
+                        sessionID: sessionInfo.sessionID,
+                        text: Self.cleanupPrimePrompt,
+                        timeoutSeconds: 25.0,
+                        onChunk: { _ in }
+                    )
+                }
+
+                try Task.checkCancellation()
+                guard connection.isAlive else {
+                    markFailed(key: key, reason: "ACP process exited during warm-up")
+                    return
+                }
+
+                var updated = entries[key] ?? Entry()
+                updated.connection = .acp(connection)
+                updated.sessionID = sessionInfo.sessionID
+                updated.activeModelID = chosenModelID
+                updated.turnCount = 0
+                updated.warmupTask = nil
+                updated.lastFailureAt = nil
+                updated.state = .ready(modelID: chosenModelID)
+                entries[key] = updated
+                notifyState(key: key, state: .ready(modelID: chosenModelID))
+
+            case .claudeStreamJSON:
+                let args = Self.claudeLaunchArguments(for: descriptor, purpose: key.purpose)
+                let connection = try ClaudeStreamJSONConnection(
+                    executablePath: executablePath,
+                    arguments: args,
+                    tracker: processTracker
                 )
-            }
 
-            try Task.checkCancellation()
-            guard connection.isAlive else {
-                markFailed(key: key, reason: "ACP process exited during warm-up")
-                return
-            }
+                var chosenModelID: String?
+                var sessionID = "claude-stream-\(UUID().uuidString)"
 
-            var updated = entries[key] ?? Entry()
-            updated.connection = connection
-            updated.sessionID = sessionInfo.sessionID
-            updated.activeModelID = chosenModelID
-            updated.turnCount = 0
-            updated.warmupTask = nil
-            updated.lastFailureAt = nil
-            updated.state = .ready(modelID: chosenModelID)
-            entries[key] = updated
-            notifyState(key: key, state: .ready(modelID: chosenModelID))
+                if key.purpose == .cleanup {
+                    // Prime process + OAuth + Anthropic KV cache on Haiku with a single tiny turn.
+                    _ = try await connection.prompt(
+                        text: "Reply OK now.",
+                        timeoutSeconds: 25.0,
+                        onChunk: { _ in }
+                    )
+                    try Task.checkCancellation()
+                    chosenModelID = connection.reportedModelID ?? descriptor.acpFastModelPreference.first
+                    if let sid = connection.reportedSessionID, !sid.isEmpty {
+                        sessionID = sid
+                    }
+                } else {
+                    // Interactive standby: pre-spawn the process with zero token burn.
+                    // Wait briefly so immediate boot/flag errors fail cleanly.
+                    try await Task.sleep(for: .milliseconds(150))
+                    try Task.checkCancellation()
+                }
+
+                guard connection.isAlive else {
+                    markFailed(key: key, reason: "Claude warm process exited during warm-up")
+                    return
+                }
+
+                var updated = entries[key] ?? Entry()
+                updated.connection = .claudeStreamJSON(connection)
+                updated.sessionID = sessionID
+                updated.activeModelID = chosenModelID
+                updated.turnCount = 0
+                updated.warmupTask = nil
+                updated.lastFailureAt = nil
+                updated.state = .ready(modelID: chosenModelID)
+                entries[key] = updated
+                notifyState(key: key, state: .ready(modelID: chosenModelID))
+            }
         } catch is CancellationError {
             resetEntry(for: key, newState: .idle)
         } catch {
             markFailed(key: key, reason: error.localizedDescription)
         }
+    }
+
+    private static func claudeLaunchArguments(for descriptor: AgentDescriptor, purpose: ACPSessionPurpose) -> [String] {
+        var args = descriptor.acpArgs ?? [
+            "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--tools", "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--system-prompt-snapshot", "on",
+        ]
+        if purpose == .cleanup {
+            if !args.contains("--model"), let fastModel = descriptor.acpFastModelPreference.first, !fastModel.isEmpty {
+                args.append(contentsOf: ["--model", fastModel])
+            }
+            if !args.contains("--effort") {
+                args.append(contentsOf: ["--effort", "low"])
+            }
+            if !args.contains("--system-prompt") {
+                args.append(contentsOf: ["--system-prompt", Self.claudeCleanupSystemPrompt])
+            }
+        }
+        return args
     }
 
     private func scheduleSessionRotation(descriptor: AgentDescriptor, key: WorkerKey) {
@@ -396,46 +553,102 @@ public actor ACPAgentPool {
     private func rotateCleanupSession(
         descriptor: AgentDescriptor,
         key: WorkerKey,
-        connection: ACPStdioConnection
+        connection: WarmConnection
     ) async {
-        guard let entry = entries[key], entry.connection === connection, !entry.isBusy else { return }
-        do {
-            let newSession = try await connection.createSession(cwd: "/tmp", timeoutSeconds: 12.0)
-            if let fastModel = Self.pickFastModel(
-                available: newSession.availableModelIDs,
-                preferences: descriptor.acpFastModelPreference
-            ) {
-                _ = try? await connection.setModel(sessionID: newSession.sessionID, modelID: fastModel, timeoutSeconds: 6.0)
+        guard let entry = entries[key],
+              let currentConn = entry.connection,
+              currentConn.isSameInstance(as: connection),
+              !entry.isBusy else { return }
+
+        switch connection {
+        case .acp(let acpConn):
+            do {
+                let newSession = try await acpConn.createSession(cwd: "/tmp", timeoutSeconds: 12.0)
+                if let fastModel = Self.pickFastModel(
+                    available: newSession.availableModelIDs,
+                    preferences: descriptor.acpFastModelPreference
+                ) {
+                    _ = try? await acpConn.setModel(sessionID: newSession.sessionID, modelID: fastModel, timeoutSeconds: 6.0)
+                }
+                _ = try? await acpConn.prompt(
+                    sessionID: newSession.sessionID,
+                    text: Self.cleanupPrimePrompt,
+                    timeoutSeconds: 20.0,
+                    onChunk: { _ in }
+                )
+                if var current = entries[key],
+                   let existingConn = current.connection,
+                   existingConn.isSameInstance(as: connection) {
+                    current.sessionID = newSession.sessionID
+                    current.turnCount = 0
+                    entries[key] = current
+                }
+            } catch {
+                // Keep existing session if background rotation fails.
             }
-            _ = try? await connection.prompt(
-                sessionID: newSession.sessionID,
-                text: Self.cleanupPrimePrompt,
-                timeoutSeconds: 20.0,
-                onChunk: { _ in }
-            )
-            if var current = entries[key], current.connection === connection {
-                current.sessionID = newSession.sessionID
-                current.turnCount = 0
-                entries[key] = current
+
+        case .claudeStreamJSON(let oldClaude):
+            guard let executablePath = ExecutableResolver.resolve(descriptor) else { return }
+            do {
+                let args = Self.claudeLaunchArguments(for: descriptor, purpose: .cleanup)
+                let replacement = try ClaudeStreamJSONConnection(
+                    executablePath: executablePath,
+                    arguments: args,
+                    tracker: processTracker
+                )
+                _ = try await replacement.prompt(
+                    text: "Reply OK now.",
+                    timeoutSeconds: 25.0,
+                    onChunk: { _ in }
+                )
+                guard replacement.isAlive else {
+                    replacement.terminate()
+                    return
+                }
+                if var current = entries[key],
+                   let existingConn = current.connection,
+                   existingConn.isSameInstance(as: connection),
+                   !current.isBusy {
+                    let chosenModel = replacement.reportedModelID ?? descriptor.acpFastModelPreference.first
+                    current.connection = .claudeStreamJSON(replacement)
+                    current.sessionID = replacement.reportedSessionID ?? "claude-stream-\(UUID().uuidString)"
+                    current.activeModelID = chosenModel
+                    current.turnCount = 0
+                    current.state = .ready(modelID: chosenModel)
+                    entries[key] = current
+                    oldClaude.terminate()
+                    notifyState(key: key, state: .ready(modelID: chosenModel))
+                } else {
+                    replacement.terminate()
+                }
+            } catch {
+                // Keep existing live process if background rotation fails.
             }
-        } catch {
-            // Keep existing session if background rotation fails.
         }
     }
 
     private func sendPrompt(
-        on connection: ACPStdioConnection,
+        on connection: WarmConnection,
         sessionID: String,
         prompt: String,
         timeoutSeconds: Double?,
         onChunk: @escaping @Sendable (String) -> Void
     ) async throws -> String {
-        try await connection.prompt(
-            sessionID: sessionID,
-            text: prompt,
-            timeoutSeconds: timeoutSeconds,
-            onChunk: onChunk
-        )
+        switch connection {
+        case .acp(let acpConn):
+            return try await acpConn.prompt(
+                sessionID: sessionID,
+                text: prompt,
+                timeoutSeconds: timeoutSeconds,
+                onChunk: onChunk
+            )
+        case .claudeStreamJSON(let claudeConn):
+            return try await claudeConn.prompt(
+                text: prompt,
+                timeoutSeconds: timeoutSeconds,
+                onChunk: onChunk
+            )
+        }
     }
 
     private func markFailed(key: WorkerKey, reason: String) {
@@ -531,7 +744,7 @@ private final class ACPStdioConnection: @unchecked Sendable {
     private let stderrHandle: FileHandle
     private weak var tracker: ACPProcessTracker?
 
-    private let ioQueue = DispatchQueue(label: "com.omnispeak.acp.io", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.omnicadence.acp.io", qos: .userInitiated)
     private let lock = NSLock()
     private var nextID: Int = 1
     private var pending: [Int: PendingRequest] = [:]
@@ -924,6 +1137,323 @@ private final class ACPStdioConnection: @unchecked Sendable {
                 return req.onChunk
             }
             chunkCallback?(text)
+        }
+    }
+}
+
+// MARK: - Low-level Claude Code Persistent Bidirectional `stream-json` Connection
+
+private final class ClaudeStreamJSONConnection: @unchecked Sendable {
+    private struct ActiveTurn {
+        let token: Int
+        let continuation: CheckedContinuation<String, Error>
+        let onChunk: @Sendable (String) -> Void
+        var collectedText: String
+        var assistantFallbackText: String
+    }
+
+    private let process: Process
+    private let stdinHandle: FileHandle
+    private let stdoutHandle: FileHandle
+    private let stderrHandle: FileHandle
+    private weak var tracker: ACPProcessTracker?
+
+    private let ioQueue = DispatchQueue(label: "com.omnicadence.claude-stream.io", qos: .userInitiated)
+    private let lock = NSLock()
+    private var nextTurnToken: Int = 1
+    private var activeTurn: ActiveTurn?
+    private var lineBuffer = Data()
+    private var stderrSnippet = ""
+    private var closed = false
+    private var _reportedModelID: String?
+    private var _reportedSessionID: String?
+
+    var isAlive: Bool {
+        lock.withLock { !closed } && process.isRunning
+    }
+
+    var reportedModelID: String? {
+        lock.withLock { _reportedModelID }
+    }
+
+    var reportedSessionID: String? {
+        lock.withLock { _reportedSessionID }
+    }
+
+    init(executablePath: String, arguments: [String], tracker: ACPProcessTracker) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        proc.currentDirectoryURL = URL(fileURLWithPath: "/tmp")
+
+        var env = ProcessInfo.processInfo.environment
+        // Strip nested-session guards so Claude CLI boots cleanly even if launched from a dev shell.
+        env.removeValue(forKey: "CLAUDECODE")
+        env.removeValue(forKey: "CLAUDE_CODE_ENTRYPOINT")
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            throw ACPError.notFound
+        }
+
+        self.process = proc
+        self.stdinHandle = inPipe.fileHandleForWriting
+        self.stdoutHandle = outPipe.fileHandleForReading
+        self.stderrHandle = errPipe.fileHandleForReading
+        self.tracker = tracker
+        tracker.register(proc)
+
+        startReading()
+    }
+
+    deinit {
+        terminate()
+    }
+
+    func terminate() {
+        let abandoned: ActiveTurn?
+        let errNote: String
+        let wasClosed: Bool
+        lock.lock()
+        wasClosed = closed
+        closed = true
+        abandoned = activeTurn
+        activeTurn = nil
+        errNote = stderrSnippet
+        lock.unlock()
+
+        if !wasClosed {
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+            try? stdinHandle.close()
+            if process.isRunning {
+                process.terminate()
+            }
+            tracker?.unregister(process)
+        }
+
+        if let abandoned {
+            abandoned.continuation.resume(throwing: ACPError.processExited(errNote))
+        }
+    }
+
+    func prompt(
+        text: String,
+        timeoutSeconds: Double?,
+        onChunk: @escaping @Sendable (String) -> Void
+    ) async throws -> String {
+        try Task.checkCancellation()
+        guard isAlive else { throw ACPError.processExited("Claude warm process is not running") }
+
+        let payload: [String: Any] = [
+            "type": "user",
+            "message": [
+                "role": "user",
+                "content": text,
+            ],
+        ]
+        guard let encoded = try? JSONSerialization.data(withJSONObject: payload),
+              var line = String(data: encoded, encoding: .utf8) else {
+            throw ACPError.protocolError("Failed to serialize Claude stream-json prompt")
+        }
+        line.append("\n")
+        let wireData = Data(line.utf8)
+
+        let turnToken: Int = lock.withLock {
+            let token = nextTurnToken
+            nextTurnToken += 1
+            return token
+        }
+
+        var timeoutItem: DispatchWorkItem?
+        if let timeoutSeconds, timeoutSeconds > 0 {
+            let item = DispatchWorkItem { [weak self] in
+                self?.abortActiveTurn(token: turnToken, error: ACPError.timedOut(timeoutSeconds))
+            }
+            timeoutItem = item
+            ioQueue.asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+        }
+        defer { timeoutItem?.cancel() }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+                let registered: Bool = lock.withLock {
+                    guard !closed, activeTurn == nil else { return false }
+                    activeTurn = ActiveTurn(
+                        token: turnToken,
+                        continuation: continuation,
+                        onChunk: onChunk,
+                        collectedText: "",
+                        assistantFallbackText: ""
+                    )
+                    return true
+                }
+                guard registered else {
+                    continuation.resume(throwing: ACPError.protocolError("Claude warm connection is busy or closed"))
+                    return
+                }
+                ioQueue.async { [weak self] in
+                    guard let self else { return }
+                    do {
+                        try self.stdinHandle.write(contentsOf: wireData)
+                    } catch {
+                        self.abortActiveTurn(token: turnToken, error: ACPError.processExited(error.localizedDescription))
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.abortActiveTurn(token: turnToken, error: ACPError.cancelled)
+        }
+    }
+
+    private func abortActiveTurn(token: Int, error: Error) {
+        let turn: ActiveTurn? = lock.withLock {
+            guard let current = activeTurn, current.token == token else { return nil }
+            activeTurn = nil
+            return current
+        }
+        guard let turn else { return }
+        // Terminate on mid-turn cancel/timeout so trailing stdout from the aborted turn
+        // can never bleed into a subsequent turn. The pool immediately re-warms a clean worker.
+        terminate()
+        turn.continuation.resume(throwing: error)
+    }
+
+    private func startReading() {
+        stdoutHandle.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard let self else { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                self.terminate()
+                return
+            }
+            self.processStdoutChunk(chunk)
+        }
+        stderrHandle.readabilityHandler = { [weak self] handle in
+            let chunk = handle.availableData
+            guard let self else { return }
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: chunk, encoding: .utf8) {
+                self.lock.withLock {
+                    if self.stderrSnippet.count < 2048 {
+                        self.stderrSnippet.append(text)
+                    }
+                }
+            }
+        }
+    }
+
+    private func processStdoutChunk(_ chunk: Data) {
+        var lines: [Data] = []
+        lock.withLock {
+            lineBuffer.append(chunk)
+            let newline = UInt8(ascii: "\n")
+            while let idx = lineBuffer.firstIndex(of: newline) {
+                let line = Data(lineBuffer[lineBuffer.startIndex..<idx])
+                lineBuffer.removeSubrange(lineBuffer.startIndex...idx)
+                if !line.isEmpty {
+                    lines.append(line)
+                }
+            }
+        }
+        for line in lines {
+            handleNDJSONLine(line)
+        }
+    }
+
+    private func handleNDJSONLine(_ line: Data) {
+        guard let root = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = root["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "system":
+            if (root["subtype"] as? String) == "init" {
+                let model = root["model"] as? String
+                let sid = root["session_id"] as? String
+                lock.withLock {
+                    if let model, !model.isEmpty { _reportedModelID = model }
+                    if let sid, !sid.isEmpty { _reportedSessionID = sid }
+                }
+            }
+
+        case "stream_event":
+            guard let event = root["event"] as? [String: Any],
+                  (event["type"] as? String) == "content_block_delta",
+                  let delta = event["delta"] as? [String: Any],
+                  (delta["type"] as? String) == "text_delta",
+                  let text = delta["text"] as? String,
+                  !text.isEmpty else {
+                return
+            }
+            let callback: (@Sendable (String) -> Void)? = lock.withLock {
+                guard var turn = activeTurn else { return nil }
+                turn.collectedText.append(text)
+                activeTurn = turn
+                return turn.onChunk
+            }
+            callback?(text)
+
+        case "assistant":
+            // Fallback capture in case partial stream_event deltas were suppressed.
+            if let message = root["message"] as? [String: Any],
+               let content = message["content"] as? [[String: Any]] {
+                let combined = content.compactMap { block -> String? in
+                    guard (block["type"] as? String) == "text" else { return nil }
+                    return block["text"] as? String
+                }.joined()
+                if !combined.isEmpty {
+                    lock.withLock {
+                        if var turn = activeTurn {
+                            turn.assistantFallbackText = combined
+                            activeTurn = turn
+                        }
+                    }
+                }
+            }
+
+        case "result":
+            let completed: ActiveTurn? = lock.withLock {
+                let current = activeTurn
+                activeTurn = nil
+                return current
+            }
+            guard let completed else { return }
+
+            let isError = (root["is_error"] as? Bool) ?? false
+            let resultField = root["result"] as? String
+            if isError {
+                let message = (resultField?.isEmpty == false ? resultField! : "Claude returned an error")
+                completed.continuation.resume(throwing: ACPError.protocolError(message))
+                return
+            }
+
+            if !completed.collectedText.isEmpty {
+                completed.continuation.resume(returning: completed.collectedText)
+            } else {
+                let fallback = (resultField?.isEmpty == false ? resultField! : completed.assistantFallbackText)
+                if !fallback.isEmpty {
+                    completed.onChunk(fallback)
+                }
+                completed.continuation.resume(returning: fallback)
+            }
+
+        default:
+            break
         }
     }
 }

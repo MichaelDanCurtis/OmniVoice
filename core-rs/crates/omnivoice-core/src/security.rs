@@ -1,7 +1,9 @@
 use url::Url;
 
-pub const ENGINE_AUTH_HEADER: &str = "X-OmniSpeak-Engine-Token";
-pub const ENGINE_AUTH_COOKIE: &str = "omnispeak_engine_token";
+pub const ENGINE_AUTH_HEADER: &str = "X-OmniCadence-Engine-Token";
+pub const LEGACY_ENGINE_AUTH_HEADER: &str = "X-OmniSpeak-Engine-Token";
+pub const ENGINE_AUTH_COOKIE: &str = "omnicadence_engine_token";
+pub const LEGACY_ENGINE_AUTH_COOKIE: &str = "omnispeak_engine_token";
 const ALLOWED_LOCAL_HOSTS: [&str; 4] = ["127.0.0.1", "localhost", "::1", "testserver"];
 
 pub fn extract_hostname(host_header: Option<&str>) -> String {

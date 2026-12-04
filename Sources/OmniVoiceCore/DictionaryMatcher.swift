@@ -6,6 +6,35 @@ import Foundation
 ///    ("nero nook", "neural nook", "nuronook", "neurons" -> "NeroNook") while strictly
 ///    protecting common English words from false-positive replacements.
 public enum DictionaryMatcher {
+    private final class RegexCache: @unchecked Sendable {
+        static let shared = RegexCache()
+        private let lock = NSLock()
+        private var storage: [String: NSRegularExpression] = [:]
+
+        func wordBoundaryRegex(for pattern: String) -> NSRegularExpression? {
+            lock.lock()
+            if let cached = storage[pattern] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let escaped = NSRegularExpression.escapedPattern(for: pattern)
+            let regexPattern = #"(?<!\w)"# + escaped + #"(?!\w)"#
+            guard let compiled = try? NSRegularExpression(pattern: regexPattern, options: [.caseInsensitive]) else {
+                return nil
+            }
+
+            lock.lock()
+            if storage.count >= 512 {
+                storage.removeAll(keepingCapacity: true)
+            }
+            storage[pattern] = compiled
+            lock.unlock()
+            return compiled
+        }
+    }
+
     private struct CompiledEntry {
         let canonical: String
         let canonicalCompact: String
@@ -95,9 +124,7 @@ public enum DictionaryMatcher {
         exactRules.sort { $0.pattern.count > $1.pattern.count }
 
         for rule in exactRules {
-            let escaped = NSRegularExpression.escapedPattern(for: rule.pattern)
-            let pattern = #"(?<!\w)"# + escaped + #"(?!\w)"#
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+            if let regex = RegexCache.shared.wordBoundaryRegex(for: rule.pattern) {
                 let ns = current as NSString
                 current = regex.stringByReplacingMatches(
                     in: current,
@@ -338,16 +365,20 @@ public enum DictionaryMatcher {
     }
 
     private static func splitOuterPunctuation(_ token: String) -> (lead: String, core: String, trail: String) {
-        var chars = Array(token)
-        var lead = ""
-        while let first = chars.first, first.unicodeScalars.allSatisfy({ outerPunctuation.contains($0) }) {
-            lead.append(chars.removeFirst())
+        var start = token.startIndex
+        var end = token.endIndex
+        while start < end, token[start].unicodeScalars.allSatisfy({ outerPunctuation.contains($0) }) {
+            start = token.index(after: start)
         }
-        var trail = ""
-        while let last = chars.last, last.unicodeScalars.allSatisfy({ outerPunctuation.contains($0) }) {
-            trail.insert(chars.removeLast(), at: trail.startIndex)
+        while end > start {
+            let prev = token.index(before: end)
+            if token[prev].unicodeScalars.allSatisfy({ outerPunctuation.contains($0) }) {
+                end = prev
+            } else {
+                break
+            }
         }
-        return (lead, String(chars), trail)
+        return (String(token[..<start]), String(token[start..<end]), String(token[end...]))
     }
 
     private static func levenshtein(_ lhs: String, _ rhs: String) -> Int {

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A learned mapping: the text OmniSpeak inserted (`from`) → the user's corrected form (`to`).
+/// A learned mapping: the text OmniCadence inserted (`from`) → the user's corrected form (`to`).
 public struct LearnedCorrection: Equatable, Sendable {
     public let from: String
     public let to: String
@@ -10,16 +10,16 @@ public struct LearnedCorrection: Equatable, Sendable {
     }
 }
 
-/// Pure logic that decides whether an edit to OmniSpeak's inserted text is a vocabulary
+/// Pure logic that decides whether an edit to OmniCadence's inserted text is a vocabulary
 /// correction worth learning. Deterministic and side-effect-free so it's fully unit-tested;
 /// the Accessibility plumbing that feeds it lives in `CorrectionWatcher` (app layer).
 public enum CorrectionClassifier {
     private static let outerPunctuation = CharacterSet(charactersIn: ".,!?;:\"'`“”‘’()[]{}")
 
     /// - Parameters:
-    ///   - before: the field value right after OmniSpeak inserted.
+    ///   - before: the field value right after OmniCadence inserted.
     ///   - after: the field value now.
-    ///   - insertedRange: the range OmniSpeak wrote within `before`.
+    ///   - insertedRange: the range OmniCadence wrote within `before`.
     /// - Returns: a `LearnedCorrection` when the edit is a vocabulary fix that
     ///   overlaps the inserted span; otherwise nil.
     public static func classify(before: String, after: String, insertedRange: Range<String.Index>) -> LearnedCorrection? {
@@ -86,7 +86,7 @@ public enum CorrectionClassifier {
             }
         }
 
-        // The edit must overlap the span OmniSpeak inserted.
+        // The edit must overlap the span OmniCadence inserted.
         let changeStartIdx = before.index(before.startIndex, offsetBy: beforeStart)
         let changeEndIdx = before.index(before.startIndex, offsetBy: beforeEnd)
         guard changeStartIdx < insertedRange.upperBound, insertedRange.lowerBound < changeEndIdx else { return nil }
@@ -106,9 +106,11 @@ public enum CorrectionClassifier {
 
     /// A correction is vocabulary-like (worth learning) when the corrected word carries an
     /// uppercase signal (proper noun / brand like "Figma", "SwiftUI", "NeroNook", "macOS")
-    /// OR is a single word that isn't a common English word.
+    /// OR is a single word that isn't a common English word — never a URL, query string,
+    /// email address, or browser address-bar domain autocomplete.
     public static func isLikelyVocabulary(_ word: String) -> Bool {
-        guard tokenCount(word) == 1, word.count >= 2 else { return false }
+        guard tokenCount(word) == 1, word.count >= 2, word.count <= 48 else { return false }
+        if looksLikeURLOrDomain(word) { return false }
         if word.dropFirst().contains(where: { $0.isUppercase }) { return true } // internal caps: SwiftUI, NeroNook, macOS
         if word.first?.isUppercase == true {
             // Capitalized common word at sentence start (e.g. "There" -> "Their") shouldn't be learned.
@@ -116,6 +118,38 @@ public enum CorrectionClassifier {
             return true
         }
         return !commonWords.contains(word.lowercased())
+    }
+
+    private static let blockedAutoLearnTLDs: Set<String> = [
+        "com", "org", "net", "io", "app", "dev", "ai", "co", "gov", "edu",
+        "me", "tv", "gg", "xyz", "info", "biz", "uk", "ca", "de", "fr", "jp",
+    ]
+
+    /// Detects URLs, search query strings, file paths, emails, and browser address-bar
+    /// domain autocompletes (e.g. `google.com/search?q=...`, `omnivoice.app`) that must
+    /// never be auto-learned into the Personal Dictionary.
+    public static func looksLikeURLOrDomain(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.contains("://")
+            || lower.hasPrefix("www.")
+            || trimmed.contains("/")
+            || trimmed.contains("?")
+            || trimmed.contains("&")
+            || trimmed.contains("=")
+            || trimmed.contains("%")
+            || trimmed.contains("@")
+        {
+            return true
+        }
+        if let dotIdx = lower.lastIndex(of: ".") {
+            let tld = String(lower[lower.index(after: dotIdx)...])
+            if blockedAutoLearnTLDs.contains(tld) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func isLikelyProperNounPhrase(_ phrase: String) -> Bool {

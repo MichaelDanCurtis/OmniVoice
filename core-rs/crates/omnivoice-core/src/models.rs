@@ -102,6 +102,30 @@ const MODEL_SPECS: &[ModelSpec] = &[
         license: "CC-BY-4.0",
     },
     ModelSpec {
+        provider_id: "lfm3-audio-2b",
+        label: "LFM3-Audio-2B Omni (Rust ONNX)",
+        repo_id: "LiquidAI/LFM3-Audio-2B-ONNX",
+        folder_name: "lfm3-audio-2b-onnx",
+        category: "asr",
+        recommendation: "omni",
+        detail: "All-in-one Rust ONNX model: ASR, grammar/spelling, translation, intent/tool calls, and 24 kHz spoken replies.",
+        size: "~2.7 GB",
+        precision: "ONNX Q4 + FP32",
+        license: "LFM-1.0",
+    },
+    ModelSpec {
+        provider_id: "lfm3-omni-2b",
+        label: "LFM3-Omni-2B (Eyes + Ears + Mouth · ONNX)",
+        repo_id: "LiquidAI/LFM3-Omni-2B-ONNX",
+        folder_name: "lfm3-omni-2b-onnx",
+        category: "asr",
+        recommendation: "omni",
+        detail: "Eyes + Ears + Mouth in 1 Rust ONNX model: ASR, grammar/spelling, screenshots/vision, translation, routing, and 24 kHz TTS.",
+        size: "~2.9 GB",
+        precision: "ONNX Q4 + Q8 Vision",
+        license: "LFM-1.0",
+    },
+    ModelSpec {
         provider_id: "sortformer-coreml-ane",
         label: "Sortformer Diarizer (CoreML ANE)",
         repo_id: "FluidInference/speaker-diarization-coreml",
@@ -139,10 +163,60 @@ const MODEL_SPECS: &[ModelSpec] = &[
     },
 ];
 
+pub const LFM3_AUDIO_PROVIDER_ID: &str = "lfm3-audio-2b";
+pub const LFM3_OMNI_PROVIDER_ID: &str = "lfm3-omni-2b";
+
+pub fn is_lfm3_provider_id(id: &str) -> bool {
+    let canonical = canonical_provider_id(id);
+    canonical == LFM3_AUDIO_PROVIDER_ID || canonical == LFM3_OMNI_PROVIDER_ID
+}
+
+pub const LFM3_AUDIO_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "processor_config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "chat_template.jinja",
+    "audio_tokenizer/config.json",
+    "onnx/audio_encoder.onnx",
+    "onnx/audio_encoder.onnx_data",
+    "onnx/decoder_q4.onnx",
+    "onnx/decoder_q4.onnx_data",
+    "onnx/depth_decoder.onnx",
+    "onnx/depth_decoder.onnx_data",
+    "onnx/codec_decoder.onnx",
+    "onnx/codec_decoder.onnx_data",
+];
+
+pub const LFM3_OMNI_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "processor_config.json",
+    "preprocessor_config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "audio_tokenizer/config.json",
+    "onnx/audio_encoder.onnx",
+    "onnx/audio_encoder.onnx_data",
+    "onnx/vision_encoder_q8.onnx",
+    "onnx/vision_encoder_q8.onnx_data",
+    "onnx/decoder_q4.onnx",
+    "onnx/decoder_q4.onnx_data",
+    "onnx/depth_decoder.onnx",
+    "onnx/depth_decoder.onnx_data",
+    "onnx/codec_decoder.onnx",
+    "onnx/codec_decoder.onnx_data",
+];
+
 pub fn canonical_provider_id(id: &str) -> &str {
     match id.trim() {
         "qwen3-1.7b-mlx-4bit" => "qwen3-1.7b-gguf-q4",
         "qwen3-4b-instruct-mlx-4bit" => "qwen3-4b-instruct-gguf-q4",
+        "lfm3-audio-2b-onnx" => LFM3_AUDIO_PROVIDER_ID,
+        "lfm3-omni-2b-onnx" => LFM3_OMNI_PROVIDER_ID,
         other => other,
     }
 }
@@ -235,6 +309,68 @@ impl ModelManager {
         candidates.into_iter().next()
     }
 
+    pub fn lfm3_audio_dir(&self) -> PathBuf {
+        self.model_root.join("lfm3-audio-2b-onnx")
+    }
+
+    pub fn lfm3_omni_dir(&self) -> PathBuf {
+        self.model_root.join("lfm3-omni-2b-onnx")
+    }
+
+    pub fn required_files_for_lfm3(&self, provider_id: &str) -> &'static [&'static str] {
+        if canonical_provider_id(provider_id) == LFM3_OMNI_PROVIDER_ID {
+            LFM3_OMNI_REQUIRED_FILES
+        } else {
+            LFM3_AUDIO_REQUIRED_FILES
+        }
+    }
+
+    pub fn dir_for_lfm3(&self, provider_id: &str) -> PathBuf {
+        if canonical_provider_id(provider_id) == LFM3_OMNI_PROVIDER_ID {
+            self.lfm3_omni_dir()
+        } else {
+            self.lfm3_audio_dir()
+        }
+    }
+
+    pub fn missing_lfm3_files(&self, provider_id: &str) -> Vec<String> {
+        let dir = self.dir_for_lfm3(provider_id);
+        self.required_files_for_lfm3(provider_id)
+            .iter()
+            .filter(|rel| {
+                let path = dir.join(rel);
+                !path.is_file() || std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true)
+            })
+            .map(|rel| (*rel).to_string())
+            .collect()
+    }
+
+    pub fn is_lfm3_installed(&self, provider_id: &str) -> bool {
+        self.missing_lfm3_files(provider_id).is_empty()
+    }
+
+    pub fn missing_lfm3_audio_files(&self) -> Vec<String> {
+        if self.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID) {
+            return Vec::new();
+        }
+        self.missing_lfm3_files(LFM3_AUDIO_PROVIDER_ID)
+    }
+
+    pub fn is_lfm3_audio_installed(&self) -> bool {
+        self.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID) || self.is_lfm3_installed(LFM3_AUDIO_PROVIDER_ID)
+    }
+
+    /// Resolves the best active LFM3 bundle (prefers `lfm3-omni-2b` when installed, else `lfm3-audio-2b`).
+    pub fn preferred_lfm3_bundle(&self) -> (&'static str, PathBuf, bool) {
+        if self.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID) {
+            (LFM3_OMNI_PROVIDER_ID, self.lfm3_omni_dir(), true)
+        } else if self.is_lfm3_installed(LFM3_AUDIO_PROVIDER_ID) {
+            (LFM3_AUDIO_PROVIDER_ID, self.lfm3_audio_dir(), true)
+        } else {
+            (LFM3_OMNI_PROVIDER_ID, self.lfm3_omni_dir(), false)
+        }
+    }
+
     pub fn queue_download(&self, provider_id: &str) -> Result<ModelDownloadStatus, ModelError> {
         let spec = find_spec(provider_id)
             .ok_or_else(|| ModelError::UnknownProvider(provider_id.to_string()))?;
@@ -257,7 +393,9 @@ impl ModelManager {
             });
         }
 
-        let msg = if spec.category == "asr" || spec.category == "diarization" {
+        let msg = if !is_lfm3_provider_id(spec.provider_id)
+            && (spec.category == "asr" || spec.category == "diarization")
+        {
             "Checking CoreML Neural Engine model metadata...".to_string()
         } else {
             format!("Starting download for {}...", spec.label)
@@ -286,6 +424,17 @@ impl ModelManager {
         let spec = find_spec(provider_id)
             .ok_or_else(|| ModelError::UnknownProvider(provider_id.to_string()))?;
         let target_dir = self.model_root.join(spec.folder_name);
+
+        if is_lfm3_provider_id(spec.provider_id) {
+            let res = self.download_lfm3_audio_bundle(client, spec, hf_token).await;
+            return match res {
+                Ok(status) => Ok(status),
+                Err(err) => {
+                    self.set_download_state(spec.provider_id, "failed", Some(err.to_string()));
+                    Err(err)
+                }
+            };
+        }
 
         if spec.category == "asr" || spec.category == "diarization" {
             let revision = match self.fetch_repo_metadata(client, spec.repo_id, hf_token).await {
@@ -419,6 +568,114 @@ impl ModelManager {
             message: Some(done_msg),
             local_path: target_dir.to_string_lossy().into_owned(),
             revision: meta.sha,
+        })
+    }
+
+    async fn download_lfm3_audio_bundle(
+        &self,
+        client: &reqwest::Client,
+        spec: &ModelSpec,
+        hf_token: Option<&str>,
+    ) -> Result<ModelDownloadStatus, ModelError> {
+        let meta = self
+            .fetch_repo_metadata(client, spec.repo_id, hf_token)
+            .await
+            .ok();
+        let target_dir = self.model_root.join(spec.folder_name);
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| ModelError::Io(format!("create {}: {e}", target_dir.display())))?;
+
+        let required_files = self.required_files_for_lfm3(spec.provider_id);
+        let total_files = required_files.len();
+        for (idx, rel) in required_files.iter().enumerate() {
+            let final_path = target_dir.join(rel);
+            if final_path.is_file()
+                && std::fs::metadata(&final_path)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(parent) = final_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| ModelError::Io(format!("create {}: {e}", parent.display())))?;
+            }
+
+            let part_path = target_dir.join(format!("{rel}.part"));
+            let download_url = format!(
+                "{}/{}/resolve/main/{}",
+                self.hf_base_url, spec.repo_id, rel
+            );
+            let mut req = client.get(&download_url);
+            if let Some(headers) = hf_auth_headers(hf_token) {
+                req = req.headers(headers);
+            }
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| ModelError::Http(e.to_string()))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(ModelError::Http(format!("HTTP {status} for {rel}: {body}")));
+            }
+
+            let total_bytes = resp.content_length();
+            let mut downloaded: u64 = 0;
+            let mut file = std::fs::File::create(&part_path)
+                .map_err(|e| ModelError::Io(format!("create {}: {e}", part_path.display())))?;
+
+            let display_name = format!("[{}/{}] {}", idx + 1, total_files, rel);
+            self.set_download_state(
+                spec.provider_id,
+                "downloading",
+                Some(format!("Downloading {display_name}...")),
+            );
+
+            let write_result: Result<(), ModelError> = async {
+                use std::io::Write;
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| ModelError::Http(e.to_string()))?
+                {
+                    file.write_all(&chunk)
+                        .map_err(|e| ModelError::Io(format!("write {}: {e}", part_path.display())))?;
+                    downloaded += chunk.len() as u64;
+                    let msg = format_progress_message(&display_name, downloaded, total_bytes);
+                    self.set_download_state(spec.provider_id, "downloading", Some(msg));
+                }
+                file.flush()
+                    .map_err(|e| ModelError::Io(format!("flush {}: {e}", part_path.display())))?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = write_result {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(err);
+            }
+
+            std::fs::rename(&part_path, &final_path).map_err(|e| {
+                let _ = std::fs::remove_file(&part_path);
+                ModelError::Io(format!("rename to {}: {e}", final_path.display()))
+            })?;
+        }
+
+        let rev = meta.and_then(|m| m.sha);
+        if let Some(ref sha) = rev {
+            let _ = std::fs::write(target_dir.join(REVISION_MARKER_FILE), sha.as_bytes());
+        }
+
+        let done_msg = "LFM3-Audio-2B ONNX bundle ready".to_string();
+        self.set_download_state(spec.provider_id, "completed", Some(done_msg.clone()));
+
+        Ok(ModelDownloadStatus {
+            provider_id: spec.provider_id.to_string(),
+            state: "completed".to_string(),
+            message: Some(done_msg),
+            local_path: target_dir.to_string_lossy().into_owned(),
+            revision: rev,
         })
     }
 
@@ -588,6 +845,9 @@ impl ModelManager {
     }
 
     fn is_spec_installed(&self, spec: &ModelSpec) -> bool {
+        if is_lfm3_provider_id(spec.provider_id) {
+            return self.is_lfm3_installed(spec.provider_id);
+        }
         let target_dir = self.model_root.join(spec.folder_name);
         directory_has_files(&target_dir)
             || fluid_audio_cache_dir(spec.folder_name)
@@ -645,6 +905,8 @@ impl ModelManager {
             update_available: None,
             missing_files: if installed {
                 Vec::new()
+            } else if is_lfm3_provider_id(spec.provider_id) {
+                self.missing_lfm3_files(spec.provider_id)
             } else {
                 vec![spec.folder_name.to_string()]
             },
@@ -725,7 +987,7 @@ fn default_model_root() -> PathBuf {
         return PathBuf::from(home)
             .join("Library")
             .join("Application Support")
-            .join("OmniSpeak")
+            .join("OmniCadence")
             .join("Models");
     }
     PathBuf::from("models")

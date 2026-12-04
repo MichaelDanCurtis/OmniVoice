@@ -193,28 +193,7 @@ final class RecordingCuePlayer {
     }
 
     private func wavData(pcmSamples: [Int16]) -> Data {
-        let byteRate = sampleRate * 2
-        let dataByteCount = pcmSamples.count * 2
-        let chunkSize = 36 + dataByteCount
-
-        var data = Data()
-        data.appendASCII("RIFF")
-        data.appendLittleEndianUInt32(UInt32(chunkSize))
-        data.appendASCII("WAVE")
-        data.appendASCII("fmt ")
-        data.appendLittleEndianUInt32(16)
-        data.appendLittleEndianUInt16(1)
-        data.appendLittleEndianUInt16(1)
-        data.appendLittleEndianUInt32(UInt32(sampleRate))
-        data.appendLittleEndianUInt32(UInt32(byteRate))
-        data.appendLittleEndianUInt16(2)
-        data.appendLittleEndianUInt16(16)
-        data.appendASCII("data")
-        data.appendLittleEndianUInt32(UInt32(dataByteCount))
-        for sample in pcmSamples {
-            data.appendLittleEndianInt16(sample)
-        }
-        return data
+        PCM16WAVEncoder.encode(samples: pcmSamples, sampleRate: sampleRate)
     }
 }
 
@@ -228,26 +207,5 @@ private extension RecordingCuePlayer.CueKind {
         case .empty:
             return .empty
         }
-    }
-}
-
-private extension Data {
-    mutating func appendASCII(_ string: String) {
-        append(contentsOf: string.utf8)
-    }
-
-    mutating func appendLittleEndianUInt16(_ value: UInt16) {
-        var littleEndian = value.littleEndian
-        Swift.withUnsafeBytes(of: &littleEndian) { append(contentsOf: $0) }
-    }
-
-    mutating func appendLittleEndianInt16(_ value: Int16) {
-        var littleEndian = value.littleEndian
-        Swift.withUnsafeBytes(of: &littleEndian) { append(contentsOf: $0) }
-    }
-
-    mutating func appendLittleEndianUInt32(_ value: UInt32) {
-        var littleEndian = value.littleEndian
-        Swift.withUnsafeBytes(of: &littleEndian) { append(contentsOf: $0) }
     }
 }

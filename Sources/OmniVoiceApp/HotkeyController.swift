@@ -16,6 +16,38 @@ final class HotkeyController {
         case bubbleCopy
         case bubbleDismiss
         case teachCorrectionPressed
+        case retroCapturePressed
+        case targetLockPressed
+        case walkieTalkiePressed
+        case commandModePressed
+        case scrawlPressed
+        case voiceMacroPressed(String)
+
+        var dedupeKey: String {
+            switch self {
+            case .dictationPressed: "dictationPressed"
+            case .dictationReleased: "dictationReleased"
+            case .stylePressed: "stylePressed"
+            case .hotMenuPressed: "hotMenuPressed"
+            case .hotMenuReleased: "hotMenuReleased"
+            case .transcriptCachePressed: "transcriptCachePressed"
+            case .bubbleInsert: "bubbleInsert"
+            case .bubbleCopy: "bubbleCopy"
+            case .bubbleDismiss: "bubbleDismiss"
+            case .teachCorrectionPressed: "teachCorrectionPressed"
+            case .retroCapturePressed: "retroCapturePressed"
+            case .targetLockPressed: "targetLockPressed"
+            case .walkieTalkiePressed: "walkieTalkiePressed"
+            case .commandModePressed: "commandModePressed"
+            case .scrawlPressed: "scrawlPressed"
+            case .voiceMacroPressed(let id): "voiceMacroPressed:\(id)"
+            }
+        }
+    }
+
+    private enum DeliverySource {
+        case carbon
+        case nsEvent
     }
 
     enum HotkeyError: Error {
@@ -34,13 +66,37 @@ final class HotkeyController {
     private var bubbleCopyHotkey: EventHotKeyRef?
     private var bubbleDismissHotkey: EventHotKeyRef?
     private var teachCorrectionHotkey: EventHotKeyRef?   // fixed ⌃⌥T
+    private var retroCaptureHotkey: EventHotKeyRef?
+    private var targetLockHotkey: EventHotKeyRef?
+    private var walkieTalkieHotkey: EventHotKeyRef?
+    private var commandModeHotkey: EventHotKeyRef?
+    private var scrawlHotkey: EventHotKeyRef?
+    private var voiceMacroHotkeys: [UInt32: (macroID: String, ref: EventHotKeyRef)] = [:]
     private var eventHandler: EventHandlerRef?
+    private struct ExtraModifierChord {
+        let binding: HotkeyBinding
+        let event: Event
+        var isActive: Bool = false
+    }
+
     private var dictationModifierChords: [HotkeyBinding] = []
     private var styleModifierChord: HotkeyBinding?
     private var hotMenuModifierChord: HotkeyBinding?
     private var transcriptCacheModifierChord: HotkeyBinding?
+    private var extraModifierChords: [ExtraModifierChord] = []
+    private struct ExtendedKeyEntry {
+        let binding: HotkeyBinding
+        let pressedEvent: Event
+        let releasedEvent: Event?
+    }
+
     private var localModifierMonitor: Any?
     private var globalModifierMonitor: Any?
+    private var localExtendedKeyMonitor: Any?
+    private var globalExtendedKeyMonitor: Any?
+    private var extendedKeyBindings: [ExtendedKeyEntry] = []
+    private var activeExtendedBindings: Set<HotkeyBinding> = []
+    private var lastDeliveredEvent: [String: (source: DeliverySource, timestamp: TimeInterval)] = [:]
     private var activeDictationModifierChord: UInt32?
     private var isStyleModifierActive = false
     private var isHotMenuModifierActive = false
@@ -52,7 +108,13 @@ final class HotkeyController {
         additionalDictation: [HotkeyBinding],
         style: HotkeyBinding,
         hotMenu: HotkeyBinding,
-        transcriptCache: HotkeyBinding
+        transcriptCache: HotkeyBinding,
+        retroCapture: HotkeyBinding = .defaultRetroCapture,
+        targetLock: HotkeyBinding = .defaultTargetLock,
+        walkieTalkie: HotkeyBinding? = nil,
+        commandMode: HotkeyBinding? = nil,
+        scrawl: HotkeyBinding? = nil,
+        voiceMacros: [(id: String, binding: HotkeyBinding)] = []
     ) throws {
         guard !isRegistered else { return }
 
@@ -100,88 +162,172 @@ final class HotkeyController {
         }
 
         for (index, binding) in dictationBindings.enumerated() where !binding.isModifierOnly {
-            let dictationID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: UInt32(index == 0 ? 1 : 100 + index))
-            var hotkeyRef: EventHotKeyRef?
-            let dictationStatus = RegisterEventHotKey(
-                binding.keyCode,
-                binding.modifiers,
-                dictationID,
-                GetApplicationEventTarget(),
-                UInt32(kEventHotKeyExclusive),
-                &hotkeyRef
+            let ref = registerKeyBinding(
+                binding,
+                carbonID: UInt32(index == 0 ? 1 : 100 + index),
+                pressedEvent: .dictationPressed,
+                releasedEvent: .dictationReleased
             )
-            guard dictationStatus == noErr else {
-                unregister()
-                throw HotkeyError.registrationFailed(dictationStatus)
-            }
             if index == 0 {
-                dictationHotkey = hotkeyRef
-            } else {
-                additionalDictationHotkeys.append(hotkeyRef)
+                dictationHotkey = ref
+            } else if let ref {
+                additionalDictationHotkeys.append(ref)
             }
         }
 
         if !style.isModifierOnly {
-            let styleID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: 2)
-            let styleStatus = RegisterEventHotKey(
-                style.keyCode,
-                style.modifiers,
-                styleID,
-                GetApplicationEventTarget(),
-                UInt32(kEventHotKeyExclusive),
-                &styleHotkey
+            styleHotkey = registerKeyBinding(
+                style,
+                carbonID: 2,
+                pressedEvent: .stylePressed,
+                releasedEvent: nil
             )
-            guard styleStatus == noErr else {
-                unregister()
-                throw HotkeyError.registrationFailed(styleStatus)
-            }
         }
 
         if !hotMenu.isModifierOnly {
-            let hotMenuID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: 3)
-            let hotMenuStatus = RegisterEventHotKey(
-                hotMenu.keyCode,
-                hotMenu.modifiers,
-                hotMenuID,
-                GetApplicationEventTarget(),
-                UInt32(kEventHotKeyExclusive),
-                &hotMenuHotkey
+            hotMenuHotkey = registerKeyBinding(
+                hotMenu,
+                carbonID: 3,
+                pressedEvent: .hotMenuPressed,
+                releasedEvent: .hotMenuReleased
             )
-            guard hotMenuStatus == noErr else {
-                unregister()
-                throw HotkeyError.registrationFailed(hotMenuStatus)
-            }
         }
 
         if !transcriptCache.isModifierOnly {
-            let transcriptCacheID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: 4)
-            let transcriptCacheStatus = RegisterEventHotKey(
-                transcriptCache.keyCode,
-                transcriptCache.modifiers,
-                transcriptCacheID,
-                GetApplicationEventTarget(),
-                UInt32(kEventHotKeyExclusive),
-                &transcriptCacheHotkey
+            transcriptCacheHotkey = registerKeyBinding(
+                transcriptCache,
+                carbonID: 4,
+                pressedEvent: .transcriptCachePressed,
+                releasedEvent: nil
             )
-            guard transcriptCacheStatus == noErr else {
-                unregister()
-                throw HotkeyError.registrationFailed(transcriptCacheStatus)
+        }
+
+        // Fixed teach-correction hotkey: ⌃⌥T (keyCode 17, control+option = 6144). Best-effort
+        // — if the combo is taken, teaching is still available; auto-detect is the primary path.
+        let teachID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: 8)
+        RegisterEventHotKey(17, 6_144, teachID, GetApplicationEventTarget(), 0, &teachCorrectionHotkey)
+
+        // Configurable 15-second Time Machine retro-capture hotkey (default ⌃⌥R).
+        if retroCapture.isModifierOnly {
+            extraModifierChords.append(ExtraModifierChord(binding: retroCapture, event: .retroCapturePressed))
+        } else {
+            retroCaptureHotkey = registerKeyBinding(
+                retroCapture,
+                carbonID: 9,
+                pressedEvent: .retroCapturePressed,
+                releasedEvent: nil
+            )
+        }
+
+        // Configurable Target-Lock dictation hotkey (default ⌃⌥L).
+        if targetLock.isModifierOnly {
+            extraModifierChords.append(ExtraModifierChord(binding: targetLock, event: .targetLockPressed))
+        } else {
+            targetLockHotkey = registerKeyBinding(
+                targetLock,
+                carbonID: 10,
+                pressedEvent: .targetLockPressed,
+                releasedEvent: nil
+            )
+        }
+
+        // Optional Ember Walkie-Talkie loop toggle hotkey.
+        if let walkieTalkie {
+            if walkieTalkie.isModifierOnly {
+                extraModifierChords.append(ExtraModifierChord(binding: walkieTalkie, event: .walkieTalkiePressed))
+            } else {
+                walkieTalkieHotkey = registerKeyBinding(
+                    walkieTalkie,
+                    carbonID: 11,
+                    pressedEvent: .walkieTalkiePressed,
+                    releasedEvent: nil
+                )
+            }
+        }
+
+        // Optional Command Mode toggle hotkey.
+        if let commandMode {
+            if commandMode.isModifierOnly {
+                extraModifierChords.append(ExtraModifierChord(binding: commandMode, event: .commandModePressed))
+            } else {
+                commandModeHotkey = registerKeyBinding(
+                    commandMode,
+                    carbonID: 12,
+                    pressedEvent: .commandModePressed,
+                    releasedEvent: nil
+                )
+            }
+        }
+
+        // Optional Scrawl Quick HUD & Capture toggle hotkey.
+        if let scrawl {
+            if scrawl.isModifierOnly {
+                extraModifierChords.append(ExtraModifierChord(binding: scrawl, event: .scrawlPressed))
+            } else {
+                scrawlHotkey = registerKeyBinding(
+                    scrawl,
+                    carbonID: 13,
+                    pressedEvent: .scrawlPressed,
+                    releasedEvent: nil
+                )
             }
         }
 
         if dictationBindings.contains(where: \.isModifierOnly)
             || style.isModifierOnly
             || hotMenu.isModifierOnly
-            || transcriptCache.isModifierOnly {
+            || transcriptCache.isModifierOnly
+            || !extraModifierChords.isEmpty {
             installModifierMonitors()
         }
 
-        // Fixed teach-correction hotkey: ⌃⌥T (keyCode 17, control+option = 6144). Best-effort
-        // — if the combo is taken, teaching is still available; auto-detect is the primary path.
-        let teachID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: 8)
-        RegisterEventHotKey(17, 6_144, teachID, GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &teachCorrectionHotkey)
+        // Optional per-macro hotkeys (IDs 300+).
+        for (offset, entry) in voiceMacros.enumerated() where !entry.binding.isModifierOnly {
+            let carbonID = UInt32(300 + offset)
+            if let ref = registerKeyBinding(
+                entry.binding,
+                carbonID: carbonID,
+                pressedEvent: .voiceMacroPressed(entry.id),
+                releasedEvent: nil
+            ) {
+                voiceMacroHotkeys[carbonID] = (macroID: entry.id, ref: ref)
+            }
+        }
+
+        if !extendedKeyBindings.isEmpty {
+            installExtendedKeyMonitors()
+        }
 
         isRegistered = true
+    }
+
+    /// Registers a non-modifier-only hotkey with Carbon (when supported) AND installs a
+    /// passive AppKit `NSEvent` fallback entry. On macOS, Carbon `RegisterEventHotKey` silently
+    /// ignores `F1`–`F20` `CGEvent`s emitted without `CGEventFlags.maskSecondaryFn` (common with
+    /// macro pads like StreamPad, mouse drivers, and Stream Deck) as well as hotkeys pressed
+    /// while Caps Lock is active; the `NSEvent` monitor catches those seamlessly while remaining
+    /// deduplicated against Carbon when both paths see an event.
+    private func registerKeyBinding(
+        _ binding: HotkeyBinding,
+        carbonID: UInt32,
+        pressedEvent: Event,
+        releasedEvent: Event?
+    ) -> EventHotKeyRef? {
+        extendedKeyBindings.append(
+            ExtendedKeyEntry(binding: binding, pressedEvent: pressedEvent, releasedEvent: releasedEvent)
+        )
+        guard !binding.isUnicodeFunctionKey else { return nil }
+        let hotkeyID = EventHotKeyID(signature: OSType(0x4F4D4E49), id: carbonID)
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            binding.keyCode,
+            binding.modifiers,
+            hotkeyID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        return status == noErr ? ref : nil
     }
 
     func unregister() {
@@ -207,6 +353,30 @@ final class HotkeyController {
             UnregisterEventHotKey(teachCorrectionHotkey)
         }
         teachCorrectionHotkey = nil
+        if let retroCaptureHotkey {
+            UnregisterEventHotKey(retroCaptureHotkey)
+        }
+        retroCaptureHotkey = nil
+        if let targetLockHotkey {
+            UnregisterEventHotKey(targetLockHotkey)
+        }
+        targetLockHotkey = nil
+        if let walkieTalkieHotkey {
+            UnregisterEventHotKey(walkieTalkieHotkey)
+        }
+        walkieTalkieHotkey = nil
+        if let commandModeHotkey {
+            UnregisterEventHotKey(commandModeHotkey)
+        }
+        commandModeHotkey = nil
+        if let scrawlHotkey {
+            UnregisterEventHotKey(scrawlHotkey)
+        }
+        scrawlHotkey = nil
+        for (_, entry) in voiceMacroHotkeys {
+            UnregisterEventHotKey(entry.ref)
+        }
+        voiceMacroHotkeys.removeAll()
         if let eventHandler {
             RemoveEventHandler(eventHandler)
         }
@@ -215,6 +385,12 @@ final class HotkeyController {
         }
         if let globalModifierMonitor {
             NSEvent.removeMonitor(globalModifierMonitor)
+        }
+        if let localExtendedKeyMonitor {
+            NSEvent.removeMonitor(localExtendedKeyMonitor)
+        }
+        if let globalExtendedKeyMonitor {
+            NSEvent.removeMonitor(globalExtendedKeyMonitor)
         }
         dictationHotkey = nil
         additionalDictationHotkeys = []
@@ -226,8 +402,14 @@ final class HotkeyController {
         styleModifierChord = nil
         hotMenuModifierChord = nil
         transcriptCacheModifierChord = nil
+        extraModifierChords.removeAll()
         localModifierMonitor = nil
         globalModifierMonitor = nil
+        localExtendedKeyMonitor = nil
+        globalExtendedKeyMonitor = nil
+        extendedKeyBindings.removeAll()
+        activeExtendedBindings.removeAll()
+        lastDeliveredEvent.removeAll()
         activeDictationModifierChord = nil
         isStyleModifierActive = false
         isHotMenuModifierActive = false
@@ -235,23 +417,47 @@ final class HotkeyController {
         isRegistered = false
     }
 
+    private func emit(_ event: Event, from source: DeliverySource) {
+        let key = event.dedupeKey
+        let now = Date.timeIntervalSinceReferenceDate
+        if let previous = lastDeliveredEvent[key],
+           previous.source != source,
+           now - previous.timestamp < 0.08 {
+            return
+        }
+        lastDeliveredEvent[key] = (source: source, timestamp: now)
+        onEvent?(event)
+    }
+
     private func handle(hotkeyID: EventHotKeyID, kind: UInt32) {
         if hotkeyID.id == 1 || (100..<200).contains(hotkeyID.id) {
-            onEvent?(kind == UInt32(kEventHotKeyPressed) ? .dictationPressed : .dictationReleased)
+            emit(kind == UInt32(kEventHotKeyPressed) ? .dictationPressed : .dictationReleased, from: .carbon)
         } else if hotkeyID.id == 2, kind == UInt32(kEventHotKeyPressed) {
-            onEvent?(.stylePressed)
+            emit(.stylePressed, from: .carbon)
         } else if hotkeyID.id == 3 {
-            onEvent?(kind == UInt32(kEventHotKeyPressed) ? .hotMenuPressed : .hotMenuReleased)
+            emit(kind == UInt32(kEventHotKeyPressed) ? .hotMenuPressed : .hotMenuReleased, from: .carbon)
         } else if hotkeyID.id == 4, kind == UInt32(kEventHotKeyPressed) {
-            onEvent?(.transcriptCachePressed)
+            emit(.transcriptCachePressed, from: .carbon)
         } else if hotkeyID.id == 5, kind == UInt32(kEventHotKeyPressed) {
-            onEvent?(.bubbleInsert)
+            emit(.bubbleInsert, from: .carbon)
         } else if hotkeyID.id == 6, kind == UInt32(kEventHotKeyPressed) {
-            onEvent?(.bubbleCopy)
+            emit(.bubbleCopy, from: .carbon)
         } else if hotkeyID.id == 7, kind == UInt32(kEventHotKeyPressed) {
-            onEvent?(.bubbleDismiss)
+            emit(.bubbleDismiss, from: .carbon)
         } else if hotkeyID.id == 8, kind == UInt32(kEventHotKeyPressed) {
-            onEvent?(.teachCorrectionPressed)
+            emit(.teachCorrectionPressed, from: .carbon)
+        } else if hotkeyID.id == 9, kind == UInt32(kEventHotKeyPressed) {
+            emit(.retroCapturePressed, from: .carbon)
+        } else if hotkeyID.id == 10, kind == UInt32(kEventHotKeyPressed) {
+            emit(.targetLockPressed, from: .carbon)
+        } else if hotkeyID.id == 11, kind == UInt32(kEventHotKeyPressed) {
+            emit(.walkieTalkiePressed, from: .carbon)
+        } else if hotkeyID.id == 12, kind == UInt32(kEventHotKeyPressed) {
+            emit(.commandModePressed, from: .carbon)
+        } else if hotkeyID.id == 13, kind == UInt32(kEventHotKeyPressed) {
+            emit(.scrawlPressed, from: .carbon)
+        } else if let macroEntry = voiceMacroHotkeys[hotkeyID.id], kind == UInt32(kEventHotKeyPressed) {
+            emit(.voiceMacroPressed(macroEntry.macroID), from: .carbon)
         }
     }
 
@@ -285,7 +491,7 @@ final class HotkeyController {
             modifiers,
             hotkeyID,
             GetApplicationEventTarget(),
-            UInt32(kEventHotKeyExclusive),
+            0,
             &hotkeyRef
         )
         return status == noErr ? hotkeyRef : nil
@@ -351,6 +557,89 @@ final class HotkeyController {
                 isTranscriptCacheModifierActive = false
             }
         }
+
+        for idx in extraModifierChords.indices {
+            let isActive = modifiers == extraModifierChords[idx].binding.modifiers
+            if isActive, !extraModifierChords[idx].isActive {
+                extraModifierChords[idx].isActive = true
+                onEvent?(extraModifierChords[idx].event)
+            } else if !isActive {
+                extraModifierChords[idx].isActive = false
+            }
+        }
+    }
+
+    private func installExtendedKeyMonitors() {
+        localExtendedKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            let isDown = event.type == .keyDown
+            let isRepeat = event.isARepeat
+            let keyCode = UInt32(event.keyCode)
+            let modifiers = Self.carbonModifiers(from: event.modifierFlags)
+            let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
+            let consumed = MainActor.assumeIsolated { [weak self] () -> Bool in
+                self?.handleExtendedKeyEvent(
+                    isDown: isDown,
+                    isRepeat: isRepeat,
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    scalar: scalar
+                ) ?? false
+            }
+            return consumed ? nil : event
+        }
+
+        globalExtendedKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            let isDown = event.type == .keyDown
+            let isRepeat = event.isARepeat
+            let keyCode = UInt32(event.keyCode)
+            let modifiers = Self.carbonModifiers(from: event.modifierFlags)
+            let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
+            Task { @MainActor [weak self] in
+                _ = self?.handleExtendedKeyEvent(
+                    isDown: isDown,
+                    isRepeat: isRepeat,
+                    keyCode: keyCode,
+                    modifiers: modifiers,
+                    scalar: scalar
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    private func handleExtendedKeyEvent(
+        isDown: Bool,
+        isRepeat: Bool,
+        keyCode: UInt32,
+        modifiers: UInt32,
+        scalar: UInt32?
+    ) -> Bool {
+        for entry in extendedKeyBindings {
+            let matchesKey: Bool
+            if entry.binding.isUnicodeFunctionKey {
+                matchesKey = scalar != nil && scalar == entry.binding.functionKeyUnicodeScalar
+            } else {
+                matchesKey = keyCode == entry.binding.keyCode
+                    || (entry.binding.functionKeyUnicodeScalar != nil && scalar == entry.binding.functionKeyUnicodeScalar)
+            }
+            guard matchesKey else { continue }
+
+            if isDown {
+                guard modifiers == (entry.binding.modifiers & HotkeyBinding.modifierMask) else { continue }
+                guard !isRepeat else { return true }
+                activeExtendedBindings.insert(entry.binding)
+                emit(entry.pressedEvent, from: .nsEvent)
+                return true
+            } else {
+                if activeExtendedBindings.remove(entry.binding) != nil {
+                    if let released = entry.releasedEvent {
+                        emit(released, from: .nsEvent)
+                    }
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     nonisolated private static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {

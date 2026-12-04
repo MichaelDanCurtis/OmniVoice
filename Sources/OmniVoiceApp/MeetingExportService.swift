@@ -88,7 +88,7 @@ enum MeetingExportService {
             let reminder = EKReminder(eventStore: store)
             reminder.calendar = calendar
             reminder.title = item
-            reminder.notes = "From OmniSpeak meeting: \(summary.title)"
+            reminder.notes = "From OmniCadence meeting: \(summary.title)"
             do {
                 try store.save(reminder, commit: false)
                 createdCount += 1

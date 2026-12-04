@@ -86,6 +86,19 @@ pub struct ConversationDetail {
     pub assist_cards: Vec<ConversationAssistCardRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub id: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub category: String,
+    pub content: String,
+    pub tags: Vec<String>,
+    pub source: String,
+    pub importance: i64,
+    pub recall_count: i64,
+}
+
 pub struct RuntimeStore {
     conn: Mutex<Connection>,
 }
@@ -175,6 +188,24 @@ impl RuntimeStore {
                 settings_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                normalized_content TEXT NOT NULL UNIQUE,
+                tags_json TEXT NOT NULL,
+                source TEXT NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 3,
+                recall_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                memory_id UNINDEXED,
+                content,
+                tags,
+                category
+            );
             "#,
         )?;
         Ok(())
@@ -227,7 +258,7 @@ impl RuntimeStore {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, created_at, source, raw_text, cleaned_text, provider, style, audio_bytes, sample_rate, duration_ms
-             FROM transcripts ORDER BY rowid DESC LIMIT ?1",
+             FROM transcripts ORDER BY created_at DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
             Ok(TranscriptRecord {
@@ -708,6 +739,247 @@ pub fn merge_json_objects(
     serde_json::Value::Object(out)
 }
 
+impl RuntimeStore {
+    pub fn save_memory(
+        &self,
+        category: &str,
+        content: &str,
+        tags: Vec<String>,
+        source: &str,
+        importance: i64,
+    ) -> Result<MemoryRecord, StoreError> {
+        let trimmed = content.trim();
+        let normalized = trimmed
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        let clean_category = if category.trim().is_empty() {
+            "fact"
+        } else {
+            category.trim()
+        };
+        let clean_source = if source.trim().is_empty() {
+            "voice"
+        } else {
+            source.trim()
+        };
+        let clamped_importance = importance.clamp(1, 5);
+        let now = Utc::now().to_rfc3339();
+        let clean_tags: Vec<String> = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let tags_json = serde_json::to_string(&clean_tags).unwrap_or_else(|_| "[]".to_string());
+        let tags_text = clean_tags.join(" ");
+
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM memories WHERE normalized_content = ?1",
+                params![normalized],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let id = if let Some(id) = existing_id {
+            conn.execute(
+                "UPDATE memories
+                 SET updated_at = ?2,
+                     category = ?3,
+                     content = ?4,
+                     tags_json = ?5,
+                     importance = MAX(importance, ?6)
+                 WHERE id = ?1",
+                params![id, now, clean_category, trimmed, tags_json, clamped_importance],
+            )?;
+            conn.execute(
+                "DELETE FROM memories_fts WHERE memory_id = ?1",
+                params![id],
+            )?;
+            conn.execute(
+                "INSERT INTO memories_fts (memory_id, content, tags, category) VALUES (?1, ?2, ?3, ?4)",
+                params![id, trimmed, tags_text, clean_category],
+            )?;
+            id
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO memories (id, created_at, updated_at, category, content, normalized_content, tags_json, source, importance, recall_count)
+                 VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
+                params![
+                    new_id,
+                    now,
+                    clean_category,
+                    trimmed,
+                    normalized,
+                    tags_json,
+                    clean_source,
+                    clamped_importance
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO memories_fts (memory_id, content, tags, category) VALUES (?1, ?2, ?3, ?4)",
+                params![new_id, trimmed, tags_text, clean_category],
+            )?;
+            new_id
+        };
+
+        conn.query_row(
+            "SELECT id, created_at, updated_at, category, content, tags_json, source, importance, recall_count
+             FROM memories WHERE id = ?1",
+            params![id],
+            Self::row_to_memory,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn list_memories(&self, limit: usize) -> Result<Vec<MemoryRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, updated_at, category, content, tags_json, source, importance, recall_count
+             FROM memories
+             ORDER BY importance DESC, updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], Self::row_to_memory)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn recall_memories(&self, query: &str, limit: usize) -> Result<Vec<MemoryRecord>, StoreError> {
+        let max_rows = limit.clamp(1, 20);
+        let fts_query = build_fts_query(query);
+        let conn = self.conn.lock().expect("store mutex poisoned");
+
+        let mut results: Vec<MemoryRecord> = if let Some(q) = fts_query {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.created_at, m.updated_at, m.category, m.content, m.tags_json, m.source, m.importance, m.recall_count
+                 FROM memories_fts f
+                 JOIN memories m ON m.id = f.memory_id
+                 WHERE memories_fts MATCH ?1
+                 ORDER BY (bm25(memories_fts) - (m.importance * 0.25)) ASC, m.updated_at DESC
+                 LIMIT ?2",
+            )?;
+            let mapped = stmt
+                .query_map(params![q, max_rows as i64], Self::row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, updated_at, category, content, tags_json, source, importance, recall_count
+                 FROM memories
+                 ORDER BY importance DESC, updated_at DESC
+                 LIMIT ?1",
+            )?;
+            let mapped = stmt
+                .query_map(params![max_rows as i64], Self::row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        // Also surface top core user preferences/pinned memories if room remains and they aren't duplicates.
+        if results.len() < max_rows {
+            let mut core_stmt = conn.prepare(
+                "SELECT id, created_at, updated_at, category, content, tags_json, source, importance, recall_count
+                 FROM memories
+                 WHERE importance >= 5 OR category = 'preference'
+                 ORDER BY importance DESC, updated_at DESC
+                 LIMIT ?1",
+            )?;
+            let core_rows = core_stmt
+                .query_map(params![max_rows as i64], Self::row_to_memory)?
+                .collect::<Result<Vec<_>, _>>()?;
+            for row in core_rows {
+                if results.len() >= max_rows {
+                    break;
+                }
+                if !results.iter().any(|r| r.id == row.id) {
+                    results.push(row);
+                }
+            }
+        }
+
+        for rec in &mut results {
+            let _ = conn.execute(
+                "UPDATE memories SET recall_count = recall_count + 1 WHERE id = ?1",
+                params![rec.id],
+            );
+            rec.recall_count += 1;
+        }
+        Ok(results)
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let affected = conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        conn.execute("DELETE FROM memories_fts WHERE memory_id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn clear_memories(&self) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let affected = conn.execute("DELETE FROM memories", [])?;
+        conn.execute("DELETE FROM memories_fts", [])?;
+        Ok(affected)
+    }
+
+    fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
+        let tags_json: String = row.get(5)?;
+        let tags = serde_json::from_str::<Vec<String>>(&tags_json).unwrap_or_default();
+        Ok(MemoryRecord {
+            id: row.get(0)?,
+            created_at: row.get(1)?,
+            updated_at: row.get(2)?,
+            category: row.get(3)?,
+            content: row.get(4)?,
+            tags,
+            source: row.get(6)?,
+            importance: row.get(7)?,
+            recall_count: row.get(8)?,
+        })
+    }
+}
+
+fn build_fts_query(query: &str) -> Option<String> {
+    const STOP_WORDS: &[&str] = &[
+        "the", "and", "for", "that", "this", "with", "what", "when", "where", "which",
+        "who", "how", "why", "you", "your", "are", "was", "were", "have", "has", "had",
+        "did", "does", "can", "could", "would", "should", "about", "from", "into",
+        "please", "remember", "recall", "tell", "explain", "ask",
+    ];
+    let mut terms: Vec<String> = Vec::new();
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if clean.len() < 2 || STOP_WORDS.contains(&clean.as_str()) {
+            continue;
+        }
+        if !terms.contains(&clean) {
+            terms.push(clean);
+        }
+        if terms.len() >= 10 {
+            break;
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(
+            terms
+                .into_iter()
+                .map(|t| format!("{t}*"))
+                .collect::<Vec<_>>()
+                .join(" OR "),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,5 +1051,48 @@ mod tests {
             store.conversation_detail(&convo.id),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn stores_recalls_and_deduplicates_memories_with_fts5() {
+        let store = RuntimeStore::in_memory().unwrap();
+        let m1 = store
+            .save_memory(
+                "project",
+                "Omniplan staging API runs on port 8840",
+                vec!["omniplan".to_string(), "port".to_string()],
+                "voice",
+                4,
+            )
+            .unwrap();
+        let m1_dup = store
+            .save_memory(
+                "project",
+                "  omniplan   staging api runs on PORT 8840 ",
+                vec!["omniplan".to_string()],
+                "voice",
+                5,
+            )
+            .unwrap();
+        assert_eq!(m1.id, m1_dup.id);
+        assert_eq!(m1_dup.importance, 5);
+
+        store
+            .save_memory(
+                "preference",
+                "Always reply concisely in TypeScript examples",
+                vec!["style".to_string()],
+                "ui",
+                5,
+            )
+            .unwrap();
+
+        let recalled = store.recall_memories("what port does omniplan run on?", 5).unwrap();
+        assert!(!recalled.is_empty());
+        assert_eq!(recalled[0].id, m1.id);
+        assert_eq!(recalled[0].recall_count, 1);
+
+        assert!(store.delete_memory(&m1.id).unwrap());
+        assert_eq!(store.list_memories(10).unwrap().len(), 1);
     }
 }

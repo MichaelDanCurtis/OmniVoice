@@ -513,6 +513,16 @@ final class PreferencesStoreTests: XCTestCase {
 
         preferences.cycleASRProvider()
 
+        XCTAssertEqual(preferences.asrProvider, .lfm3Omni2B)
+        XCTAssertTrue(preferences.prefersRustEngine(rustBinaryAvailable: true))
+
+        preferences.cycleASRProvider()
+
+        XCTAssertEqual(preferences.asrProvider, .lfm3Audio2B)
+        XCTAssertTrue(preferences.prefersRustEngine(rustBinaryAvailable: true))
+
+        preferences.cycleASRProvider()
+
         XCTAssertEqual(preferences.asrProvider, .whisperLargeV3TurboMLX6Bit)
 
         preferences.cycleASRProvider()
@@ -625,7 +635,7 @@ final class PreferencesStoreTests: XCTestCase {
             openAICompatibleModel: "local-qwen",
             openAICompatibleAPIKey: "test-key",
             liveDraftInsertionEnabled: true,
-            conversationArchiveFolderPath: "/Users/tester/Documents/OmniSpeak",
+            conversationArchiveFolderPath: "/Users/tester/Documents/OmniCadence",
             automaticallyArchiveConversations: false,
             firstRunSetupCompleted: true
         )
@@ -728,5 +738,72 @@ final class PreferencesStoreTests: XCTestCase {
         """.data(using: .utf8)!
         let prefs = try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: json)
         XCTAssertEqual(prefs.customAgents, [])
+    }
+
+    func testNextGenVoiceDefaultsArePrivacySafe() {
+        let nextGen = OmniVoicePreferences.defaults.nextGenVoice
+        XCTAssertTrue(nextGen.instantPasteSilentUpgradeEnabled)
+        XCTAssertFalse(nextGen.retroCaptureEnabled, "15s retro-capture ring buffer must default OFF (opt-in)")
+        XCTAssertTrue(nextGen.prosodyPunctuationEnabled)
+        XCTAssertTrue(nextGen.codeSpeakEnabled)
+        XCTAssertTrue(nextGen.codeSpeakWrapBackticks)
+        XCTAssertFalse(nextGen.speakerVoiceprintsEnabled, "Local speaker voiceprints must default OFF (opt-in)")
+        XCTAssertTrue(nextGen.voiceActionMacrosEnabled)
+        XCTAssertEqual(nextGen.voiceActionMacros.count, VoiceActionMacro.builtInMacros.count)
+        XCTAssertTrue(nextGen.emberWalkieTalkieAutoSpeakEnabled)
+    }
+
+    func testNextGenVoiceConfigurationRoundTripsThroughStore() throws {
+        let suiteName = "OmniVoicePreferencesStoreTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PreferencesStore(userDefaults: defaults)
+        var prefs = OmniVoicePreferences.defaults
+        prefs.nextGenVoice.instantPasteSilentUpgradeEnabled = false
+        prefs.nextGenVoice.retroCaptureEnabled = true
+        prefs.nextGenVoice.prosodyPunctuationEnabled = false
+        prefs.nextGenVoice.codeSpeakWrapBackticks = false
+        prefs.nextGenVoice.speakerVoiceprintsEnabled = true
+        prefs.nextGenVoice.voiceActionMacros[0].enabled = false
+        prefs.nextGenVoice.emberWalkieTalkieAutoSpeakEnabled = false
+
+        try store.save(prefs)
+        let loaded = try store.load()
+        XCTAssertEqual(loaded.nextGenVoice, prefs.nextGenVoice)
+    }
+
+    func testOldPreferencesWithoutNextGenVoiceDecodeToDefaults() throws {
+        let json = """
+        { "asr_provider": "parakeet-tdt-mlx", "style": "neutral", "dictionary_terms": [],
+          "microphone_id": null, "dictation_hotkey": { "key_code": 49, "modifiers": 2304 },
+          "style_hotkey": { "key_code": 1, "modifiers": 2304 } }
+        """.data(using: .utf8)!
+        let prefs = try EngineCoding.decoder.decode(OmniVoicePreferences.self, from: json)
+        XCTAssertEqual(prefs.nextGenVoice, .defaults)
+    }
+
+    func testEngineTranscriptRecordsSortStrictlyNewestFirstTopDown() {
+        let older = EngineTranscriptRecord(
+            id: "old",
+            createdAt: "2026-11-07T10:00:00Z",
+            source: "cleanup",
+            rawText: "Twenty days ago"
+        )
+        let middle = EngineTranscriptRecord(
+            id: "mid",
+            createdAt: "2026-11-27T17:00:00.123Z",
+            source: "dictation",
+            rawText: "One hour ago"
+        )
+        let latest = EngineTranscriptRecord(
+            id: "new",
+            createdAt: "2026-11-27T18:12:45.900Z",
+            source: "dictation",
+            rawText: "Just dictated"
+        )
+
+        let sorted = EngineTranscriptRecord.sortedNewestFirst([older, latest, middle])
+        XCTAssertEqual(sorted.map(\.id), ["new", "mid", "old"])
     }
 }

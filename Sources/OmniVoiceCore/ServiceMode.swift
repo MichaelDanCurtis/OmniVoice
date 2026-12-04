@@ -232,7 +232,49 @@ public enum DeepgramAPIHelper {
         }
     }
 
-    public static func restListenURL(config: ServiceModeConfiguration, diarize: Bool = false) -> URL? {
+    /// Sanitizes and bounds custom vocabulary terms for Deepgram query parameters.
+    /// Nova-3 accepts `keyterm=<phrase>` (up to 50 concise terms); Nova-2 accepts `keywords=<word>:2`.
+    public static func normalizedKeyterms(_ rawTerms: [String], maxCount: Int = 50) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(min(rawTerms.count, maxCount))
+        for raw in rawTerms {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 48, !trimmed.contains("\n") else { continue }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            result.append(trimmed)
+            if result.count >= maxCount { break }
+        }
+        return result
+    }
+
+    private static func appendVocabularyQueryItems(
+        _ keyterms: [String],
+        model: DeepgramModel,
+        to items: inout [URLQueryItem]
+    ) {
+        let terms = normalizedKeyterms(keyterms)
+        guard !terms.isEmpty else { return }
+        switch model {
+        case .nova3, .nova3Medical:
+            for term in terms {
+                items.append(URLQueryItem(name: "keyterm", value: term))
+            }
+        case .nova2:
+            for term in terms where !term.contains(" ") {
+                items.append(URLQueryItem(name: "keywords", value: "\(term):2"))
+            }
+        case .flux:
+            break
+        }
+    }
+
+    public static func restListenURL(
+        config: ServiceModeConfiguration,
+        diarize: Bool = false,
+        keyterms: [String] = []
+    ) -> URL? {
         var components = URLComponents(string: "https://api.deepgram.com/v1/listen")
         var items: [URLQueryItem] = [
             URLQueryItem(name: "model", value: config.deepgramModel.rawValue),
@@ -245,6 +287,7 @@ public enum DeepgramAPIHelper {
                 items.append(URLQueryItem(name: "diarize", value: "true"))
             }
         }
+        appendVocabularyQueryItems(keyterms, model: config.deepgramModel, to: &items)
         components?.queryItems = items
         return components?.url
     }
@@ -252,7 +295,8 @@ public enum DeepgramAPIHelper {
     public static func streamingListenURL(
         config: ServiceModeConfiguration,
         sampleRate: Int,
-        diarize: Bool = false
+        diarize: Bool = false,
+        keyterms: [String] = []
     ) -> URL? {
         var components = URLComponents(string: "wss://api.deepgram.com/v1/listen")
         let clampedRate = max(8_000, sampleRate)
@@ -271,6 +315,7 @@ public enum DeepgramAPIHelper {
                 items.append(URLQueryItem(name: "diarize", value: "true"))
             }
         }
+        appendVocabularyQueryItems(keyterms, model: config.deepgramModel, to: &items)
         components?.queryItems = items
         return components?.url
     }

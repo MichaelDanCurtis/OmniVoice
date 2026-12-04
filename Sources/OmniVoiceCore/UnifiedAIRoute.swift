@@ -1,6 +1,6 @@
 import Foundation
 
-/// Single source of truth for which AI engine powers OmniSpeak across Dictation Cleanup,
+/// Single source of truth for which AI engine powers OmniCadence across Dictation Cleanup,
 /// Ask AI (voice + workspace), Conversation Chat & Insights, Meeting Co-Pilot,
 /// Editor AI, Translation, Voice Edit, Command Mode, and Service Mode.
 public enum UnifiedAIRoute: Codable, Equatable, Hashable, Sendable {

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,16 +16,23 @@ use omnivoice_core::cleanup::{
     CleanupRequest, CleanupResponse,
 };
 use omnivoice_core::grammar::{
-    check_and_correct_grammar, GrammarCheckRequest, GrammarCheckResponse,
+    check_and_correct_grammar_with_overrides, list_harper_rules, GrammarCheckRequest,
+    GrammarCheckResponse, GrammarRuleInfo,
+};
+use omnivoice_core::lfm3_audio::{
+    base64_decode, base64_encode, Lfm3AudioError, Lfm3AudioRuntime, OmniDictateRequest,
+    OmniRuntimeStatus,
 };
 use omnivoice_core::llm::{complete_chat, list_models, llm_config_is_ready};
 use omnivoice_core::local_llm::LocalLlmRuntime;
 use omnivoice_core::models::{
-    HuggingFaceAuthStatus, ModelDownloadStatus, ModelError, ModelManager, ModelStatus,
-    ModelUpdateInfo,
+    is_lfm3_provider_id, HuggingFaceAuthStatus, ModelDownloadStatus, ModelError, ModelManager,
+    ModelStatus, ModelUpdateInfo, LFM3_AUDIO_PROVIDER_ID, LFM3_OMNI_PROVIDER_ID,
 };
+use omnivoice_core::omni_router::extract_explicit_remember_fact;
 use omnivoice_core::security::{
     is_allowed_host, is_allowed_origin, token_matches, ENGINE_AUTH_COOKIE, ENGINE_AUTH_HEADER,
+    LEGACY_ENGINE_AUTH_COOKIE, LEGACY_ENGINE_AUTH_HEADER,
 };
 use omnivoice_core::store::{
     merge_json_objects, ConversationAssistCardRecord, ConversationDetail,
@@ -34,13 +42,21 @@ use omnivoice_core::store::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VoiceBridgeConfig {
+    pub base_url: String,
+    pub token: String,
+}
+
 pub struct AppState {
     pub store: RuntimeStore,
     pub models: Arc<ModelManager>,
     pub local_llm: Arc<LocalLlmRuntime>,
+    pub lfm3_audio: Arc<Lfm3AudioRuntime>,
     pub http_client: reqwest::Client,
     pub started_at: Instant,
     pub auth_token: Option<String>,
+    pub voice_bridge: RwLock<Option<VoiceBridgeConfig>>,
 }
 
 impl AppState {
@@ -66,15 +82,29 @@ impl AppState {
         models: Arc<ModelManager>,
         local_llm: Arc<LocalLlmRuntime>,
     ) -> Self {
+        let env_bridge = match (
+            std::env::var("OMNIVOICE_SWIFT_BRIDGE_URL").ok(),
+            std::env::var("OMNIVOICE_SWIFT_BRIDGE_TOKEN").ok(),
+        ) {
+            (Some(url), Some(tok)) if !url.trim().is_empty() && !tok.trim().is_empty() => {
+                Some(VoiceBridgeConfig {
+                    base_url: url.trim().trim_end_matches('/').to_string(),
+                    token: tok.trim().to_string(),
+                })
+            }
+            _ => None,
+        };
         Self {
             store,
             models,
             local_llm,
+            lfm3_audio: Arc::new(Lfm3AudioRuntime::new()),
             http_client: reqwest::Client::new(),
             started_at: Instant::now(),
             auth_token: auth_token
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty()),
+            voice_bridge: RwLock::new(env_bridge),
         }
     }
 
@@ -115,11 +145,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/huggingface/validate", post(validate_huggingface))
         .route("/cleanup", post(cleanup))
+        .route(
+            "/transcribe",
+            post(transcribe_audio).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/tts", post(synthesize_tts))
+        .route("/api/omni/status", get(omni_status))
+        .route("/api/omni/unload", post(omni_unload))
+        .route(
+            "/api/omni/dictate",
+            post(omni_dictate).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/omni/translate",
+            post(omni_translate).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/omni/route",
+            post(omni_route).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/omni/tts", post(omni_tts))
+        .route(
+            "/api/omni/memories",
+            get(list_omni_memories)
+                .post(save_omni_memory)
+                .delete(clear_omni_memories),
+        )
+        .route("/api/omni/memories/recall", post(recall_omni_memories))
+        .route(
+            "/api/omni/memories/:id",
+            axum::routing::delete(delete_omni_memory),
+        )
+        .route("/internal/voice-bridge/register", post(register_voice_bridge))
         .route("/api/grammar", post(check_grammar_endpoint))
+        .route("/api/grammar/rules", get(list_grammar_rules_endpoint))
         .route("/api/ai/handoff", post(ai_handoff))
         .route("/api/ai/chat", post(ai_chat))
         .route("/api/ai/models", post(ai_models))
-        .route("/api/transcripts", get(list_transcripts))
+        .route("/api/transcripts", get(list_transcripts).post(create_transcript))
         .route("/api/events", get(list_events))
         .route(
             "/api/conversations",
@@ -214,6 +277,7 @@ fn extract_request_token(request: &Request) -> Option<String> {
     if let Some(header) = request
         .headers()
         .get(ENGINE_AUTH_HEADER)
+        .or_else(|| request.headers().get(LEGACY_ENGINE_AUTH_HEADER))
         .and_then(|v| v.to_str().ok())
     {
         return Some(header.to_string());
@@ -229,7 +293,8 @@ fn extract_request_token(request: &Request) -> Option<String> {
         for part in cookies.split(';') {
             let trimmed = part.trim();
             if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == ENGINE_AUTH_COOKIE {
+                let key = k.trim();
+                if key == ENGINE_AUTH_COOKIE || key == LEGACY_ENGINE_AUTH_COOKIE {
                     return Some(v.trim().to_string());
                 }
             }
@@ -256,7 +321,7 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn dashboard() -> Html<&'static str> {
     Html(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>OmniSpeak Rust Engine</title></head><body><h1>OmniSpeak Rust Engine</h1><p>Running in-process CoreML ANE + Rust omnivoice-engine mode.</p></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>OmniCadence Rust Engine</title></head><body><h1>OmniCadence Rust Engine</h1><p>Running in-process CoreML ANE + Rust omnivoice-engine mode.</p></body></html>",
     )
 }
 
@@ -463,7 +528,9 @@ struct ProviderInfoResponse {
     reason: Option<String>,
 }
 
-async fn providers() -> Json<Vec<ProviderInfoResponse>> {
+async fn providers(State(state): State<Arc<AppState>>) -> Json<Vec<ProviderInfoResponse>> {
+    let lfm3_audio_installed = state.models.is_lfm3_installed(LFM3_AUDIO_PROVIDER_ID);
+    let lfm3_omni_installed = state.models.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID);
     Json(vec![
         ProviderInfoResponse {
             id: "parakeet-tdt-coreml-ane".to_string(),
@@ -473,6 +540,26 @@ async fn providers() -> Json<Vec<ProviderInfoResponse>> {
                 None
             } else {
                 Some("CoreML ANE is available on Apple Silicon macOS".to_string())
+            },
+        },
+        ProviderInfoResponse {
+            id: "lfm3-omni-2b".to_string(),
+            label: "LFM3-Omni-2B (Eyes + Ears + Mouth · ONNX)".to_string(),
+            available: lfm3_omni_installed,
+            reason: if lfm3_omni_installed {
+                None
+            } else {
+                Some("Download LFM3-Omni-2B ONNX bundle (~2.9 GB) in Models to enable vision + speech + cleanup + routing + 24 kHz TTS in one local model.".to_string())
+            },
+        },
+        ProviderInfoResponse {
+            id: "lfm3-audio-2b".to_string(),
+            label: "LFM3-Audio-2B Omni (Rust ONNX)".to_string(),
+            available: lfm3_audio_installed,
+            reason: if lfm3_audio_installed {
+                None
+            } else {
+                Some("Download LFM3-Audio-2B ONNX bundle (~2.7 GB) in Models to enable all-in-one speech, grammar, translation, routing, and 24 kHz TTS.".to_string())
             },
         },
         ProviderInfoResponse {
@@ -738,8 +825,37 @@ fn apply_llm_cleanup_outcome(
 
 async fn cleanup(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<CleanupRequest>,
+    Query(query): Query<SettingsProfileQuery>,
+    Json(mut request): Json<CleanupRequest>,
 ) -> Result<Json<CleanupResponse>, ApiError> {
+    // Hydrate unset defaults (style, app_context, profile dictionary terms) from ?profile=<id> when supplied.
+    if let Some(raw_profile) = query.profile.as_deref() {
+        let profile_id = normalize_profile_id(Some(raw_profile))?;
+        let envelope = build_settings_envelope(&state.store, &profile_id)?;
+        if request.style.trim().is_empty() {
+            if let Some(profile_style) = envelope.effective.get("style").and_then(|v| v.as_str()) {
+                request.style = profile_style.to_string();
+            }
+        }
+        if request.app_context.trim().is_empty() && profile_id != "default" {
+            request.app_context = profile_id.clone();
+        }
+        if let Some(terms) = envelope
+            .effective
+            .get("dictionary_terms")
+            .and_then(|v| v.as_array())
+        {
+            for t in terms.iter().filter_map(|v| v.as_str()) {
+                if !request.dictionary_terms.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+                    request.dictionary_terms.push(t.to_string());
+                }
+            }
+        }
+    }
+    if request.style.trim().is_empty() {
+        request.style = "neutral".to_string();
+    }
+
     let mut result = clean_transcript(&request);
     if let Some(ref llm) = request.llm {
         if llm.enabled && !request.style.eq_ignore_ascii_case("raw") && !result.text.trim().is_empty()
@@ -818,11 +934,229 @@ async fn cleanup(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+struct TranscribeQuery {
+    provider: Option<String>,
+    style: Option<String>,
+    language: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TtsRequestBody {
+    text: String,
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+async fn register_voice_bridge(
+    State(state): State<Arc<AppState>>,
+    Json(config): Json<VoiceBridgeConfig>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let base_url = config.base_url.trim().trim_end_matches('/').to_string();
+    let token = config.token.trim().to_string();
+    if !(base_url.starts_with("http://127.0.0.1:") || base_url.starts_with("http://localhost:"))
+        || token.is_empty()
+    {
+        return Err(ApiError::BadRequest(
+            "voice bridge must use a loopback 127.0.0.1/localhost URL and non-empty token"
+                .to_string(),
+        ));
+    }
+    if let Ok(mut guard) = state.voice_bridge.write() {
+        *guard = Some(VoiceBridgeConfig {
+            base_url: base_url.clone(),
+            token,
+        });
+    }
+    Ok(Json(json!({ "ok": true, "base_url": base_url })))
+}
+
+async fn transcribe_audio(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TranscribeQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    if body.is_empty() {
+        return Err(ApiError::BadRequest("empty audio payload".to_string()));
+    }
+    let provider = query
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("parakeet-tdt-coreml-ane");
+
+    if is_lfm3_provider_id(provider) {
+        let state_bg = state.clone();
+        let req = OmniDictateRequest {
+            style: query.style.unwrap_or_else(|| "neutral".to_string()),
+            language: query.language,
+            vocabulary: Vec::new(),
+            app_context: String::new(),
+            max_tokens: None,
+        };
+        let audio_vec = body.to_vec();
+        let out = tokio::task::spawn_blocking(move || {
+            state_bg.lfm3_audio.dictate(&state_bg.models, &audio_vec, &req)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("lfm3 task panicked: {e}")))?
+        .map_err(map_lfm3_error)?;
+        return Ok(Json(out).into_response());
+    }
+
+    let bridge = state
+        .voice_bridge
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| {
+            ApiError::ServiceUnavailable(
+                "OmniCadence CoreML voice bridge is not connected; ensure OmniCadence.app is running"
+                    .to_string(),
+            )
+        })?;
+
+    let target_url = format!("{}/internal/transcribe?provider={provider}", bridge.base_url);
+    let mut req = state
+        .http_client
+        .post(&target_url)
+        .timeout(Duration::from_secs(60))
+        .header("X-OmniCadence-Bridge-Token", &bridge.token)
+        .body(body);
+
+    if let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        req = req.header(header::CONTENT_TYPE, ct);
+    }
+
+    let upstream = req
+        .send()
+        .await
+        .map_err(|e| ApiError::BadGateway(format!("voice bridge transcribe failed: {e}")))?;
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_bytes = upstream
+        .bytes()
+        .await
+        .map_err(|e| ApiError::BadGateway(format!("voice bridge read failed: {e}")))?;
+
+    Ok((
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        resp_bytes,
+    )
+        .into_response())
+}
+
+async fn synthesize_tts(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TtsRequestBody>,
+) -> Result<Response, ApiError> {
+    if body.text.trim().is_empty() {
+        return Err(ApiError::BadRequest("text must not be empty".to_string()));
+    }
+    let wants_lfm3 = body
+        .voice
+        .as_deref()
+        .is_some_and(is_lfm3_provider_id)
+        || body
+            .profile
+            .as_deref()
+            .is_some_and(is_lfm3_provider_id);
+    let bridge = state.voice_bridge.read().ok().and_then(|g| g.clone());
+
+    if wants_lfm3 || (bridge.is_none() && state.models.is_lfm3_audio_installed()) {
+        let state_bg = state.clone();
+        let text = body.text.clone();
+        let lang = body.language.clone().unwrap_or_else(|| "en-US".to_string());
+        let voice = body.voice.clone().unwrap_or_else(|| "female".to_string());
+        let wav_bytes = tokio::task::spawn_blocking(move || {
+            state_bg
+                .lfm3_audio
+                .synthesize_speech(&state_bg.models, &text, &lang, &voice)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("lfm3 tts task panicked: {e}")))?
+        .map_err(map_lfm3_error)?;
+
+        let mut response = (StatusCode::OK, wav_bytes).into_response();
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+        response.headers_mut().insert(
+            "X-OmniCadence-TTS-Engine",
+            HeaderValue::from_static("lfm3-audio-2b"),
+        );
+        return Ok(response);
+    }
+
+    let bridge = bridge.ok_or_else(|| {
+        ApiError::ServiceUnavailable(
+            "OmniCadence TTS voice bridge is not connected; ensure OmniCadence.app is running"
+                .to_string(),
+        )
+    })?;
+
+    let target_url = format!("{}/internal/tts", bridge.base_url);
+    let upstream = state
+        .http_client
+        .post(&target_url)
+        .timeout(Duration::from_secs(45))
+        .header("X-OmniCadence-Bridge-Token", &bridge.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ApiError::BadGateway(format!("voice bridge tts failed: {e}")))?;
+
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/wav")
+        .to_string();
+    let tts_engine = upstream
+        .headers()
+        .get("x-omnicadence-tts-engine")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp_bytes = upstream
+        .bytes()
+        .await
+        .map_err(|e| ApiError::BadGateway(format!("voice bridge tts read failed: {e}")))?;
+
+    let mut response = (status, resp_bytes).into_response();
+    if let Ok(ct_val) = HeaderValue::from_str(&content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, ct_val);
+    }
+    if let Some(engine) = tts_engine {
+        if let Ok(val) = HeaderValue::from_str(&engine) {
+            response
+                .headers_mut()
+                .insert("X-OmniCadence-TTS-Engine", val);
+        }
+    }
+    Ok(response)
+}
+
 async fn check_grammar_endpoint(
     Json(request): Json<GrammarCheckRequest>,
 ) -> Json<GrammarCheckResponse> {
     let result = tokio::task::spawn_blocking(move || {
-        check_and_correct_grammar(&request.text, &request.protected_terms)
+        check_and_correct_grammar_with_overrides(
+            &request.text,
+            &request.protected_terms,
+            &request.rule_overrides,
+        )
     })
     .await
     .unwrap_or_else(|_| GrammarCheckResponse {
@@ -832,6 +1166,13 @@ async fn check_grammar_endpoint(
         edits: Vec::new(),
     });
     Json(result)
+}
+
+async fn list_grammar_rules_endpoint() -> Json<Vec<GrammarRuleInfo>> {
+    let rules = tokio::task::spawn_blocking(list_harper_rules)
+        .await
+        .unwrap_or_default();
+    Json(rules)
 }
 
 #[derive(Deserialize)]
@@ -965,7 +1306,7 @@ async fn ai_chat(
     if !request.messages.iter().any(|m| m.role == "system") {
         messages.push(ChatMessage {
             role: "system".to_string(),
-            content: "You are OmniSpeak Ask AI, a helpful local assistant inside a dictation app. Answer concisely and directly.".to_string(),
+            content: "You are OmniCadence Ask AI, a helpful local assistant inside a dictation app. Answer concisely and directly.".to_string(),
         });
     }
     for msg in request.messages {
@@ -1056,12 +1397,65 @@ struct LimitQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct TranscriptCreateBody {
+    #[serde(default = "default_transcript_source")]
+    source: String,
+    raw_text: String,
+    #[serde(default)]
+    cleaned_text: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    style: Option<String>,
+    #[serde(default)]
+    audio_bytes: Option<i64>,
+    #[serde(default)]
+    sample_rate: Option<i64>,
+    #[serde(default)]
+    duration_ms: Option<i64>,
+}
+
+fn default_transcript_source() -> String {
+    "dictation".to_string()
+}
+
 async fn list_transcripts(
     State(state): State<Arc<AppState>>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Json<Vec<TranscriptRecord>>, ApiError> {
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     Ok(Json(state.store.list_transcripts(limit)?))
+}
+
+async fn create_transcript(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TranscriptCreateBody>,
+) -> Result<Json<TranscriptRecord>, ApiError> {
+    let raw = body.raw_text.trim();
+    if raw.is_empty() {
+        return Err(ApiError::BadRequest("raw_text must not be empty".to_string()));
+    }
+    let cleaned = body
+        .cleaned_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let record = state.store.record_transcript(
+        if body.source.trim().is_empty() {
+            "dictation"
+        } else {
+            body.source.trim()
+        },
+        raw,
+        cleaned,
+        body.provider.as_deref(),
+        body.style.as_deref(),
+        body.audio_bytes,
+        body.sample_rate,
+        body.duration_ms,
+    )?;
+    Ok(Json(record))
 }
 
 async fn list_events(
@@ -1254,10 +1648,435 @@ async fn add_conversation_assist_card(
     Ok(Json(card))
 }
 
+fn map_lfm3_error(err: Lfm3AudioError) -> ApiError {
+    match err {
+        Lfm3AudioError::NotInstalled(msg) => ApiError::ServiceUnavailable(msg),
+        Lfm3AudioError::InvalidAudio(msg) | Lfm3AudioError::InvalidArgument(msg) => {
+            ApiError::BadRequest(msg)
+        }
+        Lfm3AudioError::Tokenizer(msg) | Lfm3AudioError::Onnx(msg) => ApiError::Internal(msg),
+    }
+}
+
+async fn omni_status(State(state): State<Arc<AppState>>) -> Json<OmniRuntimeStatus> {
+    Json(state.lfm3_audio.status(&state.models))
+}
+
+async fn omni_unload(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let unloaded = state.lfm3_audio.unload();
+    Json(json!({ "ok": true, "unloaded": unloaded }))
+}
+
+#[derive(Deserialize)]
+struct OmniDictateJsonBody {
+    audio_base64: String,
+    #[serde(default = "default_omni_style")]
+    style: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    vocabulary: Vec<String>,
+    #[serde(default)]
+    app_context: String,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+}
+
+fn default_omni_style() -> String {
+    "neutral".to_string()
+}
+
+async fn omni_dictate(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<OmniDictateJsonBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let audio_bytes = base64_decode(&body.audio_base64).map_err(map_lfm3_error)?;
+    let req = OmniDictateRequest {
+        style: body.style,
+        language: body.language,
+        vocabulary: body.vocabulary,
+        app_context: body.app_context,
+        max_tokens: body.max_tokens,
+    };
+    let state_bg = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        state_bg
+            .lfm3_audio
+            .dictate(&state_bg.models, &audio_bytes, &req)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("lfm3 dictate panicked: {e}")))?
+    .map_err(map_lfm3_error)?;
+
+    let _ = state.store.record_transcript(
+        "omni_dictate",
+        &res.text,
+        Some(&res.text),
+        None,
+        Some("omni"),
+        None,
+        None,
+        None,
+    );
+    Ok(Json(serde_json::to_value(res).map_err(|e| {
+        ApiError::Internal(e.to_string())
+    })?))
+}
+
+#[derive(Deserialize)]
+struct OmniTranslateBody {
+    audio_base64: String,
+    #[serde(default = "default_auto_lang")]
+    source_language: String,
+    target_language: String,
+    #[serde(default)]
+    speak: bool,
+    #[serde(default = "default_female_voice")]
+    voice: String,
+}
+
+fn default_auto_lang() -> String {
+    "auto".to_string()
+}
+
+fn default_female_voice() -> String {
+    "female".to_string()
+}
+
+async fn omni_translate(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<OmniTranslateBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.target_language.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "target_language is required".to_string(),
+        ));
+    }
+    let audio_bytes = base64_decode(&body.audio_base64).map_err(map_lfm3_error)?;
+    let state_bg = state.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        state_bg.lfm3_audio.translate_audio(
+            &state_bg.models,
+            &audio_bytes,
+            &body.source_language,
+            &body.target_language,
+            body.speak,
+            &body.voice,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("lfm3 translate panicked: {e}")))?
+    .map_err(map_lfm3_error)?;
+
+    let wav_base64 = outcome.wav_bytes.as_deref().map(base64_encode);
+    Ok(Json(json!({
+        "text": outcome.text,
+        "source_language": outcome.source_language,
+        "target_language": outcome.target_language,
+        "wav_base64": wav_base64,
+        "latency_ms": outcome.latency_ms,
+    })))
+}
+
+#[derive(Deserialize)]
+struct OmniRouteBody {
+    #[serde(default)]
+    audio_base64: Option<String>,
+    #[serde(default)]
+    image_base64: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    vocabulary: Vec<String>,
+    #[serde(default)]
+    tools: Vec<serde_json::Value>,
+    #[serde(default)]
+    speak: bool,
+    #[serde(default = "default_female_voice")]
+    voice: String,
+    #[serde(default)]
+    has_active_context: bool,
+    #[serde(default = "default_true_flag")]
+    recall_memories: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+async fn omni_route(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<OmniRouteBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let audio_bytes = match body.audio_base64.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw).map_err(map_lfm3_error)?),
+        _ => None,
+    };
+    let image_bytes = match body.image_base64.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw).map_err(map_lfm3_error)?),
+        _ => None,
+    };
+
+    // Fast path for explicit spoken/written "remember that ..." memory saves.
+    if audio_bytes.is_none() {
+        if let Some(txt) = body.text.as_deref() {
+            if let Some(fact) = extract_explicit_remember_fact(txt) {
+                let saved = state
+                    .store
+                    .save_memory("fact", &fact, Vec::new(), "voice", 4)?;
+                let reply = format!("Remembered: {fact}");
+                let wav_base64 = if body.speak && state.models.is_lfm3_audio_installed() {
+                    let state_bg = state.clone();
+                    let reply_for_tts = reply.clone();
+                    let voice = body.voice.clone();
+                    tokio::task::spawn_blocking(move || {
+                        state_bg.lfm3_audio.synthesize_speech(
+                            &state_bg.models,
+                            &reply_for_tts,
+                            "en-US",
+                            &voice,
+                        )
+                    })
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .map(|wav| base64_encode(&wav))
+                } else {
+                    None
+                };
+                return Ok(Json(json!({
+                    "decision": "answered_locally",
+                    "text": reply,
+                    "transcript": txt.trim(),
+                    "refined_query": serde_json::Value::Null,
+                    "reason": "Saved directly to SQLite long-term memory",
+                    "tool_name": "remember_memory",
+                    "tool_arguments": { "content": fact },
+                    "complexity_score": 0.1,
+                    "wav_base64": wav_base64,
+                    "latency_ms": 2,
+                    "recalled_memories": [],
+                    "saved_memory": saved,
+                })));
+            }
+        }
+    }
+
+    let recalled = if body.recall_memories {
+        let query = body.text.as_deref().unwrap_or("");
+        state.store.recall_memories(query, 5).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let memory_context = if recalled.is_empty() {
+        None
+    } else {
+        Some(
+            recalled
+                .iter()
+                .map(|m| format!("- [{}] {}", m.category, m.content))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+
+    let state_bg = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        state_bg.lfm3_audio.route_and_answer(
+            &state_bg.models,
+            audio_bytes.as_deref(),
+            image_bytes.as_deref(),
+            body.text.as_deref(),
+            memory_context.as_deref(),
+            &body.vocabulary,
+            &body.tools,
+            body.speak,
+            &body.voice,
+            body.has_active_context,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("lfm3 route panicked: {e}")))?
+    .map_err(map_lfm3_error)?;
+
+    // Persist `remember_memory` tool calls emitted by LFM3 cleanly into SQLite.
+    let mut saved_memory = None;
+    let mut response_value = serde_json::to_value(&res).map_err(|e| ApiError::Internal(e.to_string()))?;
+    if res.tool_name.as_deref() == Some("remember_memory") {
+        if let Some(args) = res.tool_arguments.as_ref() {
+            if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                let category = args
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("fact");
+                let tags: Vec<String> = args
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Ok(rec) = state.store.save_memory(category, content, tags, "lfm3", 4) {
+                    saved_memory = Some(rec);
+                    if let Some(obj) = response_value.as_object_mut() {
+                        obj.insert("decision".to_string(), json!("answered_locally"));
+                        if res.text.trim().is_empty() {
+                            obj.insert("text".to_string(), json!(format!("Remembered: {content}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = response_value.as_object_mut() {
+        obj.insert(
+            "recalled_memories".to_string(),
+            serde_json::to_value(&recalled).unwrap_or_else(|_| json!([])),
+        );
+        if let Some(saved) = saved_memory {
+            obj.insert(
+                "saved_memory".to_string(),
+                serde_json::to_value(saved).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    }
+
+    Ok(Json(response_value))
+}
+
+#[derive(Deserialize)]
+struct OmniTtsBody {
+    text: String,
+    #[serde(default = "default_tts_lang")]
+    language: String,
+    #[serde(default = "default_female_voice")]
+    voice: String,
+}
+
+fn default_tts_lang() -> String {
+    "en-US".to_string()
+}
+
+async fn omni_tts(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<OmniTtsBody>,
+) -> Result<Response, ApiError> {
+    let state_bg = state.clone();
+    let wav_bytes = tokio::task::spawn_blocking(move || {
+        state_bg.lfm3_audio.synthesize_speech(
+            &state_bg.models,
+            &body.text,
+            &body.language,
+            &body.voice,
+        )
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("lfm3 tts panicked: {e}")))?
+    .map_err(map_lfm3_error)?;
+
+    let mut response = (StatusCode::OK, wav_bytes).into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+    response.headers_mut().insert(
+        "X-OmniCadence-TTS-Engine",
+        HeaderValue::from_static("lfm3-audio-2b"),
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct SaveMemoryBody {
+    #[serde(default = "default_memory_category")]
+    category: String,
+    content: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_memory_source")]
+    source: String,
+    #[serde(default = "default_memory_importance")]
+    importance: i64,
+}
+
+fn default_memory_category() -> String {
+    "fact".to_string()
+}
+
+fn default_memory_source() -> String {
+    "user".to_string()
+}
+
+fn default_memory_importance() -> i64 {
+    3
+}
+
+#[derive(Deserialize)]
+struct RecallMemoriesBody {
+    #[serde(default)]
+    query: String,
+    #[serde(default = "default_recall_limit")]
+    limit: usize,
+}
+
+fn default_recall_limit() -> usize {
+    6
+}
+
+async fn list_omni_memories(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let memories = state.store.list_memories(100)?;
+    Ok(Json(json!({ "memories": memories })))
+}
+
+async fn save_omni_memory(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SaveMemoryBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.content.trim().is_empty() {
+        return Err(ApiError::BadRequest("content must not be empty".to_string()));
+    }
+    let rec = state.store.save_memory(
+        &body.category,
+        &body.content,
+        body.tags,
+        &body.source,
+        body.importance,
+    )?;
+    Ok(Json(json!({ "memory": rec })))
+}
+
+async fn recall_omni_memories(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<RecallMemoriesBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let memories = state.store.recall_memories(&body.query, body.limit)?;
+    Ok(Json(json!({ "memories": memories })))
+}
+
+async fn delete_omni_memory(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let deleted = state.store.delete_memory(&id)?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn clear_omni_memories(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let cleared = state.store.clear_memories()?;
+    Ok(Json(json!({ "cleared": cleared })))
+}
+
 enum ApiError {
     BadRequest(String),
     NotFound(String),
     BadGateway(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -1276,6 +2095,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             Self::BadGateway(msg) => (StatusCode::BAD_GATEWAY, msg),
+            Self::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
         };
         (status, Json(json!({ "detail": detail }))).into_response()
@@ -1850,7 +2670,7 @@ mod tests {
         assert_eq!(inferno_body["mode"], "shared");
         assert_eq!(inferno_body["effective"]["style"], "professional");
 
-        // 3. Give Inferno its own custom override (OmniSpeak/default stay untouched!)
+        // 3. Give Inferno its own custom override (OmniCadence/default stay untouched!)
         let patch_inferno = app
             .clone()
             .oneshot(
@@ -1874,12 +2694,12 @@ mod tests {
         assert_eq!(inferno_custom["effective"]["service_mode"]["enabled"], true);
         assert_eq!(inferno_custom["defaults"]["style"], "professional");
 
-        // 4. Another app (omnispeak) still sees default untouched
+        // 4. Another app (omnicadence) still sees default untouched
         let get_omni = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/settings?profile=omnispeak")
+                    .uri("/api/settings?profile=omnicadence")
                     .header(ENGINE_AUTH_HEADER, "engine-secret")
                     .body(Body::empty())
                     .unwrap(),
@@ -1909,5 +2729,128 @@ mod tests {
                 .unwrap();
         assert_eq!(reverted["mode"], "shared");
         assert_eq!(reverted["effective"]["style"], "professional");
+    }
+
+    #[tokio::test]
+    async fn cleanup_profile_hydrates_defaults_and_resolves_self_corrections() {
+        let app = test_app(Some("engine-secret"));
+
+        // Configure `ember` profile to concise style
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/settings?profile=ember")
+                    .header(LEGACY_ENGINE_AUTH_HEADER, "engine-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"style":"concise"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Call POST /cleanup?profile=ember omitting `style` and using legacy header
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/cleanup?profile=ember")
+                    .header(LEGACY_ENGINE_AUTH_HEADER, "engine-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"raw_transcript":"um hey, let's go to the house. Oh no, sorry, the other house"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["text"], "Hey, let's go to the other house.");
+    }
+
+    #[tokio::test]
+    async fn omni_status_unload_and_complexity_escalation_work() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_models = std::env::temp_dir().join(format!("omnivoice-engine-omni-{nanos}"));
+        let state = Arc::new(AppState::with_custom(
+            RuntimeStore::in_memory().unwrap(),
+            Some("engine-secret".to_string()),
+            Arc::new(ModelManager::new(&temp_models)),
+            Arc::new(LocalLlmRuntime::default()),
+        ));
+        let app = build_router(state);
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/omni/status")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(status_resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status_json["provider_id"], "lfm3-omni-2b");
+        assert_eq!(status_json["vision_capable"], true);
+        assert_eq!(status_json["vision_loaded"], false);
+
+        // Save a persistent memory and verify Tier 1 remembers & Tier 2 inherits recalled memories on escalation.
+        let save_mem_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/omni/route")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"text":"Remember that my Tokio runtime uses 4 worker threads"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_mem_resp.status(), StatusCode::OK);
+        let save_mem_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(save_mem_resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(save_mem_json["decision"], "answered_locally");
+        assert_eq!(save_mem_json["tool_name"], "remember_memory");
+
+        let route_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/omni/route")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"text":"Ask Claude to debug this Rust Tokio deadlock and compare architecture tradeoffs"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route_resp.status(), StatusCode::OK);
+        let route_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(route_resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(route_json["decision"], "escalate");
+        assert_eq!(route_json["tool_name"], "claude");
+        assert_eq!(route_json["recalled_memories"].as_array().unwrap().len(), 1);
     }
 }

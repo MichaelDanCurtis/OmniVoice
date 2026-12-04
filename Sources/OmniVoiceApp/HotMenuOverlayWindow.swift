@@ -417,7 +417,7 @@ final class HotMenuOverlayWindow {
             HotMenuDrawerOption(
                 id: "mode-dashboard",
                 title: "Engine Status",
-                subtitle: "Open native OmniSpeak panel",
+                subtitle: "Open native OmniCadence panel",
                 systemImage: "gauge.with.dots.needle.33percent",
                 isActive: false,
                 isDestructiveOrOff: false,
@@ -495,7 +495,7 @@ final class HotMenuOverlayWindow {
                 HotMenuDrawerOption(
                     id: "ask-ember-delegate",
                     title: emberDelegationEnabled ? "Ember Ask AI: On" : "Delegate to Ember",
-                    subtitle: emberDelegationEnabled ? "Click to return Ask AI to OmniSpeak" : "Route Ask AI to Ember",
+                    subtitle: emberDelegationEnabled ? "Click to return Ask AI to OmniCadence" : "Route Ask AI to Ember",
                     systemImage: "flame.fill",
                     isActive: emberDelegationEnabled,
                     isDestructiveOrOff: !emberDelegationEnabled,

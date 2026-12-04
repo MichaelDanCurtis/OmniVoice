@@ -6,6 +6,10 @@ final class MouseShortcutController {
     var onPushToTalkPressed: (() -> Void)?
     var onPushToTalkReleased: (() -> Void)?
     var onTranscriptCachePressed: (() -> Void)?
+    var onTargetLockPressed: (() -> Void)?
+    var onRetroCapturePressed: (() -> Void)?
+    var onWalkieTalkiePressed: (() -> Void)?
+    var onScrawlPressed: (() -> Void)?
 
     private var preferences = OmniVoicePreferences.defaults
     private var localMonitor: Any?
@@ -17,7 +21,12 @@ final class MouseShortcutController {
         self.preferences = preferences
         stop()
 
-        guard preferences.mousePushToTalkEnabled || preferences.transcriptCacheMouseEnabled else {
+        guard preferences.mousePushToTalkEnabled
+            || preferences.transcriptCacheMouseEnabled
+            || preferences.nextGenVoice.targetLockMouseEnabled
+            || preferences.nextGenVoice.retroCaptureMouseEnabled
+            || preferences.nextGenVoice.walkieTalkieMouseEnabled
+            || preferences.nextGenVoice.scrawlMouseEnabled else {
             return
         }
 
@@ -81,6 +90,30 @@ final class MouseShortcutController {
         if preferences.transcriptCacheMouseEnabled,
            buttonNumber == preferences.transcriptCacheMouseButton.buttonNumber {
             onTranscriptCachePressed?()
+            return
+        }
+
+        if preferences.nextGenVoice.targetLockMouseEnabled,
+           buttonNumber == preferences.nextGenVoice.targetLockMouseButton.buttonNumber {
+            onTargetLockPressed?()
+            return
+        }
+
+        if preferences.nextGenVoice.retroCaptureMouseEnabled,
+           buttonNumber == preferences.nextGenVoice.retroCaptureMouseButton.buttonNumber {
+            onRetroCapturePressed?()
+            return
+        }
+
+        if preferences.nextGenVoice.walkieTalkieMouseEnabled,
+           buttonNumber == preferences.nextGenVoice.walkieTalkieMouseButton.buttonNumber {
+            onWalkieTalkiePressed?()
+            return
+        }
+
+        if preferences.nextGenVoice.scrawlMouseEnabled,
+           buttonNumber == preferences.nextGenVoice.scrawlMouseButton.buttonNumber {
+            onScrawlPressed?()
         }
     }
 

@@ -15,6 +15,7 @@ final class CaptionOverlayState {
     var glassOpacity: Double = 0.05
     var phase: CaptionOverlayPhase = .live
     var appearanceToken = 0
+    var isVisible = false
 }
 
 @MainActor
@@ -39,6 +40,7 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
     private var window: NSPanel?
     private var hostingView: DraggableCaptionHostingView?
     private let state = CaptionOverlayState()
+    private let cometTailOverlay = CometTailOverlayWindow()
     private var presentation: Presentation?
     private var commitHideTask: Task<Void, Never>?
 
@@ -75,6 +77,7 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         state.appearanceMode = appearanceMode
         state.glassOpacity = glassOpacity
         state.phase = .live
+        state.isVisible = true
         if !wasLiveAndVisible {
             state.appearanceToken &+= 1
         }
@@ -165,38 +168,28 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         state.glassOpacity = opacity
     }
 
+    /// Lightweight level-only update during active dictation (zero AppKit layout or WindowServer churn).
+    func updateLevel(_ level: Float) {
+        guard state.isVisible else { return }
+        state.level = level
+    }
+
     func hide() {
         commitHideTask?.cancel()
         commitHideTask = nil
+        cometTailOverlay.hide()
+        state.isVisible = false
         state.phase = .live
         window?.orderOut(nil)
     }
 
-    func commitSourceFrame() -> CGRect? {
-        window?.frame
-    }
-
-    func preferredHotMenuCenter() -> CGPoint {
-        if let window {
-            return window.frame.center
-        }
-
-        if let savedCenter {
-            return savedCenter
-        }
-
-        let screenFrame = NSScreen.main?.visibleFrame ?? .zero
-        let overlaySize = CGSize(
-            width: CaptionOverlayLayout.windowMaxWidth,
-            height: 160
-        )
-        return CaptionOverlayPlacement.defaultCenter(
-            screenFrame: screenFrame,
-            overlaySize: overlaySize
-        )
-    }
-
-    func commitAndHide(mode: CommitAnimationMode) {
+    func commitAndHide(
+        mode: CommitAnimationMode,
+        targetPoint: CGPoint? = nil,
+        sizeScale: Double = 0.85,
+        speedMultiplier: Double = 1.4,
+        committedText: String = ""
+    ) {
         guard let window else { return }
         guard mode != .none else {
             hide()
@@ -211,39 +204,46 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         commitHideTask = nil
 
         let originalFrame = window.frame
+        let destination = targetPoint ?? presentation.anchorFrame?.center ?? NSEvent.mouseLocation
+        let clampedSpeed = min(max(speedMultiplier, 0.5), 2.5)
+        let effectiveText = committedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? presentation.text
+            : committedText
+
+        // Launch the unclipped full-screen GPU Commit Trail (Comet Tail, Beam Snap, Glyph Stream,
+        // or Magic Poof) directly to the text cursor, while the HUD swiftly fades/collapses out.
+        cometTailOverlay.launch(
+            mode: mode,
+            from: originalFrame.center,
+            to: destination,
+            theme: presentation.theme,
+            appearanceMode: presentation.appearanceMode,
+            sizeScale: sizeScale,
+            speedMultiplier: clampedSpeed,
+            committedText: effectiveText
+        )
+
         state.phase = .committing(mode)
         window.orderFrontRegardless()
 
+        let hudExitFrame: CGRect
         if mode == .magicPoof {
-            // Keep the full spacious panel frame so stardust particles and mist rings
-            // can burst outward cleanly without clipping against the window bounds.
-            let poofDuration = duration(for: mode) + 0.06
-            commitHideTask = Task { @MainActor [weak self, weak window] in
-                try? await Task.sleep(for: .seconds(poofDuration))
-                guard !Task.isCancelled, let self, let window else { return }
-                window.orderOut(nil)
-                window.alphaValue = 1
-                self.state.phase = .live
-                if self.presentation?.anchorFrame == nil {
-                    self.saveCenter(originalFrame.center)
-                }
-                self.presentation = nil
-                self.commitHideTask = nil
-            }
-            return
+            hudExitFrame = originalFrame
+        } else {
+            hudExitFrame = CGRect(
+                x: originalFrame.midX - 18,
+                y: originalFrame.midY - 18,
+                width: 36,
+                height: 36
+            )
         }
-
-        let targetFrame = commitTargetFrame(
-            from: originalFrame,
-            anchorFrame: presentation.anchorFrame,
-            mode: mode
-        )
+        let hudDuration = max(0.08, 0.14 / clampedSpeed)
 
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = duration(for: mode)
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            window.animator().alphaValue = 0.02
-            window.animator().setFrame(targetFrame, display: true)
+            context.duration = hudDuration
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            window.animator().alphaValue = 0.0
+            window.animator().setFrame(hudExitFrame, display: true)
         } completionHandler: { [weak self, weak window] in
             Task { @MainActor in
                 guard let self, let window else { return }
@@ -251,6 +251,7 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
                 window.orderOut(nil)
                 window.alphaValue = 1
                 window.setFrame(originalFrame, display: false)
+                self.state.isVisible = false
                 self.state.phase = .live
                 if self.presentation?.anchorFrame == nil {
                     self.saveCenter(originalFrame.center)

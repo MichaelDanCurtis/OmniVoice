@@ -133,7 +133,7 @@ final class ConversationRecorderService {
                     let delay = min(cueDuration + 0.03, 0.30)
                     try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 }
-                _ = try audioCapture.start(deviceUID: microphoneID)
+                _ = try audioCapture.start(deviceUID: microphoneID, retainSamples: false)
                 return
             } catch {
                 cancel()
@@ -178,7 +178,7 @@ final class ConversationRecorderService {
                 let delay = min(cueDuration + 0.03, 0.30)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
-            _ = try audioCapture.start(deviceUID: microphoneID)
+            _ = try audioCapture.start(deviceUID: microphoneID, retainSamples: false)
         } catch {
             cancel()
             throw error
@@ -191,12 +191,7 @@ final class ConversationRecorderService {
         isStopping = true
 
         audioCapture.onPCMChunk = nil
-        var stopError: Error?
-        do {
-            _ = try audioCapture.stopWAVData()
-        } catch {
-            stopError = error
-        }
+        audioCapture.stop()
 
         if let dg = deepgramSession {
             deepgramSession = nil
@@ -205,9 +200,6 @@ final class ConversationRecorderService {
                 await waitForPendingUpdates(generation: generation)
             }
             clearRecordingState()
-            if let stopError {
-                throw stopError
-            }
             return
         }
 
@@ -218,10 +210,6 @@ final class ConversationRecorderService {
         }
         await emitFallbackFinalSegmentIfNeeded()
         clearRecordingState()
-
-        if let stopError {
-            throw stopError
-        }
     }
 
     func cancel() {
@@ -229,7 +217,7 @@ final class ConversationRecorderService {
         deepgramSession = nil
         streamingClient.cancel()
         audioCapture.onPCMChunk = nil
-        _ = try? audioCapture.stopWAVData()
+        audioCapture.stop()
         clearRecordingState()
     }
 

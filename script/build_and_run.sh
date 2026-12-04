@@ -19,12 +19,12 @@ for arg in "$@"; do
   esac
 done
 APP_NAME="OmniVoiceApp"
-APP_DISPLAY_NAME="OmniSpeak"
-BUNDLE_ID="com.omnispeak.OmniVoiceApp"
+APP_DISPLAY_NAME="OmniCadence"
+BUNDLE_ID="com.omnicadence.app"
 MIN_SYSTEM_VERSION="14.0"
 APP_VERSION="${OMNIVOICE_APP_VERSION:-3.0.0}"
 APP_BUILD="${OMNIVOICE_APP_BUILD:-1}"
-DMG_VOLUME_NAME="${OMNIVOICE_DMG_VOLUME_NAME:-OmniSpeak}"
+DMG_VOLUME_NAME="${OMNIVOICE_DMG_VOLUME_NAME:-OmniCadence}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
@@ -42,18 +42,18 @@ PYTHON_RUNTIME_VERSION="${OMNIVOICE_PYTHON_RUNTIME_VERSION:-3.12}"
 INFO_PLIST="$APP_CONTENTS/Info.plist"
 RUN_APP_BUNDLE="${OMNIVOICE_RUN_APP_BUNDLE:-$HOME/Applications/$APP_DISPLAY_NAME.app}"
 ICON_SOURCE="$ROOT_DIR/Assets/AppIcon/OmniVoiceIcon.svg"
-ICONSET_DIR="$DIST_DIR/OmniSpeak.iconset"
-ICON_DIST_FILE="$DIST_DIR/OmniSpeak.icns"
-ICON_BUNDLE_FILE="$APP_RESOURCES/OmniSpeak.icns"
+ICONSET_DIR="$DIST_DIR/OmniCadence.iconset"
+ICON_DIST_FILE="$DIST_DIR/OmniCadence.icns"
+ICON_BUNDLE_FILE="$APP_RESOURCES/OmniCadence.icns"
 DOCS_BUNDLE_DIR="$APP_RESOURCES/Docs"
 INTEGRATIONS_BUNDLE_DIR="$APP_RESOURCES/Integrations"
 DMG_STAGING="$DIST_DIR/dmg-staging"
-DMG_PATH="$DIST_DIR/OmniSpeak.dmg"
+DMG_PATH="$DIST_DIR/OmniCadence.dmg"
 ENGINE_PID_FILE="$DIST_DIR/engine.pid"
 ENGINE_APP_PATH_FILE="$DIST_DIR/engine-app-path"
-LOCAL_CODESIGN_NAME="OmniSpeak Local Development"
+LOCAL_CODESIGN_NAME="OmniCadence Local Development"
 LOCAL_CODESIGN_DIR="$DIST_DIR/codesign"
-LOCAL_CODESIGN_KEYCHAIN="$LOCAL_CODESIGN_DIR/OmniVoiceLocal.keychain-db"
+LOCAL_CODESIGN_KEYCHAIN="$LOCAL_CODESIGN_DIR/OmniCadenceLocal.keychain-db"
 LOCAL_CODESIGN_P12_PASSWORD="omnivoice-local"
 LOCAL_CODESIGN_TIMEOUT_SECONDS="${OMNIVOICE_CODESIGN_TIMEOUT_SECONDS:-20}"
 CODESIGN_IDENTITY=""
@@ -140,7 +140,7 @@ stop_engine() {
   fi
 
   pkill -f "$ROOT_DIR/engine/.venv/bin/uvicorn omnivoice_engine.main:app --host 127.0.0.1 --port 8765" >/dev/null 2>&1 || true
-  pkill -f "Application Support/OmniSpeak/engine-venv/bin/uvicorn omnivoice_engine.main:app --host 127.0.0.1 --port 8765" >/dev/null 2>&1 || true
+  pkill -f "Application Support/OmniCadence/engine-venv/bin/uvicorn omnivoice_engine.main:app --host 127.0.0.1 --port 8765" >/dev/null 2>&1 || true
   pkill -f "$ROOT_DIR/scripts/run-engine.sh" >/dev/null 2>&1 || true
   pkill -x omnivoice-engine >/dev/null 2>&1 || true
   rm -f "$ENGINE_PID_FILE" "$ENGINE_APP_PATH_FILE"
@@ -591,7 +591,7 @@ cat >"$INFO_PLIST" <<PLIST
   <key>CFBundleDisplayName</key>
   <string>$APP_DISPLAY_NAME</string>
   <key>CFBundleIconFile</key>
-  <string>OmniSpeak</string>
+  <string>OmniCadence</string>
   <key>CFBundleIdentifier</key>
   <string>$BUNDLE_ID</string>
   <key>CFBundleName</key>
@@ -609,19 +609,19 @@ cat >"$INFO_PLIST" <<PLIST
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>OmniSpeak uses the microphone for push-to-talk dictation.</string>
+  <string>OmniCadence uses the microphone for push-to-talk dictation.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>OmniSpeak captures system audio during Mic + System conversations so the other side of a call can be transcribed and labeled.</string>
+  <string>OmniCadence captures system audio during Mic + System conversations so the other side of a call can be transcribed and labeled.</string>
   <key>NSCalendarsFullAccessUsageDescription</key>
-  <string>OmniSpeak reads your active calendar meeting title, attendees, and agenda to give your Meeting Co-Pilot better context.</string>
+  <string>OmniCadence reads your active calendar meeting title, attendees, and agenda to give your Meeting Co-Pilot better context.</string>
   <key>NSCalendarsUsageDescription</key>
-  <string>OmniSpeak reads your active calendar meeting title, attendees, and agenda to give your Meeting Co-Pilot better context.</string>
+  <string>OmniCadence reads your active calendar meeting title, attendees, and agenda to give your Meeting Co-Pilot better context.</string>
   <key>NSRemindersFullAccessUsageDescription</key>
-  <string>OmniSpeak exports meeting action items and promises directly into Apple Reminders when you click Push to Reminders.</string>
+  <string>OmniCadence exports meeting action items and promises directly into Apple Reminders when you click Push to Reminders.</string>
   <key>NSRemindersUsageDescription</key>
-  <string>OmniSpeak exports meeting action items and promises directly into Apple Reminders when you click Push to Reminders.</string>
+  <string>OmniCadence exports meeting action items and promises directly into Apple Reminders when you click Push to Reminders.</string>
   <key>SUFeedURL</key>
-  <string>https://github.com/MichaelDanCurtis/OmniSpeak/releases/latest/download/appcast.xml</string>
+  <string>https://github.com/MichaelDanCurtis/OmniCadence/releases/latest/download/appcast.xml</string>
   <key>SUPublicEDKey</key>
   <string>weUAjU02WUhH7OGMPaQTT1Nwn4s+2cA496LzavhpTiE=</string>
   <key>SUEnableAutomaticChecks</key>
@@ -767,15 +767,15 @@ create_dmg() {
   ln -s /Applications "$DMG_STAGING/Applications"
 
   cat >"$DMG_STAGING/README.txt" <<README
-OmniSpeak local build
+OmniCadence local build
 
-Drag OmniSpeak.app to Applications.
+Drag OmniCadence.app to Applications.
 
-By default this package bundles the native Swift + CoreML Apple Neural Engine app alongside the zero-Python Rust engine binary (omnivoice-engine). When built with OMNIVOICE_BUNDLE_PYTHON=1, OmniSpeak includes its own Python runtime and a bundled Python wheelhouse for MLX models.
+By default this package bundles the native Swift + CoreML Apple Neural Engine app alongside the zero-Python Rust engine binary (omnivoice-engine). When built with OMNIVOICE_BUNDLE_PYTHON=1, OmniCadence includes its own Python runtime and a bundled Python wheelhouse for MLX models.
 
 On first launch, local data and downloaded models are stored under:
 
-~/Library/Application Support/OmniSpeak
+~/Library/Application Support/OmniCadence
 
 Hugging Face model weights (CoreML ANE or optional Qwen3 GGUF cleanup models) are downloaded locally on demand and are not bundled into this DMG.
 

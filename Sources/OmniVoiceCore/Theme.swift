@@ -232,7 +232,7 @@ public enum CommitAnimationMode: String, CaseIterable, Codable, Equatable, Hasha
         case .beamSnap:
             "Beam Snap"
         case .cometCollapse:
-            "Comet Collapse"
+            "Comet Tail"
         case .none:
             "None"
         }

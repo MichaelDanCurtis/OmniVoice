@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Foundation
 import Observation
 import OmniVoiceCore
@@ -133,7 +134,12 @@ final class AppModel {
     }
 
     var preferences: OmniVoicePreferences
-    var session: DictationSession
+    var session: DictationSession {
+        didSet {
+            if oldValue.state != session.state { onDictationSessionStateChange?() }
+        }
+    }
+    @ObservationIgnored var onDictationSessionStateChange: (() -> Void)?
     var captionText: String
     var statusText: String
     var engineState: EngineConnectionState
@@ -148,6 +154,11 @@ final class AppModel {
     var localDownloadProgress: [String: Double] = [:]
     var localDownloadMessages: [String: String] = [:]
     var installedMLXModelIDs: Set<String> = []
+    var isParakeetLoadedInRAM: Bool = false
+    var isOmniModelLoadedInRAM: Bool = false
+    var isOmniVisionLoadedInRAM: Bool = false
+    var omniLoadedProviderID: String?
+    var isMLXCleanupLoadedInRAM: Bool = false
     var transcripts: [EngineTranscriptRecord]
     var engineRuntimeStatus: EngineRuntimeStatus?
     var engineVoiceProfiles: [EngineVoiceProfileInfo] = []
@@ -158,6 +169,8 @@ final class AppModel {
     var coreMLPunctuationStatusMessage: String?
     var microphoneDevices: [MicrophoneDevice]
     var lastTestResult: String
+    var translationTestResult: String = ""
+    var apiProviderTestResult: String = ""
     var textLLMModelOptions: [TextLLMProviderKind: [String]]
     var textLLMModelDiscoveryStatus: [TextLLMProviderKind: String]
     var textLLMOAuthStatus: [TextLLMProviderKind: String]
@@ -171,7 +184,13 @@ final class AppModel {
     var conversationAssistCards: [ConversationAssistCard]
     var conversationSessions: [ConversationSession]
     var selectedConversationDetail: ConversationDetail?
-    var isConversationRecording: Bool
+    var isConversationRecording: Bool {
+        didSet {
+            if isConversationRecording != oldValue {
+                onConversationRecordingChanged?(isConversationRecording)
+            }
+        }
+    }
     var isConversationFinalizing: Bool
     var isGeneratingConversationInsights: Bool
     var conversationAIRouteOverride: UnifiedAIRoute? = nil
@@ -193,6 +212,7 @@ final class AppModel {
     var selectedAskAIThreadID: String?
     var askAIPromptDraft: String
     var isAskAISending: Bool
+    var omniMemories: [OmniMemoryRecord] = []
 
     private let preferencesStore: PreferencesStore
     let engineClient: EngineClient
@@ -202,7 +222,7 @@ final class AppModel {
     private static let legacyOpenAIProviderID = "openai_compatible_legacy"
     static let deepgramSecretProviderID = "deepgram"
     static let emberSecretProviderID = "ember"
-    private static let logger = Logger(subsystem: "com.omnispeak.OmniVoiceApp", category: "AppModel")
+    private static let logger = Logger(subsystem: "com.omnicadence.app", category: "AppModel")
     /// True when saved preferences couldn't be decoded at launch and defaults were used.
     @ObservationIgnored private(set) var preferencesLoadFailed = false
     @ObservationIgnored private let conversationRecorder = ConversationRecorderService()
@@ -261,9 +281,26 @@ final class AppModel {
     var emberConnectionStatus: String?
     var isTestingEmberConnection = false
     var emberInfernoEnvironment = EmberInfernoEnvironmentStatus()
-    var infernoInstalledAgents: [InfernoInstalledAgent] = []
     var isCommandModeActive = false
     @ObservationIgnored var onToggleCommandMode: (() -> Void)?
+    var isEmberWalkieTalkieActive = false
+    @ObservationIgnored var onToggleEmberWalkieTalkie: (() -> Void)?
+    @ObservationIgnored var onOpenDataPath: (() -> Void)?
+    @ObservationIgnored var onTriggerScrawlHUD: (() -> Void)?
+    var isTargetLocked = false
+    var lockedTargetAppName: String?
+    @ObservationIgnored var onRetroCaptureConfigChanged: ((Bool, String?) -> Void)?
+    @ObservationIgnored var onTriggerRetroCapture: (() -> Void)?
+    @ObservationIgnored var onConversationRecordingChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onDictionaryEntryAdded: ((DictionaryEntry) -> Void)?
+    @ObservationIgnored var onPreviewCommitTrail: (() -> Void)?
+    var enrolledSpeakerVoiceprints: [SpeakerVoiceprint] = []
+    var harperGrammarRules: [GrammarRuleInfo] = []
+    var isLoadingHarperRules = false
+    @ObservationIgnored let speakerVoiceprintStore = SpeakerVoiceprintStore()
+    @ObservationIgnored private var sessionSpeakerEmbeddings: [String: [String: [Float]]] = [:]
+    @ObservationIgnored private var sessionSpeakerEmbeddingOrder: [String] = []
+    @ObservationIgnored private var lastSyncedSecretFingerprint: String?
 
     init(
         preferences: OmniVoicePreferences? = nil,
@@ -337,6 +374,7 @@ final class AppModel {
         }
         resolvedPreferences.asrProvider = resolvedPreferences.asrProvider.normalizedForUserSelection
         self.preferences = resolvedPreferences
+        self.enrolledSpeakerVoiceprints = self.speakerVoiceprintStore.allVoiceprints()
         self.session = session
         self.captionText = captionText
         self.statusText = statusText
@@ -388,7 +426,7 @@ final class AppModel {
         if EngineSupervisor.shared.isRustBinaryAvailable
             && !EngineSupervisor.shared.isPythonLauncherAvailable
             && resolvedPreferences.engineBackendMode == .auto
-            && resolvedPreferences.asrProvider.isEngineBacked {
+            && resolvedPreferences.asrProvider.requiresPythonLegacyRuntime {
             self.preferences.asrProvider = .parakeetCoreMLANE
         }
         EngineSupervisor.shared.selectedASRProvider = self.preferences.asrProvider
@@ -529,6 +567,499 @@ final class AppModel {
         statusText = enabled ? "Active-window vocabulary hints enabled" : "Active-window vocabulary hints off"
     }
 
+    func loadHarperGrammarRules() async {
+        guard !isLoadingHarperRules else { return }
+        isLoadingHarperRules = true
+        defer { isLoadingHarperRules = false }
+        if let fetched = try? await engineClient.grammarRules(), !fetched.isEmpty {
+            harperGrammarRules = fetched
+        }
+    }
+
+    func updateLocalStreamPolish(_ mutate: (inout LocalStreamPolishConfiguration) -> Void) {
+        var next = preferences.localStreamPolish
+        mutate(&next)
+        guard next != preferences.localStreamPolish else { return }
+        preferences.localStreamPolish = next
+        _ = persistPreferences()
+    }
+
+    func setHarperRuleOverride(id: String, enabled: Bool, defaultEnabled: Bool) {
+        updateLocalStreamPolish { cfg in
+            if enabled == defaultEnabled {
+                cfg.harperRuleOverrides.removeValue(forKey: id)
+            } else {
+                cfg.harperRuleOverrides[id] = enabled
+            }
+        }
+    }
+
+    func resetAllLocalPolishRulesToDefaults() {
+        updateLocalStreamPolish { cfg in
+            cfg.harperRuleOverrides.removeAll()
+            cfg.macOSGrammarEnabled = true
+            cfg.macOSSpellingEnabled = true
+            cfg.macOSAutocorrectEnabled = true
+            cfg.macOSProtectCapitalizedWords = true
+            cfg.selfCorrectionEnabled = true
+            cfg.spokenPunctuationEnabled = true
+            cfg.stripHesitationFillersEnabled = true
+            cfg.collapseDoubledWordsEnabled = true
+            cfg.smartListsAndBulletsEnabled = true
+            cfg.introductoryAndClauseCommasEnabled = true
+            cfg.autoTerminalPunctuationEnabled = true
+        }
+        statusText = "Reset all dictation, macOS, and Harper rules to defaults"
+    }
+
+    // MARK: - Next-Gen Voice Intelligence Settings (#1–#7)
+
+    func setInstantPasteSilentUpgradeEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.instantPasteSilentUpgradeEnabled != enabled else { return }
+        preferences.nextGenVoice.instantPasteSilentUpgradeEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Instant Paste + Silent Upgrade enabled" : "Instant Paste + Silent Upgrade off"
+    }
+
+    func setRetroCaptureEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.retroCaptureEnabled != enabled else { return }
+        preferences.nextGenVoice.retroCaptureEnabled = enabled
+        _ = persistPreferences()
+        onRetroCaptureConfigChanged?(enabled, preferences.microphoneID)
+        statusText = enabled ? "15s Time Machine buffer active (⌃⌥R)" : "15s Time Machine buffer off (RAM cleared)"
+    }
+
+    func setProsodyPunctuationEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.prosodyPunctuationEnabled != enabled else { return }
+        preferences.nextGenVoice.prosodyPunctuationEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Prosody-aware punctuation enabled" : "Prosody-aware punctuation off"
+    }
+
+    func setCodeSpeakEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.codeSpeakEnabled != enabled else { return }
+        preferences.nextGenVoice.codeSpeakEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Live Repo Code Speak enabled" : "Live Repo Code Speak off"
+    }
+
+    func setCodeSpeakWrapBackticks(_ enabled: Bool) {
+        guard preferences.nextGenVoice.codeSpeakWrapBackticks != enabled else { return }
+        preferences.nextGenVoice.codeSpeakWrapBackticks = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Code Speak wraps identifiers in backticks" : "Code Speak inserts plain identifiers"
+    }
+
+    func setSpeakerVoiceprintsEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.speakerVoiceprintsEnabled != enabled else { return }
+        preferences.nextGenVoice.speakerVoiceprintsEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Local speaker voiceprint memory enabled" : "Local speaker voiceprint memory off"
+    }
+
+    func deleteSpeakerVoiceprint(id: String) {
+        speakerVoiceprintStore.delete(id: id)
+        enrolledSpeakerVoiceprints = speakerVoiceprintStore.allVoiceprints()
+        statusText = "Speaker voiceprint deleted"
+    }
+
+    func deleteAllSpeakerVoiceprints() {
+        speakerVoiceprintStore.deleteAll()
+        sessionSpeakerEmbeddings.removeAll()
+        enrolledSpeakerVoiceprints = []
+        statusText = "All local speaker voiceprints deleted"
+    }
+
+    func setVoiceActionMacrosEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.voiceActionMacrosEnabled != enabled else { return }
+        preferences.nextGenVoice.voiceActionMacrosEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Chained Voice Action Macros enabled" : "Voice Action Macros off"
+    }
+
+    func setVoiceActionMacroEnabled(id: String, enabled: Bool) {
+        guard let index = preferences.nextGenVoice.voiceActionMacros.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        guard preferences.nextGenVoice.voiceActionMacros[index].enabled != enabled else { return }
+        preferences.nextGenVoice.voiceActionMacros[index].enabled = enabled
+        _ = persistPreferences()
+        onHotkeysChanged?(preferences)
+    }
+
+    func setVoiceActionMacroHotkey(id: String, binding: HotkeyBinding?) {
+        guard let index = preferences.nextGenVoice.voiceActionMacros.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        guard preferences.nextGenVoice.voiceActionMacros[index].hotkey != binding else { return }
+        preferences.nextGenVoice.voiceActionMacros[index].hotkey = binding
+        guard persistPreferences() else { return }
+        onHotkeysChanged?(preferences)
+        let name = preferences.nextGenVoice.voiceActionMacros[index].name
+        statusText = binding.map { "\(name) hotkey: \($0.displayName)" } ?? "\(name) hotkey cleared"
+    }
+
+    func saveVoiceActionMacro(_ macro: VoiceActionMacro) {
+        if let index = preferences.nextGenVoice.voiceActionMacros.firstIndex(where: { $0.id == macro.id }) {
+            preferences.nextGenVoice.voiceActionMacros[index] = macro
+        } else {
+            preferences.nextGenVoice.voiceActionMacros.append(macro)
+        }
+        _ = persistPreferences()
+        onHotkeysChanged?(preferences)
+        statusText = "Saved voice flow “\(macro.name)”"
+    }
+
+    func deleteVoiceActionMacro(id: String) {
+        preferences.nextGenVoice.voiceActionMacros.removeAll { $0.id == id }
+        _ = persistPreferences()
+        onHotkeysChanged?(preferences)
+        statusText = "Deleted voice flow"
+    }
+
+    func setRetroCaptureHotkey(_ binding: HotkeyBinding) {
+        guard preferences.nextGenVoice.retroCaptureHotkey != binding else { return }
+        preferences.nextGenVoice.retroCaptureHotkey = binding
+        guard persistPreferences() else { return }
+        onHotkeysChanged?(preferences)
+        statusText = "Retro-capture hotkey: \(binding.displayName)"
+    }
+
+    func setTargetLockHotkey(_ binding: HotkeyBinding) {
+        guard preferences.nextGenVoice.targetLockHotkey != binding else { return }
+        preferences.nextGenVoice.targetLockHotkey = binding
+        guard persistPreferences() else { return }
+        onHotkeysChanged?(preferences)
+        statusText = "Target-lock hotkey: \(binding.displayName)"
+    }
+
+    func setWalkieTalkieHotkey(_ binding: HotkeyBinding?) {
+        guard preferences.nextGenVoice.walkieTalkieHotkey != binding else { return }
+        preferences.nextGenVoice.walkieTalkieHotkey = binding
+        guard persistPreferences() else { return }
+        onHotkeysChanged?(preferences)
+        statusText = binding.map { "Ember Walkie-Talkie hotkey: \($0.displayName)" } ?? "Ember Walkie-Talkie hotkey cleared"
+    }
+
+    func setCommandModeHotkey(_ binding: HotkeyBinding?) {
+        guard preferences.nextGenVoice.commandModeHotkey != binding else { return }
+        preferences.nextGenVoice.commandModeHotkey = binding
+        guard persistPreferences() else { return }
+        onHotkeysChanged?(preferences)
+        statusText = binding.map { "Command Mode hotkey: \($0.displayName)" } ?? "Command Mode hotkey cleared"
+    }
+
+    func setTargetLockMouseEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.targetLockMouseEnabled != enabled else { return }
+        preferences.nextGenVoice.targetLockMouseEnabled = enabled
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = enabled ? "Target-lock mouse button enabled" : "Target-lock mouse button off"
+    }
+
+    func setTargetLockMouseButton(_ button: MouseButtonBinding) {
+        guard preferences.nextGenVoice.targetLockMouseButton != button else { return }
+        preferences.nextGenVoice.targetLockMouseButton = button
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = "Target-lock mouse button: \(button.displayName)"
+    }
+
+    func setRetroCaptureMouseEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.retroCaptureMouseEnabled != enabled else { return }
+        preferences.nextGenVoice.retroCaptureMouseEnabled = enabled
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = enabled ? "Retro-capture mouse button enabled" : "Retro-capture mouse button off"
+    }
+
+    func setRetroCaptureMouseButton(_ button: MouseButtonBinding) {
+        guard preferences.nextGenVoice.retroCaptureMouseButton != button else { return }
+        preferences.nextGenVoice.retroCaptureMouseButton = button
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = "Retro-capture mouse button: \(button.displayName)"
+    }
+
+    func setWalkieTalkieMouseEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.walkieTalkieMouseEnabled != enabled else { return }
+        preferences.nextGenVoice.walkieTalkieMouseEnabled = enabled
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = enabled ? "Walkie-Talkie mouse button enabled" : "Walkie-Talkie mouse button off"
+    }
+
+    func setWalkieTalkieMouseButton(_ button: MouseButtonBinding) {
+        guard preferences.nextGenVoice.walkieTalkieMouseButton != button else { return }
+        preferences.nextGenVoice.walkieTalkieMouseButton = button
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = "Walkie-Talkie mouse button: \(button.displayName)"
+    }
+
+    func setScrawlHotkey(_ binding: HotkeyBinding?) {
+        guard preferences.nextGenVoice.scrawlHotkey != binding else { return }
+        preferences.nextGenVoice.scrawlHotkey = binding
+        guard persistPreferences() else { return }
+        onHotkeysChanged?(preferences)
+        statusText = binding.map { "Scrawl HUD hotkey: \($0.displayName)" } ?? "Scrawl HUD hotkey cleared"
+    }
+
+    func setScrawlMouseEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.scrawlMouseEnabled != enabled else { return }
+        preferences.nextGenVoice.scrawlMouseEnabled = enabled
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = enabled ? "Scrawl mouse button enabled" : "Scrawl mouse button off"
+    }
+
+    func setScrawlMouseButton(_ button: MouseButtonBinding) {
+        guard preferences.nextGenVoice.scrawlMouseButton != button else { return }
+        preferences.nextGenVoice.scrawlMouseButton = button
+        guard persistPreferences() else { return }
+        onMouseShortcutsChanged?(preferences)
+        statusText = "Scrawl mouse button: \(button.displayName)"
+    }
+
+    func setScrawlCapturesDirectory(_ path: String) {
+        guard preferences.nextGenVoice.scrawlCapturesDirectory != path else { return }
+        preferences.nextGenVoice.scrawlCapturesDirectory = path
+        _ = persistPreferences()
+    }
+
+    func setScrawlPasteAttachesContactSheet(_ enabled: Bool) {
+        guard preferences.nextGenVoice.scrawlPasteAttachesContactSheet != enabled else { return }
+        preferences.nextGenVoice.scrawlPasteAttachesContactSheet = enabled
+        _ = persistPreferences()
+    }
+
+    func setScrawlMarkupModifier(_ modifier: ScrawlMarkupModifier) {
+        guard preferences.nextGenVoice.scrawlMarkupModifier != modifier else { return }
+        preferences.nextGenVoice.scrawlMarkupModifier = modifier
+        _ = persistPreferences()
+        statusText = "Scrawl markup key: \(modifier.displayName)"
+    }
+
+    func setPerTaskAIRoutingEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.perTaskAIRoutingEnabled != enabled else { return }
+        preferences.nextGenVoice.perTaskAIRoutingEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Per-task AI routing enabled" : "Using single Default AI Engine everywhere"
+    }
+
+    func setCleanupAIRouteOverride(_ route: UnifiedAIRoute?) {
+        guard preferences.nextGenVoice.cleanupAIRouteOverride != route else { return }
+        preferences.nextGenVoice.cleanupAIRouteOverride = route
+        _ = persistPreferences()
+    }
+
+    func setAskAIRouteOverride(_ route: UnifiedAIRoute?) {
+        guard preferences.nextGenVoice.askAIRouteOverride != route else { return }
+        preferences.nextGenVoice.askAIRouteOverride = route
+        _ = persistPreferences()
+    }
+
+    func setCommandModeAIRouteOverride(_ route: UnifiedAIRoute?) {
+        guard preferences.nextGenVoice.commandModeAIRouteOverride != route else { return }
+        preferences.nextGenVoice.commandModeAIRouteOverride = route
+        _ = persistPreferences()
+    }
+
+    func setTranslationAIRouteOverride(_ route: UnifiedAIRoute?) {
+        guard preferences.nextGenVoice.translationAIRouteOverride != route else { return }
+        preferences.nextGenVoice.translationAIRouteOverride = route
+        _ = persistPreferences()
+    }
+
+    struct TranslationReadinessStatus {
+        let isReady: Bool
+        let engineLabel: String
+        let detail: String
+        let languageCount: Int
+    }
+
+    var translationReadinessStatus: TranslationReadinessStatus {
+        let langCount = max(translationTargetLanguageOptions.count, 8)
+        if preferences.serviceMode.enabled {
+            return TranslationReadinessStatus(
+                isReady: true,
+                engineLabel: "Cloud Service Mode",
+                detail: "Ready — translates dictated speech across \(langCount)+ languages via your Service Mode provider.",
+                languageCount: langCount
+            )
+        }
+        let selectedTransInstalled = modelStatus(forProviderID: selectedTranslationModelProviderID())?.installed == true
+            || !preferences.customTranslationModelPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if selectedTransInstalled {
+            return TranslationReadinessStatus(
+                isReady: true,
+                engineLabel: translationModelLabel(for: selectedTranslationModelProviderID()),
+                detail: "Ready — dedicated local TranslateGemma model is installed on-device (\(langCount) languages).",
+                languageCount: langCount
+            )
+        }
+        let mlxInstalled = installedMLXModelIDs.contains(preferences.llmCleanupLocalModelID)
+            || modelStatus(forProviderID: preferences.llmCleanupLocalModelID)?.installed == true
+        if mlxInstalled {
+            let modelName = CleanupModelRecommendation(providerID: preferences.llmCleanupLocalModelID).displayName
+            return TranslationReadinessStatus(
+                isReady: true,
+                engineLabel: "Apple Silicon MLX (\(modelName))",
+                detail: "Ready — zero-config local translation is active on Apple Silicon across \(langCount)+ languages.",
+                languageCount: langCount
+            )
+        }
+        let activeRoute = (preferences.nextGenVoice.perTaskAIRoutingEnabled ? preferences.nextGenVoice.translationAIRouteOverride : nil)
+            ?? preferences.defaultAIRoute
+        if activeRoute != .localMLX, isUnifiedAIRouteReady(activeRoute) {
+            return TranslationReadinessStatus(
+                isReady: true,
+                engineLabel: "AI Engine (\(resolvedUnifiedAILabel))",
+                detail: "Ready — live translation routes through \(resolvedUnifiedAILabel) across \(langCount)+ languages.",
+                languageCount: langCount
+            )
+        }
+        return TranslationReadinessStatus(
+            isReady: false,
+            engineLabel: "No Translation Engine Installed",
+            detail: "Download a local Apple Silicon MLX Qwen3 model in Settings → Models (recommended, zero Hugging Face token needed) or configure an AI Agent / API provider in Settings → AI.",
+            languageCount: 0
+        )
+    }
+
+    // MARK: - Custom Dictation Styles
+
+    var activeCustomStyle: CustomDictationStyle? {
+        guard let activeID = preferences.nextGenVoice.activeCustomStyleID else { return nil }
+        return preferences.nextGenVoice.customDictationStyles.first(where: { $0.id == activeID })
+    }
+
+    var activeStyleDisplayName: String {
+        activeCustomStyle?.name ?? preferences.style.displayName
+    }
+
+    var activeStyleSummary: String {
+        activeCustomStyle?.summaryLine ?? preferences.style.cleanupStrategySummary
+    }
+
+    func snapshotCurrentSettingsAsCustomStyle(name: String) -> CustomDictationStyle {
+        let aiMode: CustomStyleAIMode
+        if !preferences.llmCleanupEnabled || preferences.style == .raw {
+            aiMode = .zeroLLM
+        } else if preferences.style == .neutral {
+            aiMode = .smartHybrid
+        } else {
+            aiMode = .alwaysAI
+        }
+        return CustomDictationStyle(
+            name: name,
+            baseStyle: preferences.style,
+            aiMode: aiMode,
+            customPrompt: "",
+            punctuationEngine: preferences.localStreamPolish.punctuationEngine,
+            grammarEngine: preferences.localStreamPolish.grammarEngine,
+            prosodyPunctuationEnabled: preferences.nextGenVoice.prosodyPunctuationEnabled,
+            codeSpeakEnabled: preferences.nextGenVoice.codeSpeakEnabled,
+            codeSpeakWrapBackticks: preferences.nextGenVoice.codeSpeakWrapBackticks,
+            instantPasteSilentUpgrade: preferences.nextGenVoice.instantPasteSilentUpgradeEnabled
+        )
+    }
+
+    func selectCustomStyle(id: String) {
+        guard let style = preferences.nextGenVoice.customDictationStyles.first(where: { $0.id == id }) else { return }
+        preferences.nextGenVoice.activeCustomStyleID = style.id
+        preferences.style = style.baseStyle
+        _ = persistPreferences()
+        statusText = "Style: \(style.name)"
+    }
+
+    func saveCustomStyle(_ style: CustomDictationStyle, activate: Bool = true) {
+        if let idx = preferences.nextGenVoice.customDictationStyles.firstIndex(where: { $0.id == style.id }) {
+            preferences.nextGenVoice.customDictationStyles[idx] = style
+        } else {
+            preferences.nextGenVoice.customDictationStyles.append(style)
+        }
+        if activate {
+            preferences.nextGenVoice.activeCustomStyleID = style.id
+            preferences.style = style.baseStyle
+        }
+        _ = persistPreferences()
+        statusText = activate ? "Active style: \(style.name)" : "Saved style: \(style.name)"
+    }
+
+    func deleteCustomStyle(id: String) {
+        preferences.nextGenVoice.customDictationStyles.removeAll { $0.id == id }
+        if preferences.nextGenVoice.activeCustomStyleID == id {
+            preferences.nextGenVoice.activeCustomStyleID = nil
+        }
+        _ = persistPreferences()
+        statusText = "Deleted custom style"
+    }
+
+    func setEmberWalkieTalkieAutoSpeakEnabled(_ enabled: Bool) {
+        guard preferences.nextGenVoice.emberWalkieTalkieAutoSpeakEnabled != enabled else { return }
+        preferences.nextGenVoice.emberWalkieTalkieAutoSpeakEnabled = enabled
+        _ = persistPreferences()
+        statusText = enabled ? "Ember Walkie-Talkie spoken replies on" : "Ember Walkie-Talkie text-only replies"
+    }
+
+    var activeMicVoiceProfile: MicVoiceProfile? {
+        preferences.nextGenVoice.profile(forMicrophoneID: preferences.microphoneID)
+    }
+
+    var activeMicrophoneDisplayName: String {
+        if let uid = preferences.microphoneID,
+           let match = microphoneDevices.first(where: { $0.id == uid })
+        {
+            return match.name
+        }
+        return microphoneDevices.first(where: \.isDefault)?.name ?? "System Default Microphone"
+    }
+
+    func saveMicVoiceProfile(_ profile: MicVoiceProfile, enrollAsMeVoiceprint: Bool = false) {
+        preferences.nextGenVoice.micVoiceProfiles.removeAll { $0.id == profile.id }
+        preferences.nextGenVoice.micVoiceProfiles.insert(profile, at: 0)
+        _ = persistPreferences()
+
+        if enrollAsMeVoiceprint, let embedding = profile.voiceprintEmbedding {
+            speakerVoiceprintStore.enroll(displayName: "Me", embedding: embedding)
+            enrolledSpeakerVoiceprints = speakerVoiceprintStore.allVoiceprints()
+        }
+        statusText = "Saved mic profile for \(profile.microphoneName) (\(profile.grade.displayName))"
+    }
+
+    func deleteMicVoiceProfile(id: String) {
+        preferences.nextGenVoice.micVoiceProfiles.removeAll { $0.id == id }
+        _ = persistPreferences()
+        statusText = "Deleted mic profile"
+    }
+
+    func setCommitTrailSize(_ size: Double) {
+        let clamped = min(max(size, 0.4), 1.8)
+        guard abs(preferences.nextGenVoice.commitTrailSize - clamped) > 0.005 else { return }
+        preferences.nextGenVoice.commitTrailSize = clamped
+        _ = persistPreferences()
+    }
+
+    func setCommitTrailSpeed(_ speed: Double) {
+        let clamped = min(max(speed, 0.5), 2.5)
+        guard abs(preferences.nextGenVoice.commitTrailSpeed - clamped) > 0.005 else { return }
+        preferences.nextGenVoice.commitTrailSpeed = clamped
+        _ = persistPreferences()
+    }
+
+    func createMacroNoteDocument(title: String, bodyMarkdown: String) {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let document = EditorDocument(
+            title: trimmedTitle.isEmpty ? "Voice Macro Note" : trimmedTitle,
+            bodyMarkdown: "# \(trimmedTitle.isEmpty ? "Voice Macro Note" : trimmedTitle)\n\n\(bodyMarkdown)"
+        )
+        editorDocuments.insert(document, at: 0)
+        selectedEditorDocumentID = document.id
+        persistWorkspace()
+        statusText = "Saved macro note"
+    }
+
     func downloadCoreMLPunctuationModel() async {
         guard !isDownloadingCoreMLPunctuation else { return }
         isDownloadingCoreMLPunctuation = true
@@ -567,31 +1098,183 @@ final class AppModel {
         }
     }
 
+    func performLocalFastCleanup(
+        rawTranscript: String,
+        style: StyleProfile,
+        ephemeralVocabulary: [String] = [],
+        prosodyAnalysis: ProsodyAnalysis? = nil,
+        codeSnapshot: RepoCodeSnapshot? = nil
+    ) async -> LocalDictationCleanupOutcome {
+        let custom = activeCustomStyle
+        var effectivePolish = preferences.localStreamPolish
+        if let custom {
+            effectivePolish.punctuationEngine = custom.punctuationEngine
+            effectivePolish.grammarEngine = custom.grammarEngine
+        }
+        let effectiveProsody = custom?.prosodyPunctuationEnabled ?? preferences.nextGenVoice.prosodyPunctuationEnabled
+        let effectiveCodeEnabled = custom?.codeSpeakEnabled ?? preferences.nextGenVoice.codeSpeakEnabled
+        let effectiveBackticks = custom?.codeSpeakWrapBackticks ?? preferences.nextGenVoice.codeSpeakWrapBackticks
+
+        return await LocalDictationCleanupService.clean(
+            rawTranscript: rawTranscript,
+            style: custom?.baseStyle ?? style,
+            dictionaryTerms: preferences.dictionaryTerms,
+            dictionaryEntries: preferences.dictionaryEntries,
+            ephemeralVocabulary: ephemeralVocabulary,
+            polishConfig: effectivePolish,
+            engineClient: engineClient,
+            prosodyAnalysis: effectiveProsody ? prosodyAnalysis : nil,
+            prosodyPunctuationEnabled: effectiveProsody,
+            codeSnapshot: effectiveCodeEnabled ? codeSnapshot : nil,
+            codeSpeakWrapBackticks: effectiveBackticks
+        )
+    }
+
+    private func enrichedAppContext(_ appContext: String, customStyle: CustomDictationStyle?) -> String {
+        guard let prompt = customStyle?.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+              !prompt.isEmpty else {
+            return appContext
+        }
+        if appContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "Custom Style (\(customStyle?.name ?? "Custom")): \(prompt)"
+        }
+        return "\(appContext)\nCustom Style (\(customStyle?.name ?? "Custom")): \(prompt)"
+    }
+
+    func performLLMUpgradeCleanup(
+        rawTranscript: String,
+        style: StyleProfile,
+        appContext: String = "",
+        ephemeralVocabulary: [String] = [],
+        codeSnapshot: RepoCodeSnapshot? = nil
+    ) async -> CleanupResult? {
+        let custom = activeCustomStyle
+        let effectiveStyle = custom?.baseStyle ?? style
+        if let custom, custom.aiMode == .zeroLLM {
+            return nil
+        }
+        guard preferences.llmCleanupEnabled, (custom?.aiMode == .alwaysAI || effectiveStyle != .raw) else { return nil }
+        let effectiveContext = enrichedAppContext(appContext, customStyle: custom)
+        let codeVocabulary = codeSnapshot?.vocabularyTerms ?? []
+        let mergedEphemeral = LocalDictationCleanupService.mergeVocabularyTerms(ephemeralVocabulary, codeVocabulary)
+        let mergedDictionaryTerms = LocalDictationCleanupService.mergeVocabularyTerms(
+            preferences.dictionaryTerms,
+            mergedEphemeral
+        )
+
+        if preferences.serviceMode.enabled {
+            let instructions = MLXLocalCleanupService.systemPrompt(
+                style: effectiveStyle,
+                dictionaryTerms: mergedDictionaryTerms,
+                appContext: effectiveContext
+            )
+            if let response = await runServiceModeLLM(
+                systemPrompt: instructions,
+                userPrompt: "Transcript:\n\(rawTranscript)",
+                isCleanup: true,
+                agentTimeoutSeconds: 2.2
+            ) {
+                let sanitized = MLXLocalCleanupService.sanitizeOutput(response)
+                if !sanitized.isEmpty {
+                    let finalUpgraded = applyPostLLMCodeSpeakIfNeeded(sanitized, codeSnapshot: codeSnapshot)
+                    return CleanupResult(text: finalUpgraded, cleanupApplied: true, llmApplied: true, llmFallbackReason: nil)
+                }
+            }
+            return nil
+        }
+
+        do {
+            let result: CleanupResult?
+            switch preferences.llmCleanupBackend {
+            case .aiConfiguration:
+                result = try await runDictationCleanup(
+                    via: resolvedUnifiedAIRoute(),
+                    rawTranscript: rawTranscript,
+                    style: effectiveStyle,
+                    appContext: effectiveContext,
+                    dictionaryTerms: mergedDictionaryTerms
+                )
+            case .agent:
+                result = try await runDictationCleanup(
+                    via: .agent(agentID: preferences.llmCleanupAgentID),
+                    rawTranscript: rawTranscript,
+                    style: effectiveStyle,
+                    appContext: effectiveContext,
+                    dictionaryTerms: mergedDictionaryTerms
+                )
+            case .localMLX:
+                let cleaned = try await MLXLocalCleanupService.shared.cleanup(
+                    rawTranscript: rawTranscript,
+                    style: effectiveStyle,
+                    dictionaryTerms: mergedDictionaryTerms,
+                    appContext: effectiveContext,
+                    providerID: preferences.llmCleanupLocalModelID
+                )
+                result = CleanupResult(text: cleaned, cleanupApplied: true, llmApplied: true, llmFallbackReason: nil)
+            case .textLLM:
+                result = try await runDictationCleanup(
+                    via: .textLLM(provider: preferences.llmCleanupProvider ?? preferences.textLLMDefaultProvider),
+                    rawTranscript: rawTranscript,
+                    style: effectiveStyle,
+                    appContext: effectiveContext,
+                    dictionaryTerms: mergedDictionaryTerms
+                )
+            }
+            guard let result, result.llmApplied, !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            let finalUpgraded = applyPostLLMCodeSpeakIfNeeded(result.text, codeSnapshot: codeSnapshot)
+            return CleanupResult(
+                text: finalUpgraded,
+                cleanupApplied: true,
+                llmApplied: true,
+                llmFallbackReason: result.llmFallbackReason
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private func applyPostLLMCodeSpeakIfNeeded(_ text: String, codeSnapshot: RepoCodeSnapshot?) -> String {
+        guard preferences.nextGenVoice.codeSpeakEnabled, let codeSnapshot else {
+            return text
+        }
+        return CodeSpeakFormatter.format(
+            text,
+            snapshot: codeSnapshot,
+            wrapInBackticks: preferences.nextGenVoice.codeSpeakWrapBackticks
+        )
+    }
+
     func performCleanup(
         rawTranscript: String,
         style: StyleProfile,
         appContext: String = "",
-        ephemeralVocabulary: [String] = []
+        ephemeralVocabulary: [String] = [],
+        prosodyAnalysis: ProsodyAnalysis? = nil,
+        codeSnapshot: RepoCodeSnapshot? = nil
     ) async throws -> CleanupResult {
+        let codeVocabulary = codeSnapshot?.vocabularyTerms ?? []
+        let combinedEphemeral = LocalDictationCleanupService.mergeVocabularyTerms(ephemeralVocabulary, codeVocabulary)
         let mergedDictionaryTerms = LocalDictationCleanupService.mergeVocabularyTerms(
             preferences.dictionaryTerms,
-            ephemeralVocabulary
+            combinedEphemeral
         )
 
         // Fast on-device, zero-LLM pass: spoken self-correction resolver + configurable local punctuation
-        // (CoreML ANE or fast rules) + configurable local grammar (Harper Rust and/or macOS NSSpellChecker).
-        let localOutcome = await LocalDictationCleanupService.clean(
+        // (CoreML ANE or fast rules) + configurable local grammar (Harper Rust and/or macOS NSSpellChecker)
+        // + Live Repo Code Speak (#4) + Prosody-Aware Punctuation (#3).
+        let localOutcome = await performLocalFastCleanup(
             rawTranscript: rawTranscript,
             style: style,
-            dictionaryTerms: preferences.dictionaryTerms,
-            dictionaryEntries: preferences.dictionaryEntries,
             ephemeralVocabulary: ephemeralVocabulary,
-            polishConfig: preferences.localStreamPolish,
-            engineClient: engineClient
+            prosodyAnalysis: prosodyAnalysis,
+            codeSnapshot: codeSnapshot
         )
 
-        // Tier 1 — Raw Dictation: Pure Zero-LLM (always returns local self-correction + macOS grammar).
-        if style == .raw {
+        // Tier 1 — Pure / Zero-LLM custom style: always returns instant local self-correction + grammar.
+        let customStyle = activeCustomStyle
+        if customStyle?.aiMode == .zeroLLM || (customStyle == nil && style == .raw) {
             return CleanupResult(
                 text: localOutcome.text,
                 cleanupApplied: localOutcome.cleanupApplied,
@@ -600,11 +1283,19 @@ final class AppModel {
             )
         }
 
-        // Tier 2 — Neutral (Standard): Smart Hybrid.
-        // Handles clean speech and deterministic self-corrections locally in <15 ms with zero LLM calls,
-        // escalating to the configured LLM ONLY when an ambiguous spoken repair cue needs semantic rewriting.
+        // Tier 2 — Neutral (Standard) or Smart Hybrid custom style:
+        // Handles clean speech locally in <15 ms with zero LLM calls, escalating ONLY on ambiguous repairs.
         let shouldInvokeLLM: Bool
-        if style == .neutral {
+        if let customStyle {
+            switch customStyle.aiMode {
+            case .zeroLLM:
+                shouldInvokeLLM = false
+            case .smartHybrid:
+                shouldInvokeLLM = preferences.llmCleanupEnabled && localOutcome.needsLLMEscalation
+            case .alwaysAI:
+                shouldInvokeLLM = preferences.llmCleanupEnabled
+            }
+        } else if style == .neutral {
             shouldInvokeLLM = preferences.llmCleanupEnabled && localOutcome.needsLLMEscalation
         } else {
             // Tier 3 — Professional / Concise / Expanded: LLM-first style rewriting.
@@ -620,11 +1311,14 @@ final class AppModel {
             )
         }
 
+        let effectiveStyle = customStyle?.baseStyle ?? style
+        let effectiveContext = enrichedAppContext(appContext, customStyle: customStyle)
+
         if preferences.serviceMode.enabled {
             let instructions = MLXLocalCleanupService.systemPrompt(
-                style: style,
+                style: effectiveStyle,
                 dictionaryTerms: mergedDictionaryTerms,
-                appContext: appContext
+                appContext: effectiveContext
             )
             if let response = await runServiceModeLLM(
                 systemPrompt: instructions,
@@ -655,8 +1349,8 @@ final class AppModel {
             if let result = try await runDictationCleanup(
                 via: resolvedUnifiedAIRoute(),
                 rawTranscript: rawTranscript,
-                style: style,
-                appContext: appContext,
+                style: effectiveStyle,
+                appContext: effectiveContext,
                 dictionaryTerms: mergedDictionaryTerms
             ) {
                 return result
@@ -666,8 +1360,8 @@ final class AppModel {
             if let result = try await runDictationCleanup(
                 via: .agent(agentID: preferences.llmCleanupAgentID),
                 rawTranscript: rawTranscript,
-                style: style,
-                appContext: appContext,
+                style: effectiveStyle,
+                appContext: effectiveContext,
                 dictionaryTerms: mergedDictionaryTerms
             ) {
                 return result
@@ -677,9 +1371,9 @@ final class AppModel {
             do {
                 let cleaned = try await MLXLocalCleanupService.shared.cleanup(
                     rawTranscript: rawTranscript,
-                    style: style,
+                    style: effectiveStyle,
                     dictionaryTerms: mergedDictionaryTerms,
-                    appContext: appContext,
+                    appContext: effectiveContext,
                     providerID: preferences.llmCleanupLocalModelID
                 )
                 return CleanupResult(
@@ -692,10 +1386,10 @@ final class AppModel {
                 if let fallback = try? await engineClient.cleanup(
                     CleanupRequest(
                         rawTranscript: rawTranscript,
-                        style: style,
+                        style: effectiveStyle,
                         dictionaryTerms: mergedDictionaryTerms,
                         dictionaryEntries: CleanupRequest.entries(from: preferences.dictionaryEntries),
-                        appContext: appContext,
+                        appContext: effectiveContext,
                         llm: preferences.resolvedLLMCleanupConfig()
                     )
                 ), fallback.llmApplied {
@@ -716,8 +1410,8 @@ final class AppModel {
                    let result = try await runDictationCleanup(
                        via: unified,
                        rawTranscript: rawTranscript,
-                       style: style,
-                       appContext: appContext,
+                       style: effectiveStyle,
+                       appContext: effectiveContext,
                        dictionaryTerms: mergedDictionaryTerms
                    ) {
                     return result
@@ -728,7 +1422,7 @@ final class AppModel {
         if let engineResult = try? await engineClient.cleanup(
             CleanupRequest(
                 rawTranscript: rawTranscript,
-                style: style,
+                style: effectiveStyle,
                 dictionaryTerms: mergedDictionaryTerms,
                 dictionaryEntries: CleanupRequest.entries(from: preferences.dictionaryEntries),
                 appContext: appContext,
@@ -752,7 +1446,7 @@ final class AppModel {
             let result = try await performCleanup(
                 rawTranscript: note.body,
                 style: .neutral,
-                appContext: "OmniSpeak Notes"
+                appContext: "OmniCadence Notes"
             )
             updateSelectedTranscriptionNote(body: result.text)
             statusText = "Note cleaned"
@@ -1174,12 +1868,14 @@ final class AppModel {
         defer { isConversationAISending = false }
 
         do {
-            let reply = try await runUnifiedAI(
+            let reply = try await OmniAIToolExecutor.runConversationWithTools(
                 messages: ConversationAIChatContext.messages(history: history, question: prompt),
                 attachments: [ConversationAIChatContext.transcriptAttachment(for: detail)],
                 webSearchEnabled: conversationAIWebSearchEnabled,
+                surface: .conversationChat,
                 routeOverride: route,
-                modelOverride: conversationAIModelOverride
+                modelOverride: conversationAIModelOverride,
+                model: self
             )
             conversationAIMessages.append(AskAIMessage(role: .assistant, text: reply))
             statusText = "Conversation AI replied"
@@ -1375,12 +2071,14 @@ final class AppModel {
                     AIChatMessage(role: $0.role, content: $0.text)
                 })
                 let outboundAttachments = askAIThreads[index].attachments.map(AIChatAttachment.init)
-                reply = try await runUnifiedAI(
+                reply = try await OmniAIToolExecutor.runConversationWithTools(
                     messages: outboundMessages,
                     attachments: outboundAttachments,
                     webSearchEnabled: askAIThreads[index].webSearchEnabled,
+                    surface: .askAIWorkspace,
                     routeOverride: route,
-                    modelOverride: askAIThreads[index].modelOverride
+                    modelOverride: askAIThreads[index].modelOverride,
+                    model: self
                 )
             }
             if let updatedIndex = askAIThreads.firstIndex(where: { $0.id == threadID }) {
@@ -1579,6 +2277,7 @@ final class AppModel {
     }
 
     func setStyle(_ style: StyleProfile) {
+        preferences.nextGenVoice.activeCustomStyleID = nil
         preferences.style = style
         persistPreferences()
         statusText = "Style: \(style.displayName)"
@@ -1737,6 +2436,10 @@ final class AppModel {
         translationCapabilities = nil
         statusText = "ASR: \(normalizedProvider.rawValue)"
         Task {
+            if normalizedProvider != .parakeetCoreMLANE {
+                await CoreMLParakeetTranscriber.shared.unload()
+            }
+            await refreshLoadedModelMemoryState()
             await refreshTranslationCapabilities()
         }
     }
@@ -1748,7 +2451,7 @@ final class AppModel {
     func setEngineBackendMode(_ mode: EngineBackendMode) {
         guard preferences.engineBackendMode != mode else { return }
         preferences.engineBackendMode = mode
-        if mode == .rustNative && preferences.asrProvider.isEngineBacked {
+        if mode == .rustNative && preferences.asrProvider.requiresPythonLegacyRuntime {
             preferences.asrProvider = .parakeetCoreMLANE
         }
         EngineSupervisor.shared.preferredBackendMode = mode
@@ -1757,6 +2460,129 @@ final class AppModel {
         statusText = "Engine runtime: \(mode.displayName)"
         Task {
             await restartEngine(forceExternal: true)
+        }
+    }
+
+    var isLfm3AudioInstalled: Bool {
+        modelStatus(for: .lfm3Omni2B)?.installed == true
+            || modelStatus(for: .lfm3Audio2B)?.installed == true
+    }
+
+    var isLfm3OmniInstalled: Bool {
+        modelStatus(for: .lfm3Omni2B)?.installed == true
+    }
+
+    var isLfm3AudioOnlyInstalled: Bool {
+        modelStatus(for: .lfm3Audio2B)?.installed == true
+    }
+
+    @MainActor
+    func refreshLoadedModelMemoryState() async {
+        let parakeetLoaded = await CoreMLParakeetTranscriber.shared.isLoadedInMemory
+        let mlxLoaded = await MLXLocalCleanupService.shared.isLoaded(providerID: preferences.llmCleanupLocalModelID)
+        let omniStatus = try? await engineClient.omniStatus()
+        isParakeetLoadedInRAM = parakeetLoaded
+        isMLXCleanupLoadedInRAM = mlxLoaded
+        isOmniModelLoadedInRAM = omniStatus?.loaded == true
+        isOmniVisionLoadedInRAM = omniStatus?.visionLoaded == true
+        omniLoadedProviderID = omniStatus?.providerID
+        if let omniStatus {
+            DataPathMonitor.shared.syncStatus(omniStatus, memoryCount: omniMemories.count)
+        }
+    }
+
+    @MainActor
+    func unloadParakeetFromRAM() async {
+        await CoreMLParakeetTranscriber.shared.unload()
+        await refreshLoadedModelMemoryState()
+        statusText = "Unloaded Parakeet CoreML from RAM"
+    }
+
+    @MainActor
+    func unloadMLXCleanupFromRAM() async {
+        await MLXLocalCleanupService.shared.unload()
+        await refreshLoadedModelMemoryState()
+        statusText = "Unloaded local MLX weights from RAM"
+    }
+
+    @MainActor
+    func refreshOmniMemories() async {
+        if let fetched = try? await engineClient.omniMemories() {
+            omniMemories = fetched
+        }
+    }
+
+    @MainActor
+    func saveOmniMemory(category: String = "fact", content: String, tags: [String] = [], importance: Int = 4) async {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            _ = try await engineClient.saveOmniMemory(
+                category: category,
+                content: trimmed,
+                tags: tags,
+                source: "user",
+                importance: importance
+            )
+            await refreshOmniMemories()
+            statusText = "Saved to Omni memory"
+        } catch {
+            statusText = "Failed to save memory: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    func deleteOmniMemory(id: String) async {
+        do {
+            _ = try await engineClient.deleteOmniMemory(id: id)
+            omniMemories.removeAll { $0.id == id }
+        } catch {
+            statusText = "Failed to delete memory: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    func clearOmniMemories() async {
+        do {
+            _ = try await engineClient.clearOmniMemories()
+            omniMemories = []
+            statusText = "Cleared saved memories"
+        } catch {
+            statusText = "Failed to clear memories: \(error.localizedDescription)"
+        }
+    }
+
+    func setOmniSmartRouterEnabled(_ enabled: Bool) {
+        preferences.nextGenVoice.omniSmartRouterEnabled = enabled
+        persistPreferences()
+        statusText = enabled ? "LFM3 Smart Complexity Router enabled" : "LFM3 Smart Complexity Router disabled"
+    }
+
+    func setOmniSpeakSimpleRepliesEnabled(_ enabled: Bool) {
+        preferences.nextGenVoice.omniSpeakSimpleRepliesEnabled = enabled
+        persistPreferences()
+        statusText = enabled ? "LFM3 spoken replies enabled (24 kHz)" : "LFM3 spoken replies disabled"
+    }
+
+    func setModularSystemGraph(_ graph: ModularSystemGraph) {
+        preferences.nextGenVoice.modularSystemGraph = graph
+        persistPreferences()
+    }
+
+    func resetModularSystemGraph() {
+        preferences.nextGenVoice.modularSystemGraph = .defaultCopilotGraph
+        persistPreferences()
+        statusText = "Reset Modular System Graph to Copilot preset"
+    }
+
+    @MainActor
+    func unloadLfm3AudioFromRAM() async {
+        do {
+            let unloaded = try await engineClient.omniUnload()
+            await refreshLoadedModelMemoryState()
+            statusText = unloaded ? "Unloaded LFM3 ONNX from RAM" : "LFM3 ONNX was already idle"
+        } catch {
+            statusText = "Failed to unload LFM3 ONNX: \(error.localizedDescription)"
         }
     }
 
@@ -1999,17 +2825,42 @@ final class AppModel {
     }
 
     var translationTargetLanguageOptions: [TranslationLanguageOption] {
-        if let options = translationCapabilities?.targetLanguages, !options.isEmpty {
-            return options
-        }
-
-        return [
+        let curatedDefaultLanguages: [TranslationLanguageOption] = [
             TranslationLanguageOption(code: "en", name: "English"),
             TranslationLanguageOption(code: "es", name: "Spanish", isDefault: true),
-            TranslationLanguageOption(code: "zh", name: "Chinese"),
             TranslationLanguageOption(code: "fr", name: "French"),
             TranslationLanguageOption(code: "de", name: "German"),
+            TranslationLanguageOption(code: "ja", name: "Japanese"),
+            TranslationLanguageOption(code: "zh", name: "Chinese"),
+            TranslationLanguageOption(code: "ko", name: "Korean"),
+            TranslationLanguageOption(code: "it", name: "Italian"),
+            TranslationLanguageOption(code: "pt", name: "Portuguese"),
+            TranslationLanguageOption(code: "nl", name: "Dutch"),
+            TranslationLanguageOption(code: "ru", name: "Russian"),
+            TranslationLanguageOption(code: "ar", name: "Arabic"),
+            TranslationLanguageOption(code: "hi", name: "Hindi"),
+            TranslationLanguageOption(code: "tr", name: "Turkish"),
+            TranslationLanguageOption(code: "pl", name: "Polish"),
+            TranslationLanguageOption(code: "sv", name: "Swedish"),
+            TranslationLanguageOption(code: "no", name: "Norwegian"),
+            TranslationLanguageOption(code: "da", name: "Danish"),
+            TranslationLanguageOption(code: "fi", name: "Finnish"),
+            TranslationLanguageOption(code: "cs", name: "Czech"),
+            TranslationLanguageOption(code: "el", name: "Greek"),
+            TranslationLanguageOption(code: "he", name: "Hebrew"),
+            TranslationLanguageOption(code: "vi", name: "Vietnamese"),
+            TranslationLanguageOption(code: "th", name: "Thai"),
+            TranslationLanguageOption(code: "id", name: "Indonesian"),
+            TranslationLanguageOption(code: "uk", name: "Ukrainian"),
+            TranslationLanguageOption(code: "ro", name: "Romanian"),
+            TranslationLanguageOption(code: "hu", name: "Hungarian"),
+            TranslationLanguageOption(code: "ca", name: "Catalan"),
+            TranslationLanguageOption(code: "ms", name: "Malay"),
         ]
+        if let options = translationCapabilities?.targetLanguages, options.count >= curatedDefaultLanguages.count {
+            return options
+        }
+        return curatedDefaultLanguages
     }
 
     func translationLanguageLabel(for code: String, in options: [TranslationLanguageOption]) -> String {
@@ -2659,12 +3510,49 @@ final class AppModel {
 
         discoveredAgents = found
 
+        // Prune retired Inferno CLI auto-bindings / routes so stale preferences never leave broken selections.
+        var prefsDirty = false
+        let prunedBindings = preferences.askKeywordBindings.filter {
+            $0.id != "auto-agent-inferno" && !($0.target.kind == .agent && $0.target.id == "inferno")
+        }
+        if prunedBindings != preferences.askKeywordBindings {
+            preferences.askKeywordBindings = prunedBindings
+            prefsDirty = true
+        }
+        if preferences.defaultAIRoute == .agent(agentID: "inferno") {
+            preferences.defaultAIRoute = .auto
+            prefsDirty = true
+        }
+        if preferences.llmCleanupAgentID == "inferno" {
+            preferences.llmCleanupAgentID = AgentRegistry.defaultAgentID
+            prefsDirty = true
+        }
+        if preferences.nextGenVoice.cleanupAIRouteOverride == .agent(agentID: "inferno") {
+            preferences.nextGenVoice.cleanupAIRouteOverride = nil
+            prefsDirty = true
+        }
+        if preferences.nextGenVoice.askAIRouteOverride == .agent(agentID: "inferno") {
+            preferences.nextGenVoice.askAIRouteOverride = nil
+            prefsDirty = true
+        }
+        if preferences.nextGenVoice.commandModeAIRouteOverride == .agent(agentID: "inferno") {
+            preferences.nextGenVoice.commandModeAIRouteOverride = nil
+            prefsDirty = true
+        }
+        if preferences.nextGenVoice.translationAIRouteOverride == .agent(agentID: "inferno") {
+            preferences.nextGenVoice.translationAIRouteOverride = nil
+            prefsDirty = true
+        }
+
         let merged = AgentRegistry.mergedAskKeywordBindings(
             existing: preferences.askKeywordBindings,
             discovered: found
         )
         if merged != preferences.askKeywordBindings {
             preferences.askKeywordBindings = merged
+            prefsDirty = true
+        }
+        if prefsDirty {
             _ = persistPreferences()
         }
         onCustomAgentsChanged?(preferences.customAgents)
@@ -2683,7 +3571,7 @@ final class AppModel {
         do {
             let result = try await engineClient.aiHandoff(
                 AIHandoffRequest(
-                    prompt: "Reply with exactly: OmniSpeak AI OK.",
+                    prompt: "Reply with exactly: OmniCadence AI OK.",
                     provider: provider.rawValue,
                     baseURL: configuration.resolvedBaseURL,
                     model: configuration.trimmedModel,
@@ -2907,6 +3795,11 @@ final class AppModel {
 
     func setDictionaryTermsText(_ text: String) {
         // Rebuild the manual entries from the text box, preserving learned entries.
+        let previousManualCanonicals = Set(
+            preferences.dictionaryEntries
+                .filter { $0.source == .manual }
+                .map { $0.canonical.lowercased() }
+        )
         let canonicals = text
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2917,12 +3810,18 @@ final class AppModel {
         preferences.dictionaryEntries = manual + learned
         persistPreferences()
         statusText = "Dictionary updated"
+        if let newestAdded = manual.last(where: { !previousManualCanonicals.contains($0.canonical.lowercased()) }) {
+            onDictionaryEntryAdded?(newestAdded)
+        }
     }
 
-    /// Learn a correction (or merge its alias into an existing entry). Returns the affected
-    /// entry so the undo toast can reference it by id.
+    /// Learn a correction (or merge its alias into an existing entry). Returns both the affected
+    /// entry and any pre-existing entry snapshot so Undo can cleanly revert merges or deletions.
     @discardableResult
-    func upsertLearnedCorrection(_ correction: LearnedCorrection) -> DictionaryEntry? {
+    func upsertLearnedCorrectionWithPrevious(_ correction: LearnedCorrection) -> (entry: DictionaryEntry, previous: DictionaryEntry?)? {
+        let existingByCanonical = preferences.dictionaryEntries.first {
+            $0.canonical.lowercased() == correction.to.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
         let (updated, id) = DictionaryStore.upsert(
             correction,
             into: preferences.dictionaryEntries,
@@ -2930,8 +3829,31 @@ final class AppModel {
             makeID: { UUID().uuidString }
         )
         preferences.dictionaryEntries = updated
-        guard persistPreferences() else { return nil }
-        return preferences.dictionaryEntries.first { $0.id == id }
+        guard persistPreferences(),
+              let entry = preferences.dictionaryEntries.first(where: { $0.id == id })
+        else { return nil }
+        return (entry, existingByCanonical)
+    }
+
+    /// Learn a correction (or merge its alias into an existing entry). Returns the affected
+    /// entry so the undo toast can reference it by id.
+    @discardableResult
+    func upsertLearnedCorrection(_ correction: LearnedCorrection) -> DictionaryEntry? {
+        upsertLearnedCorrectionWithPrevious(correction)?.entry
+    }
+
+    func undoDictionaryEntry(id: String, restoring previous: DictionaryEntry?) {
+        if let previous {
+            if let index = preferences.dictionaryEntries.firstIndex(where: { $0.id == id }) {
+                preferences.dictionaryEntries[index] = previous
+            } else {
+                preferences.dictionaryEntries.append(previous)
+            }
+        } else {
+            preferences.dictionaryEntries.removeAll { $0.id == id }
+        }
+        guard persistPreferences() else { return }
+        statusText = "Undid dictionary addition"
     }
 
     func removeDictionaryEntry(id: String) {
@@ -2996,8 +3918,8 @@ final class AppModel {
 
         let currentAppPath = Bundle.main.bundleURL.path
         // Dev builds install to ~/Applications; the DMG installs to /Applications.
-        let expectedAppPath = "\(NSHomeDirectory())/Applications/OmniSpeak.app"
-        let acceptedAppPaths: Set<String> = [expectedAppPath, "/Applications/OmniSpeak.app"]
+        let expectedAppPath = "\(NSHomeDirectory())/Applications/OmniCadence.app"
+        let acceptedAppPaths: Set<String> = [expectedAppPath, "/Applications/OmniCadence.app"]
         let appPathState: StartupCheckState = acceptedAppPaths.contains(currentAppPath) ? .passed : .failed
 
         let registrationCount = await launchServicesCount
@@ -3007,11 +3929,11 @@ final class AppModel {
         let signingState: StartupCheckState = signingIdentityCount == 1 ? .passed : .warning
         let signingDetail: String
         if signingIdentityCount == 1 {
-            signingDetail = "One OmniSpeak signing identity is visible."
+            signingDetail = "One OmniCadence signing identity is visible."
         } else if signingIdentityCount == 0 {
-            signingDetail = "No OmniSpeak signing identity is visible to the user keychain search list."
+            signingDetail = "No OmniCadence signing identity is visible to the user keychain search list."
         } else {
-            signingDetail = "\(signingIdentityCount) OmniSpeak signing identities are visible. The launcher will probe signing and fall back if Apple blocks one."
+            signingDetail = "\(signingIdentityCount) OmniCadence signing identities are visible. The launcher will probe signing and fall back if Apple blocks one."
         }
 
         let selectedModel = modelStatus(for: preferences.asrProvider)
@@ -3083,7 +4005,7 @@ final class AppModel {
             StartupCheckItem(
                 id: "app-path",
                 title: "Stable app path",
-                detail: appPathState == .passed ? currentAppPath : "Running from \(currentAppPath); expected \(expectedAppPath) or /Applications/OmniSpeak.app.",
+                detail: appPathState == .passed ? currentAppPath : "Running from \(currentAppPath); expected \(expectedAppPath) or /Applications/OmniCadence.app.",
                 state: appPathState,
                 action: .refresh
             ),
@@ -3091,8 +4013,8 @@ final class AppModel {
                 id: "launch-services",
                 title: "Apple app registry",
                 detail: registrationCount == 1
-                    ? "One OmniSpeak registration is active."
-                    : "\(registrationCount) OmniSpeak registrations are active. Relaunch through the OmniSpeak launcher to repair this.",
+                    ? "One OmniCadence registration is active."
+                    : "\(registrationCount) OmniCadence registrations are active. Relaunch through the OmniCadence launcher to repair this.",
                 state: registrationState,
                 action: .refresh
             ),
@@ -3108,7 +4030,7 @@ final class AppModel {
                 title: "Accessibility",
                 detail: accessibilityTrusted
                     ? "Allowed for cursor detection and text insertion."
-                    : "Required for cursor detection and final text insertion. If it still shows required after allowing it, reset the OmniSpeak Accessibility record.",
+                    : "Required for cursor detection and final text insertion. If it still shows required after allowing it, reset the OmniCadence Accessibility record.",
                 state: accessibilityTrusted ? .passed : .failed,
                 action: accessibilityTrusted ? nil : .accessibility
             ),
@@ -3189,6 +4111,7 @@ final class AppModel {
             modelStatuses = try await engineClient.models()
             await refreshTranslationCapabilities()
             transcripts = (try? await engineClient.transcripts(limit: 100)) ?? transcripts
+            omniMemories = (try? await engineClient.omniMemories()) ?? omniMemories
             engineRuntimeStatus = try? await engineClient.engineStatus()
             engineVoiceProfiles = (try? await engineClient.voiceSettingsProfiles()) ?? engineVoiceProfiles
             engineEvents = (try? await engineClient.events(limit: 10)) ?? engineEvents
@@ -3232,7 +4155,17 @@ final class AppModel {
 
     func refreshTranscripts(updateStatus: Bool = true) async {
         do {
-            transcripts = try await engineClient.transcripts(limit: 100)
+            let fetched = try await engineClient.transcripts(limit: 100)
+            // Preserve any locally-recorded optimistic transcripts that haven't synced to the engine yet,
+            // and guarantee newest -> oldest top-down ordering.
+            var mergedByID: [String: EngineTranscriptRecord] = [:]
+            for record in fetched {
+                mergedByID[record.id] = record
+            }
+            for local in transcripts where local.id.hasPrefix("local-") && mergedByID[local.id] == nil {
+                mergedByID[local.id] = local
+            }
+            transcripts = Array(EngineTranscriptRecord.sortedNewestFirst(Array(mergedByID.values)).prefix(200))
             if updateStatus {
                 statusText = "Conversation history refreshed"
             }
@@ -3241,6 +4174,78 @@ final class AppModel {
                 statusText = "Conversation history unavailable"
             }
         }
+    }
+
+    /// Immediately prepends a completed dictation to Transcript History (index 0 = newest at top)
+    /// and persists it to the local engine database (`POST /api/transcripts`) so CoreML, Deepgram,
+    /// Apple Speech, and local zero-LLM dictations are always captured in History & Transcript Cache.
+    func recordDictationTranscript(
+        rawText: String,
+        cleanedText: String,
+        source: String = "dictation",
+        provider: String? = nil,
+        style: String? = nil,
+        durationMs: Int? = nil
+    ) async {
+        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCleaned = cleanedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRaw.isEmpty || !trimmedCleaned.isEmpty else { return }
+
+        let effectiveRaw = trimmedRaw.isEmpty ? trimmedCleaned : trimmedRaw
+        let effectiveCleaned = trimmedCleaned.isEmpty ? effectiveRaw : trimmedCleaned
+        let effectiveProvider = provider ?? (isServiceModeReady ? "deepgram" : preferences.asrProvider.rawValue)
+        let effectiveStyle = style ?? preferences.style.rawValue
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let localID = "local-\(UUID().uuidString)"
+        let optimistic = EngineTranscriptRecord(
+            id: localID,
+            createdAt: formatter.string(from: Date()),
+            source: source,
+            rawText: effectiveRaw,
+            cleanedText: effectiveCleaned,
+            provider: effectiveProvider,
+            style: effectiveStyle,
+            durationMs: durationMs
+        )
+
+        transcripts.insert(optimistic, at: 0)
+        if transcripts.count > 200 {
+            transcripts = Array(transcripts.prefix(200))
+        }
+
+        let request = EngineTranscriptCreateRequest(
+            source: source,
+            rawText: effectiveRaw,
+            cleanedText: effectiveCleaned,
+            provider: effectiveProvider,
+            style: effectiveStyle,
+            durationMs: durationMs
+        )
+        if let saved = try? await engineClient.recordTranscript(request) {
+            transcripts.removeAll { $0.id == localID || $0.id == saved.id }
+            transcripts.insert(saved, at: 0)
+            transcripts = Array(EngineTranscriptRecord.sortedNewestFirst(transcripts).prefix(200))
+        }
+    }
+
+    /// Updates the most recent matching transcript in-place after a #1 Silent AI Upgrade.
+    func updateLatestTranscriptText(from previousText: String, to upgradedText: String) {
+        guard let idx = transcripts.firstIndex(where: { $0.displayText == previousText }) else { return }
+        let existing = transcripts[idx]
+        transcripts[idx] = EngineTranscriptRecord(
+            id: existing.id,
+            createdAt: existing.createdAt,
+            source: existing.source,
+            rawText: existing.rawText,
+            cleanedText: upgradedText,
+            provider: existing.provider,
+            style: existing.style,
+            audioBytes: existing.audioBytes,
+            sampleRate: existing.sampleRate,
+            durationMs: existing.durationMs
+        )
     }
 
     func loadConversations() async {
@@ -3266,6 +4271,25 @@ final class AppModel {
     }
 
     func updateConversation(sessionID: String, request: ConversationDetailUpdateRequest) async {
+        // #5 Opt-in local speaker voiceprint enrollment when the user renames a speaker
+        if preferences.nextGenVoice.speakerVoiceprintsEnabled,
+           let cachedForSession = sessionSpeakerEmbeddings[sessionID]
+        {
+            var enrolledAny = false
+            for (speakerID, displayName) in request.speakerNames {
+                let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedName.isEmpty,
+                      !Self.isGenericSpeakerLabel(trimmedName),
+                      let embedding = cachedForSession[speakerID]
+                else { continue }
+                speakerVoiceprintStore.enroll(displayName: trimmedName, embedding: embedding)
+                enrolledAny = true
+            }
+            if enrolledAny {
+                enrolledSpeakerVoiceprints = speakerVoiceprintStore.allVoiceprints()
+            }
+        }
+
         do {
             let detail = try await engineClient.updateConversation(sessionID: sessionID, request: request)
             selectedConversationDetail = detail
@@ -3505,8 +4529,39 @@ final class AppModel {
             return
         }
 
+        // #5 Opt-in local-only speaker voiceprint matching & in-memory caching for speaker enrollment
+        var effectiveRequest = request
+        if preferences.nextGenVoice.speakerVoiceprintsEnabled,
+           let embedding = Self.extractVoiceprintEmbedding(
+               fromFloat32Base64: request.audioPcmFloat32Base64,
+               sampleRate: request.audioSampleRate
+           )
+        {
+            let speakerKey = request.speakerId ?? request.speakerDisplayName ?? "unknown"
+            cacheSessionSpeakerEmbedding(embedding, sessionID: sessionID, speakerID: speakerKey)
+
+            let currentLabel = request.speakerDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if (currentLabel.isEmpty || Self.isGenericSpeakerLabel(currentLabel)),
+               let match = speakerVoiceprintStore.match(embedding: embedding)
+            {
+                let audioData = request.audioPcmFloat32Base64.flatMap { Data(base64Encoded: $0) }
+                effectiveRequest = ConversationSegmentCreateRequest(
+                    speakerID: request.speakerId,
+                    speakerDisplayName: match.displayName,
+                    audioStartMs: request.audioStartMs,
+                    startMs: request.startMs,
+                    endMs: request.endMs,
+                    text: request.text,
+                    state: request.state,
+                    confidence: request.confidence,
+                    audioPCMFloat32: audioData,
+                    audioSampleRate: request.audioSampleRate
+                )
+            }
+        }
+
         do {
-            let segment = try await engineClient.addConversationSegment(sessionID: sessionID, request: request)
+            let segment = try await engineClient.addConversationSegment(sessionID: sessionID, request: effectiveRequest)
             guard isConversationRecording, self.activeConversation?.id == sessionID else { return }
             removeLiveConversationSegment(sessionID: sessionID)
             // Two lanes finalize independently, so arrival order isn't
@@ -3700,6 +4755,58 @@ final class AppModel {
     /// captured — the speakers bleeding into the microphone during two-track
     /// capture without headphones. Only applies while the system lane is
     /// actually running, so a mic-only session never suppresses anything.
+    private static func isGenericSpeakerLabel(_ label: String) -> Bool {
+        let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return true }
+        if lower == "me" || lower == "you" || lower == "them" || lower == "other" || lower == "unknown" || lower == "speaker" {
+            return true
+        }
+        if lower.hasPrefix("speaker ") || lower.hasPrefix("speaker_") || lower.hasPrefix("spk_") {
+            return true
+        }
+        return false
+    }
+
+    private static func extractVoiceprintEmbedding(fromFloat32Base64 base64: String?, sampleRate: Int?) -> [Float]? {
+        guard let base64, !base64.isEmpty, let data = Data(base64Encoded: base64), data.count >= 4 else {
+            return nil
+        }
+        let sampleCount = data.count / MemoryLayout<Float>.size
+        var samples = [Float](repeating: 0, count: sampleCount)
+        _ = samples.withUnsafeMutableBytes { dst in
+            data.copyBytes(to: dst, count: sampleCount * MemoryLayout<Float>.size)
+        }
+        let rate = Double(sampleRate ?? 16_000)
+        return SpeakerVoiceprintExtractor.extractEmbedding(from16kHzPCM: samples, sampleRate: rate)
+    }
+
+    private func cacheSessionSpeakerEmbedding(_ embedding: [Float], sessionID: String, speakerID: String) {
+        var sessionMap = sessionSpeakerEmbeddings[sessionID] ?? [:]
+        if let existing = sessionMap[speakerID], existing.count == embedding.count {
+            var blended = [Float](repeating: 0, count: embedding.count)
+            var normSq: Float = 0
+            for i in 0..<embedding.count {
+                let value = existing[i] * 0.7 + embedding[i] * 0.3
+                blended[i] = value
+                normSq += value * value
+            }
+            let norm = sqrt(normSq)
+            if norm > 1e-6 {
+                for i in 0..<blended.count { blended[i] /= norm }
+                sessionMap[speakerID] = blended
+            }
+        } else {
+            sessionMap[speakerID] = embedding
+        }
+        sessionSpeakerEmbeddings[sessionID] = sessionMap
+        sessionSpeakerEmbeddingOrder.removeAll { $0 == sessionID }
+        sessionSpeakerEmbeddingOrder.append(sessionID)
+        while sessionSpeakerEmbeddingOrder.count > 16 {
+            let evicted = sessionSpeakerEmbeddingOrder.removeFirst()
+            sessionSpeakerEmbeddings.removeValue(forKey: evicted)
+        }
+    }
+
     private func isEchoOfSystemAudio(_ request: ConversationSegmentCreateRequest) -> Bool {
         guard systemConversationRecorder != nil,
               request.speakerID == TwoTrackSpeaker.me.speakerID else { return false }
@@ -3804,7 +4911,7 @@ final class AppModel {
         let twoTrack = captureMode == .microphoneAndSystemAudio
         // Conversation lanes stream through the engine; apple-speech is native-only,
         // so fall back to the default engine model for conversations.
-        let conversationProvider = preferences.asrProvider.isEngineBacked
+        let conversationProvider = preferences.asrProvider.requiresPythonLegacyRuntime
             ? preferences.asrProvider
             : .parakeetTDTMLX
 
@@ -4524,7 +5631,7 @@ final class AppModel {
             let result = try await performCleanup(
                 rawTranscript: "I am going to the store. No wait, I am going to the house.",
                 style: preferences.style,
-                appContext: "OmniSpeak Test"
+                appContext: "OmniCadence Test"
             )
             lastTestResult = result.text
             if result.llmApplied {
@@ -4541,62 +5648,62 @@ final class AppModel {
     }
 
     func runTranslationTest() async {
-        lastTestResult = "Translating..."
-        if preferences.translationProvider != .fake,
-           let status = modelStatus(forProviderID: selectedTranslationModelProviderID()),
-           !status.installed,
-           preferences.customTranslationModelPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let message = "Download \(translationModelLabel(for: selectedTranslationModelProviderID())) before testing translation, or choose a local model folder."
-            lastTestResult = message
-            statusText = message
+        translationTestResult = "Translating sample phrase…"
+        lastTestResult = "Translating…"
+        let readiness = translationReadinessStatus
+        if !readiness.isReady {
+            translationTestResult = "No translation engine ready. Download Qwen3 MLX in Models or select an AI Agent / API provider in AI."
+            lastTestResult = translationTestResult
+            statusText = "Translation engine not ready"
             return
         }
 
-        do {
-            let result = try await engineClient.translate(
-                TranslationRequest(
-                    text: "Hello, thank you for coming.",
-                    provider: preferences.translationProvider,
-                    sourceLanguage: preferences.translationSourceLanguage,
-                    targetLanguage: preferences.translationTargetLanguage,
-                    modelPath: effectiveTranslationModelPath()
-                )
-            )
-            lastTestResult = result.text
+        let targetCode = preferences.translationTargetLanguage
+        let targetName = InlineTranslationParser.languageInfo(forCode: targetCode)?.name ?? targetCode.uppercased()
+        if let translated = await translateTextZeroConfig(
+            "Hello, thank you for coming.",
+            targetLanguageCode: targetCode,
+            targetLanguageName: targetName
+        ) {
+            translationTestResult = "[\(readiness.engineLabel) → \(targetName)] \(translated)"
+            lastTestResult = translated
             statusText = "Translation test passed"
-        } catch {
-            lastTestResult = error.localizedDescription
+        } else {
+            translationTestResult = "Translation failed with \(readiness.engineLabel). Download Qwen3 MLX in Models or check Settings → AI."
+            lastTestResult = translationTestResult
             statusText = "Translation test failed"
         }
     }
 
     func runTranslationLanguageValidation() async {
-        lastTestResult = "Validating translation languages..."
-        if preferences.translationProvider != .fake,
-           let status = modelStatus(forProviderID: selectedTranslationModelProviderID()),
-           !status.installed,
-           preferences.customTranslationModelPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let message = "Download \(translationModelLabel(for: selectedTranslationModelProviderID())) before validating languages, or choose a local model folder."
-            lastTestResult = message
-            statusText = message
+        translationTestResult = "Validating Quick Bar languages…"
+        lastTestResult = "Validating translation languages…"
+        let readiness = translationReadinessStatus
+        if !readiness.isReady {
+            translationTestResult = "No translation engine ready. Download Qwen3 MLX in Models first."
+            lastTestResult = translationTestResult
+            statusText = "Translation engine not ready"
             return
         }
 
-        do {
-            let report = try await engineClient.validateTranslations(
-                TranslationValidationRequest(
-                    text: "Hello, thank you for coming.",
-                    provider: preferences.translationProvider,
-                    sourceLanguage: preferences.translationSourceLanguage == "auto" ? "en" : preferences.translationSourceLanguage,
-                    modelPath: effectiveTranslationModelPath()
-                )
-            )
-            lastTestResult = translationValidationSummary(report)
-            statusText = report.failed == 0 ? "Language validation passed" : "Language validation found issues"
-        } catch {
-            lastTestResult = error.localizedDescription
-            statusText = "Language validation failed"
+        let codes = preferences.translationQuickTargetLanguages
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let targets = codes.isEmpty ? [preferences.translationTargetLanguage] : codes
+        var passedCount = 0
+        var summaries: [String] = []
+        for code in targets.prefix(4) {
+            let name = InlineTranslationParser.languageInfo(forCode: code)?.name ?? code.uppercased()
+            if let result = await translateTextZeroConfig("Hello, thank you for coming.", targetLanguageCode: code, targetLanguageName: name) {
+                passedCount += 1
+                summaries.append("\(code.uppercased()): \(result)")
+            } else {
+                summaries.append("\(code.uppercased()): failed")
+            }
         }
+        translationTestResult = "Validated \(passedCount)/\(targets.prefix(4).count) via \(readiness.engineLabel) — " + summaries.joined(separator: " · ")
+        lastTestResult = translationTestResult
+        statusText = passedCount == targets.prefix(4).count ? "Language validation passed" : "Language validation found issues"
     }
 
     func providerInfo(for provider: ASRProviderKind) -> EngineProviderInfo? {
@@ -4779,10 +5886,19 @@ final class AppModel {
 
     @discardableResult
     func persistPreferences() -> Bool {
-        // Keep LLM secrets in the Keychain, never in the plaintext preferences plist. If the
-        // Keychain write fully succeeds we persist a stripped copy; if it fails we fall back
-        // to saving with secrets inline so a configured key is never lost.
-        let keychainOK = syncLLMSecretsToKeychain(preferences)
+        // Keep LLM secrets in the Keychain, never in the plaintext preferences plist.
+        // Only perform Keychain IPC writes when the secret fingerprint actually changed
+        // (avoids 20+ synchronous SecItem calls on every unrelated toggle click).
+        let fingerprint = secretFingerprint(for: preferences)
+        let keychainOK: Bool
+        if lastSyncedSecretFingerprint == fingerprint {
+            keychainOK = true
+        } else {
+            keychainOK = syncLLMSecretsToKeychain(preferences)
+            if keychainOK {
+                lastSyncedSecretFingerprint = fingerprint
+            }
+        }
         let toSave = keychainOK ? strippingLLMSecrets(preferences) : preferences
         do {
             try preferencesStore.save(toSave)
@@ -4791,6 +5907,15 @@ final class AppModel {
             statusText = "Preferences save failed"
             return false
         }
+    }
+
+    private func secretFingerprint(for prefs: OmniVoicePreferences) -> String {
+        var parts: [String] = [prefs.openAICompatibleAPIKey]
+        parts.reserveCapacity(prefs.textLLMProviders.count * 3 + 1)
+        for provider in prefs.textLLMProviders {
+            parts.append("\(provider.provider.rawValue)|\(provider.apiKey)|\(provider.oauthAccessToken)|\(provider.oauthRefreshToken)")
+        }
+        return parts.joined(separator: "\u{001F}")
     }
 
     // MARK: - Entitlement gate
@@ -4853,6 +5978,8 @@ final class AppModel {
         }
         if migrated {
             _ = persistPreferences()
+        } else {
+            lastSyncedSecretFingerprint = secretFingerprint(for: preferences)
         }
     }
 
@@ -5049,7 +6176,7 @@ final class AppModel {
     private static func omniVoiceLaunchServicesRegistrationCount() async -> Int {
         // Native LaunchServices lookup avoids spawning `lsregister -dump` (which dumps tens of MB
         // and can stall/spike CPU).
-        NSWorkspace.shared.urlsForApplications(withBundleIdentifier: "com.omnispeak.OmniVoiceApp").count
+        NSWorkspace.shared.urlsForApplications(withBundleIdentifier: "com.omnicadence.app").count
     }
 
     private static func omniVoiceSigningIdentityCount() async -> Int {
@@ -5059,7 +6186,7 @@ final class AppModel {
 
         return output
             .split(separator: "\n")
-            .filter { $0.contains("\"OmniSpeak Local Development\"") }
+            .filter { $0.contains("\"OmniCadence Local Development\"") }
             .count
     }
 
@@ -5083,5 +6210,137 @@ final class AppModel {
             process.waitUntilExit()
             return String(data: data, encoding: .utf8)
         }.value
+    }
+}
+
+/// Unified "Mouth" coordinator: prefers 24 kHz on-device LFM3 neural speech when installed,
+/// and falls back seamlessly to macOS `AVSpeechSynthesizer` when LFM3 isn't installed or offline.
+@MainActor
+final class OmniVoiceSpeaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
+    static let shared = OmniVoiceSpeaker()
+
+    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var audioPlayer: AVAudioPlayer?
+    private var generation: UInt64 = 0
+    private var onFinish: (@MainActor () -> Void)?
+
+    private override init() {
+        super.init()
+        speechSynthesizer.delegate = self
+    }
+
+    func stopSpeaking() {
+        generation &+= 1
+        onFinish = nil
+        audioPlayer?.stop()
+        audioPlayer = nil
+        if speechSynthesizer.isSpeaking {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+        DataPathMonitor.shared.recordMouthStopped()
+    }
+
+    func playWavData(_ wavData: Data, onFinish: (@MainActor () -> Void)? = nil) {
+        stopSpeaking()
+        let myGen = generation
+        self.onFinish = onFinish
+        do {
+            let player = try AVAudioPlayer(data: wavData)
+            player.delegate = self
+            player.prepareToPlay()
+            if generation == myGen {
+                audioPlayer = player
+                DataPathMonitor.shared.recordMouthStarted(engineLabel: "LFM3 24 kHz ONNX", text: "Spoken reply")
+                player.play()
+            }
+        } catch {
+            finishCurrent(expectedGen: myGen)
+        }
+    }
+
+    func speak(
+        _ text: String,
+        engineClient: EngineClient?,
+        preferLfm3: Bool,
+        language: String = "en-US",
+        voice: String = "female",
+        onFinish: (@MainActor () -> Void)? = nil
+    ) {
+        let cleaned = sanitizeForSpeech(text)
+        guard !cleaned.isEmpty else {
+            onFinish?()
+            return
+        }
+        stopSpeaking()
+        let myGen = generation
+        self.onFinish = onFinish
+
+        if preferLfm3, let engineClient {
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == myGen else { return }
+                if let wavData = try? await engineClient.omniTTS(
+                    text: String(cleaned.prefix(420)),
+                    language: language,
+                    voice: voice
+                ),
+                !wavData.isEmpty,
+                self.generation == myGen {
+                    do {
+                        let player = try AVAudioPlayer(data: wavData)
+                        player.delegate = self
+                        player.prepareToPlay()
+                        self.audioPlayer = player
+                        DataPathMonitor.shared.recordMouthStarted(engineLabel: "LFM3 24 kHz ONNX", text: cleaned)
+                        player.play()
+                        return
+                    } catch {
+                        self.audioPlayer = nil
+                    }
+                }
+                guard self.generation == myGen else { return }
+                DataPathMonitor.shared.recordMouthStarted(engineLabel: "System Voice", text: cleaned)
+                self.speakWithSystemVoice(cleaned)
+            }
+            return
+        }
+
+        DataPathMonitor.shared.recordMouthStarted(engineLabel: "System Voice", text: cleaned)
+        speakWithSystemVoice(cleaned)
+    }
+
+    private func speakWithSystemVoice(_ text: String) {
+        let utterance = AVSpeechUtterance(string: String(text.prefix(420)))
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
+        speechSynthesizer.speak(utterance)
+    }
+
+    private func sanitizeForSpeech(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\*\*([^*]+)\*\*"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"\n{2,}"#, with: ". ", options: .regularExpression)
+    }
+
+    private func finishCurrent(expectedGen: UInt64) {
+        guard generation == expectedGen else { return }
+        let callback = onFinish
+        onFinish = nil
+        audioPlayer = nil
+        DataPathMonitor.shared.recordMouthStopped()
+        callback?()
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.finishCurrent(expectedGen: self.generation)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.finishCurrent(expectedGen: self.generation)
+        }
     }
 }
