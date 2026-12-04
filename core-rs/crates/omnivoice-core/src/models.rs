@@ -276,14 +276,6 @@ impl ModelManager {
             .collect()
     }
 
-    pub fn get_status(&self, provider_id: &str) -> Option<ModelStatus> {
-        let canonical = canonical_provider_id(provider_id);
-        MODEL_SPECS
-            .iter()
-            .find(|spec| spec.provider_id == canonical)
-            .map(|spec| self.status_for_spec(spec))
-    }
-
     pub fn find_gguf_file(&self, provider_id: &str) -> Option<PathBuf> {
         let spec = find_spec(provider_id)?;
         let dir = self.model_root.join(spec.folder_name);
@@ -349,13 +341,6 @@ impl ModelManager {
         self.missing_lfm3_files(provider_id).is_empty()
     }
 
-    pub fn missing_lfm3_audio_files(&self) -> Vec<String> {
-        if self.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID) {
-            return Vec::new();
-        }
-        self.missing_lfm3_files(LFM3_AUDIO_PROVIDER_ID)
-    }
-
     pub fn is_lfm3_audio_installed(&self) -> bool {
         self.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID) || self.is_lfm3_installed(LFM3_AUDIO_PROVIDER_ID)
     }
@@ -409,10 +394,6 @@ impl ModelManager {
             local_path: target_dir.to_string_lossy().into_owned(),
             revision: None,
         })
-    }
-
-    pub fn start_download(&self, provider_id: &str) -> Result<ModelDownloadStatus, String> {
-        self.queue_download(provider_id).map_err(|e| e.to_string())
     }
 
     pub async fn run_download(

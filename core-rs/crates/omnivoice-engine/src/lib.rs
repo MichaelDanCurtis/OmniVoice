@@ -94,6 +94,10 @@ impl AppState {
             }
             _ => None,
         };
+        let resolved_auth_token = auth_token
+            .or_else(|| std::env::var("OMNIVOICE_ENGINE_TOKEN").ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         Self {
             store,
             models,
@@ -101,21 +105,13 @@ impl AppState {
             lfm3_audio: Arc::new(Lfm3AudioRuntime::new()),
             http_client: reqwest::Client::new(),
             started_at: Instant::now(),
-            auth_token: auth_token
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty()),
+            auth_token: resolved_auth_token,
             voice_bridge: RwLock::new(env_bridge),
         }
     }
 
-    fn effective_token(&self) -> Option<String> {
-        if let Some(token) = &self.auth_token {
-            return Some(token.clone());
-        }
-        std::env::var("OMNIVOICE_ENGINE_TOKEN")
-            .ok()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
+    fn effective_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
     }
 }
 
@@ -242,9 +238,10 @@ async fn security_middleware(
             .into_response();
     }
 
-    let path = request.uri().path().to_string();
+    let path = request.uri().path();
+    let is_root = path == "/";
     let expected = state.effective_token();
-    if let Some(ref expected_token) = expected {
+    if let Some(expected_token) = expected {
         if path != "/health" && !path.starts_with("/assets/") {
             let provided = extract_request_token(&request);
             if !token_matches(provided.as_deref(), expected_token) {
@@ -257,10 +254,14 @@ async fn security_middleware(
         }
     }
 
-    let query_token = query_param(request.uri().query(), "token");
+    let query_token = if is_root && expected.is_some() {
+        query_param(request.uri().query(), "token")
+    } else {
+        None
+    };
     let mut response = next.run(request).await;
     if let Some(expected_token) = expected {
-        if path == "/" && token_matches(query_token.as_deref(), &expected_token) {
+        if is_root && token_matches(query_token.as_deref(), expected_token) {
             if let Ok(cookie) = HeaderValue::from_str(&format!(
                 "{ENGINE_AUTH_COOKIE}={expected_token}; HttpOnly; SameSite=Strict"
             )) {
@@ -594,10 +595,13 @@ async fn diarization_providers() -> Json<Vec<ProviderInfoResponse>> {
 
 async fn translation_providers() -> Json<Vec<ProviderInfoResponse>> {
     Json(vec![ProviderInfoResponse {
-        id: "apple-translation".to_string(),
-        label: "Apple Translation (On-device)".to_string(),
-        available: cfg!(target_os = "macos"),
-        reason: None,
+        id: "translategemma-mlx".to_string(),
+        label: "TranslateGemma MLX".to_string(),
+        available: false,
+        reason: Some(
+            "Requires Python Legacy runtime for MLX, or use LFM3 Omni live audio translation."
+                .to_string(),
+        ),
     }])
 }
 
@@ -1000,9 +1004,8 @@ async fn transcribe_audio(
             app_context: String::new(),
             max_tokens: None,
         };
-        let audio_vec = body.to_vec();
         let out = tokio::task::spawn_blocking(move || {
-            state_bg.lfm3_audio.dictate(&state_bg.models, &audio_vec, &req)
+            state_bg.lfm3_audio.dictate(&state_bg.models, &body, &req)
         })
         .await
         .map_err(|e| ApiError::Internal(format!("lfm3 task panicked: {e}")))?
@@ -1659,7 +1662,11 @@ fn map_lfm3_error(err: Lfm3AudioError) -> ApiError {
 }
 
 async fn omni_status(State(state): State<Arc<AppState>>) -> Json<OmniRuntimeStatus> {
-    Json(state.lfm3_audio.status(&state.models))
+    let state_bg = state.clone();
+    let status = tokio::task::spawn_blocking(move || state_bg.lfm3_audio.status(&state_bg.models))
+        .await
+        .unwrap_or_else(|_| state.lfm3_audio.status(&state.models));
+    Json(status)
 }
 
 async fn omni_unload(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -1689,8 +1696,8 @@ fn default_omni_style() -> String {
 async fn omni_dictate(
     State(state): State<Arc<AppState>>,
     Json(body): Json<OmniDictateJsonBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let audio_bytes = base64_decode(&body.audio_base64).map_err(map_lfm3_error)?;
+) -> Result<Json<omnivoice_core::lfm3_audio::OmniDictateResponse>, ApiError> {
+    let audio_b64 = body.audio_base64;
     let req = OmniDictateRequest {
         style: body.style,
         language: body.language,
@@ -1700,27 +1707,27 @@ async fn omni_dictate(
     };
     let state_bg = state.clone();
     let res = tokio::task::spawn_blocking(move || {
-        state_bg
+        let audio_bytes = base64_decode(&audio_b64)?;
+        let out = state_bg
             .lfm3_audio
-            .dictate(&state_bg.models, &audio_bytes, &req)
+            .dictate(&state_bg.models, &audio_bytes, &req)?;
+        let _ = state_bg.store.record_transcript(
+            "omni_dictate",
+            &out.text,
+            Some(&out.text),
+            None,
+            Some("omni"),
+            None,
+            None,
+            None,
+        );
+        Ok::<_, Lfm3AudioError>(out)
     })
     .await
     .map_err(|e| ApiError::Internal(format!("lfm3 dictate panicked: {e}")))?
     .map_err(map_lfm3_error)?;
 
-    let _ = state.store.record_transcript(
-        "omni_dictate",
-        &res.text,
-        Some(&res.text),
-        None,
-        Some("omni"),
-        None,
-        None,
-        None,
-    );
-    Ok(Json(serde_json::to_value(res).map_err(|e| {
-        ApiError::Internal(e.to_string())
-    })?))
+    Ok(Json(res))
 }
 
 #[derive(Deserialize)]
@@ -1752,23 +1759,25 @@ async fn omni_translate(
             "target_language is required".to_string(),
         ));
     }
-    let audio_bytes = base64_decode(&body.audio_base64).map_err(map_lfm3_error)?;
+    let audio_b64 = body.audio_base64;
     let state_bg = state.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        state_bg.lfm3_audio.translate_audio(
+    let (outcome, wav_base64) = tokio::task::spawn_blocking(move || {
+        let audio_bytes = base64_decode(&audio_b64)?;
+        let outcome = state_bg.lfm3_audio.translate_audio(
             &state_bg.models,
             &audio_bytes,
             &body.source_language,
             &body.target_language,
             body.speak,
             &body.voice,
-        )
+        )?;
+        let wav_base64 = outcome.wav_bytes.as_deref().map(base64_encode);
+        Ok::<_, Lfm3AudioError>((outcome, wav_base64))
     })
     .await
     .map_err(|e| ApiError::Internal(format!("lfm3 translate panicked: {e}")))?
     .map_err(map_lfm3_error)?;
 
-    let wav_base64 = outcome.wav_bytes.as_deref().map(base64_encode);
     Ok(Json(json!({
         "text": outcome.text,
         "source_language": outcome.source_language,
@@ -1808,17 +1817,13 @@ async fn omni_route(
     State(state): State<Arc<AppState>>,
     Json(body): Json<OmniRouteBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audio_bytes = match body.audio_base64.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw).map_err(map_lfm3_error)?),
-        _ => None,
-    };
-    let image_bytes = match body.image_base64.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw).map_err(map_lfm3_error)?),
-        _ => None,
-    };
+    let has_audio = body
+        .audio_base64
+        .as_deref()
+        .is_some_and(|raw| !raw.trim().is_empty());
 
     // Fast path for explicit spoken/written "remember that ..." memory saves.
-    if audio_bytes.is_none() {
+    if !has_audio {
         if let Some(txt) = body.text.as_deref() {
             if let Some(fact) = extract_explicit_remember_fact(txt) {
                 let saved = state
@@ -1830,17 +1835,15 @@ async fn omni_route(
                     let reply_for_tts = reply.clone();
                     let voice = body.voice.clone();
                     tokio::task::spawn_blocking(move || {
-                        state_bg.lfm3_audio.synthesize_speech(
-                            &state_bg.models,
-                            &reply_for_tts,
-                            "en-US",
-                            &voice,
-                        )
+                        state_bg
+                            .lfm3_audio
+                            .synthesize_speech(&state_bg.models, &reply_for_tts, "en-US", &voice)
+                            .ok()
+                            .map(|wav| base64_encode(&wav))
                     })
                     .await
                     .ok()
-                    .and_then(|r| r.ok())
-                    .map(|wav| base64_encode(&wav))
+                    .flatten()
                 } else {
                     None
                 };
@@ -1862,27 +1865,34 @@ async fn omni_route(
         }
     }
 
-    let recalled = if body.recall_memories {
-        let query = body.text.as_deref().unwrap_or("");
-        state.store.recall_memories(query, 5).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let memory_context = if recalled.is_empty() {
-        None
-    } else {
-        Some(
-            recalled
-                .iter()
-                .map(|m| format!("- [{}] {}", m.category, m.content))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    };
-
     let state_bg = state.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        state_bg.lfm3_audio.route_and_answer(
+    let (recalled, res) = tokio::task::spawn_blocking(move || {
+        let audio_bytes = match body.audio_base64.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw)?),
+            _ => None,
+        };
+        let image_bytes = match body.image_base64.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(base64_decode(raw)?),
+            _ => None,
+        };
+        let recalled = if body.recall_memories {
+            let query = body.text.as_deref().unwrap_or("");
+            state_bg.store.recall_memories(query, 5).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let memory_context = if recalled.is_empty() {
+            None
+        } else {
+            Some(
+                recalled
+                    .iter()
+                    .map(|m| format!("- [{}] {}", m.category, m.content))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        let res = state_bg.lfm3_audio.route_and_answer(
             &state_bg.models,
             audio_bytes.as_deref(),
             image_bytes.as_deref(),
@@ -1893,7 +1903,8 @@ async fn omni_route(
             body.speak,
             &body.voice,
             body.has_active_context,
-        )
+        )?;
+        Ok::<_, Lfm3AudioError>((recalled, res))
     })
     .await
     .map_err(|e| ApiError::Internal(format!("lfm3 route panicked: {e}")))?
@@ -2028,7 +2039,10 @@ fn default_recall_limit() -> usize {
 async fn list_omni_memories(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let memories = state.store.list_memories(100)?;
+    let state_bg = state.clone();
+    let memories = tokio::task::spawn_blocking(move || state_bg.store.list_memories(100))
+        .await
+        .map_err(|e| ApiError::Internal(format!("list_memories panicked: {e}")))??;
     Ok(Json(json!({ "memories": memories })))
 }
 

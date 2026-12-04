@@ -1,9 +1,6 @@
 pub use reqwest;
 
 pub mod cleanup;
-pub mod dictionary;
-pub mod echo;
-pub mod entitlement;
 pub mod grammar;
 pub mod lfm3_audio;
 pub mod llm;

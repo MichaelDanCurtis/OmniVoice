@@ -130,6 +130,9 @@ impl RuntimeStore {
         conn.execute_batch(
             r#"
             PRAGMA foreign_keys = ON;
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS transcripts (
                 id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL,
@@ -306,6 +309,10 @@ impl RuntimeStore {
                 detail_json,
             ],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM events WHERE rowid <= (SELECT rowid FROM events ORDER BY rowid DESC LIMIT 1 OFFSET 999)",
+            [],
+        );
         Ok(event)
     }
 
@@ -902,12 +909,18 @@ impl RuntimeStore {
             }
         }
 
-        for rec in &mut results {
-            let _ = conn.execute(
-                "UPDATE memories SET recall_count = recall_count + 1 WHERE id = ?1",
-                params![rec.id],
-            );
-            rec.recall_count += 1;
+        if !results.is_empty() {
+            if let Ok(tx) = conn.unchecked_transaction() {
+                if let Ok(mut stmt) =
+                    tx.prepare_cached("UPDATE memories SET recall_count = recall_count + 1 WHERE id = ?1")
+                {
+                    for rec in &mut results {
+                        let _ = stmt.execute(params![rec.id]);
+                        rec.recall_count += 1;
+                    }
+                }
+                let _ = tx.commit();
+            }
         }
         Ok(results)
     }

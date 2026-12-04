@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use half::f16;
@@ -11,7 +11,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{Session, SessionInputValue, SessionOutputs};
 use ort::value::{DynValue, Tensor, TensorElementType, ValueType};
 use realfft::num_complex::Complex;
-use realfft::RealFftPlanner;
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -147,24 +147,51 @@ enum GenMode {
     Interleaved,
 }
 
+struct DecoderMetadata {
+    input_names: Vec<String>,
+    hidden_dim: usize,
+    present_to_past: Vec<(String, String)>,
+    keep_one_tensor: Tensor<i64>,
+    empty_audio_features: Tensor<f32>,
+    empty_image_features: Tensor<f32>,
+    empty_video_features: Tensor<f32>,
+    empty_audio_out_codes: Tensor<i64>,
+}
+
+struct SparseMelFilter {
+    start_bin: usize,
+    weights: Vec<f64>,
+}
+
 struct LoadedModel {
     provider_id: String,
     model_dir: PathBuf,
     is_omni: bool,
     audio_feat_dim: usize,
-    audio_encoder: Session,
+    audio_encoder: Option<Session>,  // lazy-loaded only when audio input is provided
     vision_encoder: Option<Session>, // lazy-loaded only when image input is provided
     decoder: Session,
-    depth_decoder: Session,
-    codec_decoder: Session,
+    decoder_meta: DecoderMetadata,
+    depth_decoder: Option<Session>,  // lazy-loaded only when TTS/audio generation runs
+    codec_decoder: Option<Session>,  // lazy-loaded only when 24 kHz WAV synthesis runs
     tokenizer: Tokenizer,
-    mel_filters: Vec<f64>, // [MEL_BINS * (MEL_N_FFT / 2 + 1)]
+    sparse_mel_filters: Vec<SparseMelFilter>,
     last_used: Instant,
     load_time_ms: u64,
 }
 
+#[derive(Default, Clone)]
+struct LoadedStatusSnapshot {
+    loaded: bool,
+    provider_id: Option<String>,
+    vision_loaded: bool,
+    load_time_ms: Option<u64>,
+    last_used: Option<Instant>,
+}
+
 pub struct Lfm3AudioRuntime {
     inner: Mutex<Option<LoadedModel>>,
+    status_cache: RwLock<LoadedStatusSnapshot>,
     idle_unload_after: Duration,
 }
 
@@ -178,7 +205,25 @@ impl Lfm3AudioRuntime {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(None),
+            status_cache: RwLock::new(LoadedStatusSnapshot::default()),
             idle_unload_after: Duration::from_secs(DEFAULT_IDLE_UNLOAD_SECONDS),
+        }
+    }
+
+    fn sync_status_cache(&self, slot: &Option<LoadedModel>) {
+        if let Ok(mut snap) = self.status_cache.write() {
+            match slot.as_ref() {
+                Some(m) => {
+                    snap.loaded = true;
+                    snap.provider_id = Some(m.provider_id.clone());
+                    snap.vision_loaded = m.vision_encoder.is_some();
+                    snap.load_time_ms = Some(m.load_time_ms);
+                    snap.last_used = Some(m.last_used);
+                }
+                None => {
+                    *snap = LoadedStatusSnapshot::default();
+                }
+            }
         }
     }
 
@@ -189,27 +234,23 @@ impl Lfm3AudioRuntime {
         } else {
             models.missing_lfm3_files(provider_id)
         };
-        let guard = self.inner.lock().expect("lfm3 mutex poisoned");
-        let (loaded, vision_loaded, load_time_ms, last_used_seconds_ago) = match guard.as_ref() {
-            Some(m) => (
-                true,
-                m.vision_encoder.is_some(),
-                Some(m.load_time_ms),
-                Some(m.last_used.elapsed().as_secs()),
-            ),
-            None => (false, false, None, None),
-        };
-        let active_provider = guard
-            .as_ref()
-            .map(|m| m.provider_id.clone())
+        // Read lock-free status snapshot so polling `/api/omni/status` NEVER blocks behind
+        // multi-second ONNX inference holding `self.inner`.
+        let snap = self
+            .status_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let active_provider = snap
+            .provider_id
             .unwrap_or_else(|| provider_id.to_string());
         let vision_capable = active_provider == "lfm3-omni-2b";
         OmniRuntimeStatus {
             provider_id: active_provider,
             installed,
-            loaded,
+            loaded: snap.loaded,
             vision_capable,
-            vision_loaded,
+            vision_loaded: snap.vision_loaded,
             precision: if vision_capable {
                 "q4+q8v".to_string()
             } else {
@@ -217,8 +258,8 @@ impl Lfm3AudioRuntime {
             },
             model_dir: dir.to_string_lossy().into_owned(),
             missing_files: missing,
-            load_time_ms,
-            last_used_seconds_ago,
+            load_time_ms: snap.load_time_ms,
+            last_used_seconds_ago: snap.last_used.map(|t| t.elapsed().as_secs()),
         }
     }
 
@@ -226,6 +267,7 @@ impl Lfm3AudioRuntime {
         let mut guard = self.inner.lock().expect("lfm3 mutex poisoned");
         let was_loaded = guard.is_some();
         *guard = None;
+        self.sync_status_cache(&guard);
         was_loaded
     }
 
@@ -234,6 +276,7 @@ impl Lfm3AudioRuntime {
         if let Some(m) = guard.as_ref() {
             if m.last_used.elapsed() >= self.idle_unload_after {
                 *guard = None;
+                self.sync_status_cache(&guard);
                 return true;
             }
         }
@@ -286,6 +329,8 @@ impl Lfm3AudioRuntime {
             true,
             true,
         )?;
+        loaded.last_used = Instant::now();
+        self.sync_status_cache(&guard);
         let text = sanitize_model_text(&gen.text);
         let text = if is_raw {
             text
@@ -391,6 +436,8 @@ impl Lfm3AudioRuntime {
         } else {
             None
         };
+        loaded.last_used = Instant::now();
+        self.sync_status_cache(&guard);
 
         Ok(OmniTranslateOutcome {
             text: translated_text,
@@ -437,11 +484,15 @@ impl Lfm3AudioRuntime {
             false,
         )?;
         if gen.audio_frames.is_empty() {
+            loaded.last_used = Instant::now();
+            self.sync_status_cache(&guard);
             return Err(Lfm3AudioError::Onnx(
                 "LFM3-Audio did not emit any speech frames".to_string(),
             ));
         }
         let wave = decode_codec_frames(loaded, &gen.audio_frames)?;
+        loaded.last_used = Instant::now();
+        self.sync_status_cache(&guard);
         Ok(encode_pcm_to_wav_24k(&wave))
     }
 
@@ -659,6 +710,8 @@ impl Lfm3AudioRuntime {
         let score = text_prompt
             .map(|t| assess_query_complexity(t, has_active_context).score)
             .unwrap_or(0.15);
+        loaded.last_used = Instant::now();
+        self.sync_status_cache(&guard);
 
         Ok(OmniRouteResponse {
             decision: "answered_locally".to_string(),
@@ -725,6 +778,12 @@ fn build_session(path: &Path) -> Result<Session, Lfm3AudioError> {
     let builder = builder
         .with_intra_threads(threads)
         .map_err(|e| Lfm3AudioError::Onnx(format!("threads {}: {e}", path.display())))?;
+    let builder = builder
+        .with_inter_threads(1)
+        .map_err(|e| Lfm3AudioError::Onnx(format!("inter_threads {}: {e}", path.display())))?;
+    let builder = builder
+        .with_memory_pattern(true)
+        .map_err(|e| Lfm3AudioError::Onnx(format!("mem_pattern {}: {e}", path.display())))?;
     let mut builder = builder
         .with_config_entry("session.set_denormal_as_zero", "1")
         .map_err(|e| Lfm3AudioError::Onnx(format!("config {}: {e}", path.display())))?;
@@ -744,16 +803,63 @@ fn load_tokenizer_compat(path: &Path) -> Result<Tokenizer, Lfm3AudioError> {
     tokenizers::from_json(&canonical).map_err(|e| Lfm3AudioError::Tokenizer(e.to_string()))
 }
 
+fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<DecoderMetadata, Lfm3AudioError> {
+    let input_names: Vec<String> = decoder
+        .inputs()
+        .iter()
+        .map(|i| i.name().to_string())
+        .collect();
+    let hidden_dim = decoder
+        .outputs()
+        .iter()
+        .find(|o| o.name() == "hidden_states")
+        .and_then(|o| match o.dtype() {
+            ValueType::Tensor { shape, .. } => shape.last().copied().filter(|&d| d > 0),
+            _ => None,
+        })
+        .unwrap_or(2048) as usize;
+    let present_to_past: Vec<(String, String)> = decoder
+        .outputs()
+        .iter()
+        .filter_map(|o| {
+            let name = o.name();
+            cache_input_name(name).map(|past| (name.to_string(), past))
+        })
+        .collect();
+
+    let keep_one_tensor = Tensor::from_array(([1usize], vec![1_i64]))
+        .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+    let empty_audio_features = Tensor::from_array(([0usize, audio_feat_dim], Vec::<f32>::new()))
+        .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+    let empty_image_features = Tensor::from_array(([0usize, hidden_dim], Vec::<f32>::new()))
+        .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+    let empty_video_features = Tensor::from_array(([0usize, hidden_dim], Vec::<f32>::new()))
+        .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+    let empty_audio_out_codes = Tensor::from_array(([0usize, NUM_CODEBOOKS], Vec::<i64>::new()))
+        .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+
+    Ok(DecoderMetadata {
+        input_names,
+        hidden_dim,
+        present_to_past,
+        keep_one_tensor,
+        empty_audio_features,
+        empty_image_features,
+        empty_video_features,
+        empty_audio_out_codes,
+    })
+}
+
 fn load_onnx_bundle(provider_id: &str, model_dir: &Path) -> Result<LoadedModel, Lfm3AudioError> {
     let t0 = Instant::now();
     let onnx_dir = model_dir.join("onnx");
     let is_omni = onnx_dir.join("vision_encoder_q8.onnx").is_file();
-    let audio_encoder = build_session(&onnx_dir.join("audio_encoder.onnx"))?;
+    // Load ONLY decoder_q4 + tokenizer eagerly; audio_encoder (487 MB), vision_encoder_q8 (196 MB),
+    // depth_decoder (320 MB), and codec_decoder (171 MB) load lazily on first modality use.
     let decoder = build_session(&onnx_dir.join("decoder_q4.onnx"))?;
-    let depth_decoder = build_session(&onnx_dir.join("depth_decoder.onnx"))?;
-    let codec_decoder = build_session(&onnx_dir.join("codec_decoder.onnx"))?;
     let tokenizer = load_tokenizer_compat(&model_dir.join("tokenizer.json"))?;
     let mel_filters = build_slaney_mel_filters(MEL_N_FFT, MEL_BINS, MEL_SAMPLE_RATE as f64);
+    let sparse_mel_filters = build_sparse_mel_filters(&mel_filters, MEL_BINS, MEL_N_FFT / 2 + 1);
 
     let audio_feat_dim = decoder
         .inputs()
@@ -764,6 +870,7 @@ fn load_onnx_bundle(provider_id: &str, model_dir: &Path) -> Result<LoadedModel, 
             _ => None,
         })
         .unwrap_or(if is_omni { 2048 } else { ENCODER_HIDDEN as i64 }) as usize;
+    let decoder_meta = build_decoder_metadata(&decoder, audio_feat_dim)?;
 
     let now = Instant::now();
     Ok(LoadedModel {
@@ -771,16 +878,31 @@ fn load_onnx_bundle(provider_id: &str, model_dir: &Path) -> Result<LoadedModel, 
         model_dir: model_dir.to_path_buf(),
         is_omni,
         audio_feat_dim,
-        audio_encoder,
+        audio_encoder: None,
         vision_encoder: None,
         decoder,
-        depth_decoder,
-        codec_decoder,
+        decoder_meta,
+        depth_decoder: None,
+        codec_decoder: None,
         tokenizer,
-        mel_filters,
+        sparse_mel_filters,
         last_used: now,
         load_time_ms: t0.elapsed().as_millis() as u64,
     })
+}
+
+fn ensure_audio_encoder(model: &mut LoadedModel) -> Result<(), Lfm3AudioError> {
+    if model.audio_encoder.is_none() {
+        let audio_path = model.model_dir.join("onnx/audio_encoder.onnx");
+        if !audio_path.is_file() {
+            return Err(Lfm3AudioError::NotInstalled(format!(
+                "missing audio encoder at {}",
+                audio_path.display()
+            )));
+        }
+        model.audio_encoder = Some(build_session(&audio_path)?);
+    }
+    Ok(())
 }
 
 fn ensure_vision_encoder(model: &mut LoadedModel) -> Result<(), Lfm3AudioError> {
@@ -793,6 +915,34 @@ fn ensure_vision_encoder(model: &mut LoadedModel) -> Result<(), Lfm3AudioError> 
             )));
         }
         model.vision_encoder = Some(build_session(&vision_path)?);
+    }
+    Ok(())
+}
+
+fn ensure_depth_decoder(model: &mut LoadedModel) -> Result<(), Lfm3AudioError> {
+    if model.depth_decoder.is_none() {
+        let depth_path = model.model_dir.join("onnx/depth_decoder.onnx");
+        if !depth_path.is_file() {
+            return Err(Lfm3AudioError::NotInstalled(format!(
+                "missing depth decoder at {}",
+                depth_path.display()
+            )));
+        }
+        model.depth_decoder = Some(build_session(&depth_path)?);
+    }
+    Ok(())
+}
+
+fn ensure_codec_decoder(model: &mut LoadedModel) -> Result<(), Lfm3AudioError> {
+    if model.codec_decoder.is_none() {
+        let codec_path = model.model_dir.join("onnx/codec_decoder.onnx");
+        if !codec_path.is_file() {
+            return Err(Lfm3AudioError::NotInstalled(format!(
+                "missing codec decoder at {}",
+                codec_path.display()
+            )));
+        }
+        model.codec_decoder = Some(build_session(&codec_path)?);
     }
     Ok(())
 }
@@ -882,13 +1032,17 @@ fn run_generation_on_loaded(
     suppress_mixed: bool,
     suppress_audio_out: bool,
 ) -> Result<GeneratedOutput, Lfm3AudioError> {
-    // 1a. Encode audio if present -> audio_features [n_audio_tokens, audio_feat_dim]
+    // 1a. Lazy-load audio_encoder and encode audio if present -> audio_features [n_audio_tokens, audio_feat_dim]
     let (audio_features, n_audio_tokens) = if let Some(samples) = audio_samples_16k {
-        let (mel_data, mel_frames) = compute_log_mel(samples, &model.mel_filters);
+        ensure_audio_encoder(model)?;
+        let (mel_data, mel_frames) = compute_log_mel_sparse(samples, &model.sparse_mel_filters);
         let input_tensor = Tensor::from_array(([1usize, MEL_BINS, mel_frames], mel_data))
             .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
-        let outputs = model
+        let audio_encoder = model
             .audio_encoder
+            .as_mut()
+            .expect("audio_encoder initialized");
+        let outputs = audio_encoder
             .run(vec![(Cow::Borrowed("input_features"), SessionInputValue::from(input_tensor))])
             .map_err(|e| Lfm3AudioError::Onnx(format!("audio_encoder: {e}")))?;
         let feat_val = outputs
@@ -1008,9 +1162,11 @@ fn run_generation_on_loaded(
     let mut caches = init_decoder_caches(&model.decoder)?;
     let mut past_len: usize = 0;
     let audio_feat_dim = model.audio_feat_dim;
+    let needs_hidden_states = !suppress_audio_out || mode != GenMode::Text;
 
     let prefill_out = run_decoder_step(
         &mut model.decoder,
+        &model.decoder_meta,
         &mut caches,
         &ids,
         past_len,
@@ -1020,6 +1176,7 @@ fn run_generation_on_loaded(
         &image_features,
         n_image_tokens,
         &[],
+        needs_hidden_states,
     )?;
     past_len += ids.len();
     let mut last_logits = prefill_out.last_logits;
@@ -1051,8 +1208,13 @@ fn run_generation_on_loaded(
         let mut finished = false;
 
         if mode == GenMode::Audio || (interleaving && speaking) {
+            ensure_depth_decoder(model)?;
+            let depth = model
+                .depth_decoder
+                .as_mut()
+                .expect("depth_decoder initialized");
             let frame = sample_audio_frame(
-                &mut model.depth_decoder,
+                depth,
                 &last_hidden,
                 &audio_history,
                 &mut rng_state,
@@ -1117,8 +1279,10 @@ fn run_generation_on_loaded(
             break;
         }
 
+        let step_needs_hidden = !suppress_audio_out || mode != GenMode::Text;
         let step_out = run_decoder_step(
             &mut model.decoder,
+            &model.decoder_meta,
             &mut caches,
             &next_ids,
             past_len,
@@ -1128,6 +1292,7 @@ fn run_generation_on_loaded(
             &[],
             0,
             &next_codes,
+            step_needs_hidden,
         )?;
         past_len += 1;
         last_logits = step_out.last_logits;
@@ -1221,6 +1386,7 @@ fn init_decoder_caches(session: &Session) -> Result<HashMap<String, DynValue>, L
 
 fn run_decoder_step(
     decoder: &mut Session,
+    meta: &DecoderMetadata,
     caches: &mut HashMap<String, DynValue>,
     ids: &[i64],
     past_len: usize,
@@ -1230,24 +1396,10 @@ fn run_decoder_step(
     image_features: &[f32],
     image_token_count: usize,
     audio_out_codes: &[[i64; NUM_CODEBOOKS]],
+    need_hidden: bool,
 ) -> Result<DecoderStepOutput, Lfm3AudioError> {
     let seq_len = ids.len();
     let total_len = past_len + seq_len;
-
-    let input_names: Vec<String> = decoder
-        .inputs()
-        .iter()
-        .map(|i| i.name().to_string())
-        .collect();
-    let hidden_dim = decoder
-        .outputs()
-        .iter()
-        .find(|o| o.name() == "hidden_states")
-        .and_then(|o| match o.dtype() {
-            ValueType::Tensor { shape, .. } => shape.last().copied().filter(|&d| d > 0),
-            _ => None,
-        })
-        .unwrap_or(2048) as usize;
 
     let input_ids_val = Tensor::from_array(([1usize, seq_len], ids.to_vec()))
         .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
@@ -1256,54 +1408,63 @@ fn run_decoder_step(
     let pos_vec: Vec<i64> = (past_len as i64..(past_len + seq_len) as i64).collect();
     let pos_val = Tensor::from_array(([1usize, seq_len], pos_vec))
         .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
-    let keep_val = Tensor::from_array(([1usize], vec![1_i64]))
-        .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
 
-    let mut feed: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = Vec::with_capacity(input_names.len());
-    for name in &input_names {
+    let dyn_audio = if audio_token_count > 0 {
+        Some(
+            Tensor::from_array(([audio_token_count, audio_feat_dim], audio_features.to_vec()))
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let dyn_image = if image_token_count > 0 {
+        Some(
+            Tensor::from_array(([image_token_count, meta.hidden_dim], image_features.to_vec()))
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let dyn_codes = if !audio_out_codes.is_empty() {
+        let rows = audio_out_codes.len();
+        let mut flat = Vec::with_capacity(rows * NUM_CODEBOOKS);
+        for row in audio_out_codes {
+            flat.extend_from_slice(row);
+        }
+        Some(
+            Tensor::from_array(([rows, NUM_CODEBOOKS], flat))
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let mut feed: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+        Vec::with_capacity(meta.input_names.len());
+    for name in &meta.input_names {
         match name.as_str() {
             "input_ids" => feed.push((Cow::Borrowed("input_ids"), SessionInputValue::from(&input_ids_val))),
             "attention_mask" => feed.push((Cow::Borrowed("attention_mask"), SessionInputValue::from(&attn_mask_val))),
             "position_ids" => feed.push((Cow::Borrowed("position_ids"), SessionInputValue::from(&pos_val))),
-            "logits_to_keep" => feed.push((Cow::Borrowed("logits_to_keep"), SessionInputValue::from(&keep_val))),
+            "logits_to_keep" => feed.push((Cow::Borrowed("logits_to_keep"), SessionInputValue::from(&meta.keep_one_tensor))),
             "audio_features" => {
-                let data = if audio_token_count == 0 {
-                    Vec::new()
-                } else {
-                    audio_features.to_vec()
-                };
-                let t = Tensor::from_array(([audio_token_count, audio_feat_dim], data))
-                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+                let t = dyn_audio.as_ref().unwrap_or(&meta.empty_audio_features);
                 feed.push((Cow::Borrowed("audio_features"), SessionInputValue::from(t)));
             }
             "audio_out_codes" => {
-                let rows = audio_out_codes.len();
-                let mut flat = Vec::with_capacity(rows * NUM_CODEBOOKS);
-                for row in audio_out_codes {
-                    flat.extend_from_slice(row);
-                }
-                let t = Tensor::from_array(([rows, NUM_CODEBOOKS], flat))
-                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+                let t = dyn_codes.as_ref().unwrap_or(&meta.empty_audio_out_codes);
                 feed.push((Cow::Borrowed("audio_out_codes"), SessionInputValue::from(t)));
             }
             "image_features" => {
-                let data = if image_token_count == 0 {
-                    Vec::new()
-                } else {
-                    image_features.to_vec()
-                };
-                let t = Tensor::from_array(([image_token_count, hidden_dim], data))
-                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+                let t = dyn_image.as_ref().unwrap_or(&meta.empty_image_features);
                 feed.push((Cow::Borrowed("image_features"), SessionInputValue::from(t)));
             }
             "video_features" => {
-                let t = Tensor::from_array(([0usize, hidden_dim], Vec::<f32>::new()))
-                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
-                feed.push((Cow::Borrowed("video_features"), SessionInputValue::from(t)));
+                feed.push((Cow::Borrowed("video_features"), SessionInputValue::from(&meta.empty_video_features)));
             }
             _ => {
-                if let Some(cached) = caches.get(name) {
-                    feed.push((Cow::Owned(name.clone()), SessionInputValue::from(cached)));
+                if let Some(cached) = caches.get(name.as_str()) {
+                    feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(cached)));
                 }
             }
         }
@@ -1318,18 +1479,18 @@ fn run_decoder_step(
         .ok_or_else(|| Lfm3AudioError::Onnx("decoder missing logits".to_string()))?;
     let last_logits = extract_last_row_as_f32(logits_val)?;
 
-    let hidden_val = outputs
-        .get("hidden_states")
-        .ok_or_else(|| Lfm3AudioError::Onnx("decoder missing hidden_states".to_string()))?;
-    let last_hidden = extract_last_row_as_f32(hidden_val)?;
+    let last_hidden = if need_hidden {
+        let hidden_val = outputs
+            .get("hidden_states")
+            .ok_or_else(|| Lfm3AudioError::Onnx("decoder missing hidden_states".to_string()))?;
+        extract_last_row_as_f32(hidden_val)?
+    } else {
+        Vec::new()
+    };
 
-    let present_keys: Vec<(String, String)> = outputs
-        .keys()
-        .filter_map(|k| cache_input_name(k).map(|past| (k.to_string(), past)))
-        .collect();
-    for (present_key, past_key) in present_keys {
-        if let Some(val) = outputs.remove(&present_key) {
-            caches.insert(past_key, val);
+    for (present_key, past_key) in &meta.present_to_past {
+        if let Some(val) = outputs.remove(present_key.as_str()) {
+            caches.insert(past_key.clone(), val);
         }
     }
 
@@ -1379,16 +1540,27 @@ fn sample_text_greedy(
     repetition_penalty: f32,
     suppress: &[i64],
 ) -> i64 {
+    // Fast zero-copy argmax when no repetition penalty is applied (the standard greedy path).
+    if (repetition_penalty - 1.0).abs() <= f32::EPSILON {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (idx, &val) in logits.iter().enumerate() {
+            if val > best_val && !suppress.contains(&(idx as i64)) {
+                best_val = val;
+                best_idx = idx;
+            }
+        }
+        return best_idx as i64;
+    }
+
     let mut scores = logits.to_vec();
-    if (repetition_penalty - 1.0).abs() > f32::EPSILON {
-        for &tok in history {
-            if let Ok(idx) = usize::try_from(tok) {
-                if let Some(val) = scores.get_mut(idx) {
-                    if *val < 0.0 {
-                        *val *= repetition_penalty;
-                    } else {
-                        *val /= repetition_penalty;
-                    }
+    for &tok in history {
+        if let Ok(idx) = usize::try_from(tok) {
+            if let Some(val) = scores.get_mut(idx) {
+                if *val < 0.0 {
+                    *val *= repetition_penalty;
+                } else {
+                    *val /= repetition_penalty;
                 }
             }
         }
@@ -1485,15 +1657,22 @@ fn sample_audio_frame(
 
 fn sample_top_k(scores: &[f32], top_k: usize, temperature: f32, rng_state: &mut u64) -> i64 {
     let k = top_k.min(scores.len()).max(1);
+    let inv_temp = 1.0 / (temperature.max(1e-4) as f64);
     let mut indexed: Vec<(usize, f64)> = scores
         .iter()
         .enumerate()
-        .map(|(i, &s)| (i, (s / temperature.max(1e-4)) as f64))
+        .map(|(i, &s)| (i, (s as f64) * inv_temp))
         .collect();
-    indexed.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    indexed.truncate(k);
+    // O(N) partial selection instead of full O(N log N) sort over all 2,049 codebook entries.
+    if k < indexed.len() {
+        indexed.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        indexed.truncate(k);
+    }
 
-    let max_logit = indexed[0].1;
+    let max_logit = indexed
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f64::NEG_INFINITY, f64::max);
     let mut probs = Vec::with_capacity(k);
     let mut sum = 0.0_f64;
     for (_, val) in &indexed {
@@ -1502,7 +1681,11 @@ fn sample_top_k(scores: &[f32], top_k: usize, temperature: f32, rng_state: &mut 
         sum += p;
     }
     if sum <= 0.0 || !sum.is_finite() {
-        return indexed[0].0 as i64;
+        return indexed
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|x| x.0 as i64)
+            .unwrap_or(0);
     }
     let u = (xorshift64(rng_state) as f64 / u64::MAX as f64) * sum;
     let mut acc = 0.0_f64;
@@ -1527,6 +1710,7 @@ fn decode_codec_frames(
     if f_count == 0 {
         return Ok(Vec::new());
     }
+    ensure_codec_decoder(model)?;
     // Transpose [F, 12] -> [1, 12, F]
     let mut transposed = Vec::with_capacity(NUM_CODEBOOKS * f_count);
     for cb in 0..NUM_CODEBOOKS {
@@ -1536,8 +1720,11 @@ fn decode_codec_frames(
     }
     let codes_val = Tensor::from_array(([1usize, NUM_CODEBOOKS, f_count], transposed))
         .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
-    let outputs = model
+    let codec_decoder = model
         .codec_decoder
+        .as_mut()
+        .expect("codec_decoder initialized");
+    let outputs = codec_decoder
         .run(vec![(Cow::Borrowed("audio_codes"), SessionInputValue::from(codes_val))])
         .map_err(|e| Lfm3AudioError::Onnx(format!("codec_decoder: {e}")))?;
     let feat_val = outputs
@@ -1622,8 +1809,58 @@ pub fn build_slaney_mel_filters(n_fft: usize, num_mels: usize, sample_rate: f64)
     filters
 }
 
-/// Computes normalized log-mel spectrogram [128 * num_frames] row-major as float32.
-pub fn compute_log_mel(samples: &[f32], mel_filters: &[f64]) -> (Vec<f32>, usize) {
+fn build_sparse_mel_filters(
+    dense: &[f64],
+    num_mels: usize,
+    n_bins: usize,
+) -> Vec<SparseMelFilter> {
+    let mut out = Vec::with_capacity(num_mels);
+    for m in 0..num_mels {
+        let row = &dense[m * n_bins..(m + 1) * n_bins];
+        let first = row.iter().position(|&v| v > 0.0);
+        let last = row.iter().rposition(|&v| v > 0.0);
+        if let (Some(start), Some(end)) = (first, last) {
+            out.push(SparseMelFilter {
+                start_bin: start,
+                weights: row[start..=end].to_vec(),
+            });
+        } else {
+            out.push(SparseMelFilter {
+                start_bin: 0,
+                weights: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+fn cached_mel_fft_and_window() -> (&'static Arc<dyn RealToComplex<f64>>, &'static [f64]) {
+    static MEL_RESOURCES: OnceLock<(Arc<dyn RealToComplex<f64>>, Vec<f64>)> = OnceLock::new();
+    let (plan, win) = MEL_RESOURCES.get_or_init(|| {
+        let mut planner = RealFftPlanner::<f64>::new();
+        let plan = planner.plan_fft_forward(MEL_N_FFT);
+        let window: Vec<f64> = (0..MEL_WIN_LEN)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64) / (MEL_WIN_LEN as f64)).cos())
+            .collect();
+        (plan, window)
+    });
+    (plan, win.as_slice())
+}
+
+fn cached_codec_ifft_and_window() -> (&'static Arc<dyn ComplexToReal<f64>>, &'static [f64]) {
+    static CODEC_RESOURCES: OnceLock<(Arc<dyn ComplexToReal<f64>>, Vec<f64>)> = OnceLock::new();
+    let (plan, win) = CODEC_RESOURCES.get_or_init(|| {
+        let mut planner = RealFftPlanner::<f64>::new();
+        let plan = planner.plan_fft_inverse(CODEC_N_FFT);
+        let window: Vec<f64> = (0..CODEC_N_FFT)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64) / (CODEC_N_FFT as f64)).cos())
+            .collect();
+        (plan, window)
+    });
+    (plan, win.as_slice())
+}
+
+fn compute_log_mel_sparse(samples: &[f32], sparse_filters: &[SparseMelFilter]) -> (Vec<f32>, usize) {
     let n = samples.len();
     let padded_len = if n < MEL_N_FFT {
         MEL_N_FFT
@@ -1642,13 +1879,8 @@ pub fn compute_log_mel(samples: &[f32], mel_filters: &[f64]) -> (Vec<f32>, usize
         padded[i] = s as f64;
     }
 
-    let window: Vec<f64> = (0..MEL_WIN_LEN)
-        .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64) / (MEL_WIN_LEN as f64)).cos())
-        .collect();
-
+    let (r2c, window) = cached_mel_fft_and_window();
     let n_bins = MEL_N_FFT / 2 + 1;
-    let mut planner = RealFftPlanner::<f64>::new();
-    let r2c = planner.plan_fft_forward(MEL_N_FFT);
     let mut in_buf = vec![0.0_f64; MEL_N_FFT];
     let mut out_buf = r2c.make_output_vec();
     let mut power = vec![0.0_f64; n_bins];
@@ -1664,11 +1896,11 @@ pub fn compute_log_mel(samples: &[f32], mel_filters: &[f64]) -> (Vec<f32>, usize
             let c = out_buf[k];
             power[k] = c.re * c.re + c.im * c.im;
         }
-        for m in 0..MEL_BINS {
-            let row = &mel_filters[m * n_bins..(m + 1) * n_bins];
+        for (m, filter) in sparse_filters.iter().enumerate() {
             let mut sum = 0.0_f64;
-            for k in 0..n_bins {
-                sum += row[k] * power[k];
+            let p_slice = &power[filter.start_bin..filter.start_bin + filter.weights.len()];
+            for (&w, &p) in filter.weights.iter().zip(p_slice.iter()) {
+                sum += w * p;
             }
             let log_val = if sum > 0.0 {
                 sum.log10().max(MEL_LOG_FLOOR)
@@ -1680,6 +1912,12 @@ pub fn compute_log_mel(samples: &[f32], mel_filters: &[f64]) -> (Vec<f32>, usize
     }
 
     (features, num_frames)
+}
+
+/// Computes normalized log-mel spectrogram [128 * num_frames] row-major as float32.
+pub fn compute_log_mel(samples: &[f32], mel_filters: &[f64]) -> (Vec<f32>, usize) {
+    let sparse = build_sparse_mel_filters(mel_filters, MEL_BINS, MEL_N_FFT / 2 + 1);
+    compute_log_mel_sparse(samples, &sparse)
 }
 
 /// Exact LiquidCodec iSTFT reconstruction from [rows, n_fft + 2] stft_features to 24 kHz waveform.
@@ -1695,12 +1933,19 @@ pub fn istft_same_padding(
     let bins = n_fft / 2 + 1;
     let stride = n_fft + 2;
     let size = (rows - 1) * hop_length + n_fft;
-    let window: Vec<f64> = (0..n_fft)
-        .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64) / (n_fft as f64)).cos())
-        .collect();
 
-    let mut planner = RealFftPlanner::<f64>::new();
-    let c2r = planner.plan_fft_inverse(n_fft);
+    let (c2r, window_owned): (Arc<dyn ComplexToReal<f64>>, Cow<'static, [f64]>) = if n_fft == CODEC_N_FFT {
+        let (cached_plan, cached_win) = cached_codec_ifft_and_window();
+        (Arc::clone(cached_plan), Cow::Borrowed(cached_win))
+    } else {
+        let mut planner = RealFftPlanner::<f64>::new();
+        let plan = planner.plan_fft_inverse(n_fft);
+        let win: Vec<f64> = (0..n_fft)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * (i as f64) / (n_fft as f64)).cos())
+            .collect();
+        (plan, Cow::Owned(win))
+    };
+    let window = window_owned.as_ref();
     let mut spec_buf = vec![Complex::new(0.0, 0.0); bins];
     let mut time_buf = vec![0.0_f64; n_fft];
     let inv_scale = 1.0 / (n_fft as f64);
@@ -1784,28 +2029,48 @@ pub fn parse_wav_to_16k_mono(wav_bytes: &[u8]) -> Result<Vec<f32>, Lfm3AudioErro
     let frame_count = pcm.len() / frame_bytes.max(1);
     let mut mono = Vec::with_capacity(frame_count);
 
-    for f in 0..frame_count {
-        let mut acc = 0.0_f32;
-        for ch in 0..channels as usize {
-            let off = f * frame_bytes + ch * bytes_per_sample;
-            let sample = match (audio_format, bits_per_sample) {
-                (1, 16) => {
-                    i16::from_le_bytes([pcm[off], pcm[off + 1]]) as f32 / 32768.0
+    let ch_count = channels as usize;
+    let inv_ch = 1.0 / (channels as f32);
+    match (audio_format, bits_per_sample) {
+        (1, 16) => {
+            if ch_count == 1 {
+                for chunk in pcm[..frame_count * 2].chunks_exact(2) {
+                    mono.push(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * (1.0 / 32768.0));
                 }
-                (1, 32) => {
-                    i32::from_le_bytes([pcm[off], pcm[off + 1], pcm[off + 2], pcm[off + 3]]) as f32
-                        / 2_147_483_648.0
+            } else {
+                for frame in pcm[..frame_count * frame_bytes].chunks_exact(frame_bytes) {
+                    let mut acc = 0.0_f32;
+                    for sample in frame.chunks_exact(2) {
+                        acc += i16::from_le_bytes([sample[0], sample[1]]) as f32 * (1.0 / 32768.0);
+                    }
+                    mono.push(acc * inv_ch);
                 }
-                (3, 32) => f32::from_le_bytes([pcm[off], pcm[off + 1], pcm[off + 2], pcm[off + 3]]),
-                _ => {
-                    return Err(Lfm3AudioError::InvalidAudio(format!(
-                        "unsupported WAV format {audio_format} / {bits_per_sample}-bit"
-                    )));
-                }
-            };
-            acc += sample;
+            }
         }
-        mono.push(acc / channels as f32);
+        (1, 32) => {
+            for frame in pcm[..frame_count * frame_bytes].chunks_exact(frame_bytes) {
+                let mut acc = 0.0_f32;
+                for sample in frame.chunks_exact(4) {
+                    acc += i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]) as f32
+                        * (1.0 / 2_147_483_648.0);
+                }
+                mono.push(acc * inv_ch);
+            }
+        }
+        (3, 32) => {
+            for frame in pcm[..frame_count * frame_bytes].chunks_exact(frame_bytes) {
+                let mut acc = 0.0_f32;
+                for sample in frame.chunks_exact(4) {
+                    acc += f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+                }
+                mono.push(acc * inv_ch);
+            }
+        }
+        _ => {
+            return Err(Lfm3AudioError::InvalidAudio(format!(
+                "unsupported WAV format {audio_format} / {bits_per_sample}-bit"
+            )));
+        }
     }
 
     if sample_rate == MEL_SAMPLE_RATE || mono.is_empty() {
@@ -2023,81 +2288,102 @@ fn loaded_seed_mix(ids: &[i64]) -> u64 {
 pub fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize]);
+        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize]);
+        out.push(ALPHABET[((triple >> 6) & 0x3F) as usize]);
+        out.push(ALPHABET[(triple & 0x3F) as usize]);
     }
-    out
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let b0 = rem[0] as u32;
+        let b1 = if rem.len() > 1 { rem[1] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8);
+        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize]);
+        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize]);
+        out.push(if rem.len() > 1 {
+            ALPHABET[((triple >> 6) & 0x3F) as usize]
+        } else {
+            b'='
+        });
+        out.push(b'=');
+    }
+    // Safety: ALPHABET and '=' are strictly valid ASCII / UTF-8.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, Lfm3AudioError> {
-    fn decode_val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
+    const INVALID: u8 = 0xFF;
+    const PAD: u8 = 0xFE;
+    const LUT: [u8; 256] = {
+        let mut table = [INVALID; 256];
+        let mut c = b'A';
+        while c <= b'Z' {
+            table[c as usize] = c - b'A';
+            c += 1;
+        }
+        let mut c = b'a';
+        while c <= b'z' {
+            table[c as usize] = c - b'a' + 26;
+            c += 1;
+        }
+        let mut c = b'0';
+        while c <= b'9' {
+            table[c as usize] = c - b'0' + 52;
+            c += 1;
+        }
+        table[b'+' as usize] = 62;
+        table[b'/' as usize] = 63;
+        table[b'=' as usize] = PAD;
+        table
+    };
+
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        quad[qlen] = b;
+        qlen += 1;
+        if qlen == 4 {
+            qlen = 0;
+            let v0 = LUT[quad[0] as usize];
+            let v1 = LUT[quad[1] as usize];
+            let v2 = LUT[quad[2] as usize];
+            let v3 = LUT[quad[3] as usize];
+            if v0 >= 64 || v1 >= 64 || v2 == INVALID || v3 == INVALID {
+                return Err(Lfm3AudioError::InvalidArgument(
+                    "invalid base64 character".to_string(),
+                ));
+            }
+            let pad2 = v2 == PAD;
+            let pad3 = v3 == PAD;
+            if pad2 && !pad3 {
+                return Err(Lfm3AudioError::InvalidArgument(
+                    "invalid base64 padding".to_string(),
+                ));
+            }
+            let b2 = if pad2 { 0 } else { v2 };
+            let b3 = if pad3 { 0 } else { v3 };
+            out.push((v0 << 2) | (v1 >> 4));
+            if !pad2 {
+                out.push((v1 << 4) | (b2 >> 2));
+                if !pad3 {
+                    out.push((b2 << 6) | b3);
+                }
+            }
         }
     }
-
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.len() % 4 != 0 {
+    if qlen != 0 {
         return Err(Lfm3AudioError::InvalidArgument(
             "invalid base64 length".to_string(),
         ));
-    }
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.chunks_exact(4) {
-        let v0 = decode_val(chunk[0]).ok_or_else(|| {
-            Lfm3AudioError::InvalidArgument("invalid base64 character".to_string())
-        })?;
-        let v1 = decode_val(chunk[1]).ok_or_else(|| {
-            Lfm3AudioError::InvalidArgument("invalid base64 character".to_string())
-        })?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        let v2 = if pad2 {
-            0
-        } else {
-            decode_val(chunk[2]).ok_or_else(|| {
-                Lfm3AudioError::InvalidArgument("invalid base64 character".to_string())
-            })?
-        };
-        let v3 = if pad3 {
-            0
-        } else {
-            decode_val(chunk[3]).ok_or_else(|| {
-                Lfm3AudioError::InvalidArgument("invalid base64 character".to_string())
-            })?
-        };
-
-        out.push((v0 << 2) | (v1 >> 4));
-        if !pad2 {
-            out.push((v1 << 4) | (v2 >> 2));
-            if !pad3 {
-                out.push((v2 << 6) | v3);
-            }
-        }
     }
     Ok(out)
 }
