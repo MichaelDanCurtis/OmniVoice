@@ -26,10 +26,15 @@ final class CommandModeController {
     private var vadMonitorTask: Task<Void, Never>?
     private var activeUtteranceTask: Task<Void, Never>?
     private var lastLevelUIUpdate: TimeInterval = 0
+    private var speculativeCheckAttemptedForUtterance = false
 
     /// Provided by AppDelegate to transcribe a finished open-mic WAV utterance using
     /// the user's active ASR provider (Deepgram, Parakeet CoreML ANE, or Engine ASR).
     var onTranscribeAudio: ((Data) async throws -> String)?
+    /// Optional ultra-fast on-device 16 kHz float partial decoder (e.g., CoreML Parakeet ANE)
+    /// used by adaptive Command Mode endpointing to early-commit reversible fast-path commands
+    /// at ~0.30s silence instead of waiting the full 0.80s VAD tail.
+    var onSpeculativePartialAudio: (([Float]) async throws -> String)?
     /// Notifies AppModel/UI when Command Mode activates or exits.
     var onActiveStateChanged: ((Bool) -> Void)?
 
@@ -166,6 +171,7 @@ final class CommandModeController {
 
         speechStartedAt = nil
         lastVoiceAt = nil
+        speculativeCheckAttemptedForUtterance = false
         ambientNoiseFloor = model.activeMicVoiceProfile?.ambientNoiseRMS ?? 0.004
 
         audioCapture.onLevel = { [weak self] level in
@@ -199,6 +205,7 @@ final class CommandModeController {
         vadMonitorTask = nil
         speechStartedAt = nil
         lastVoiceAt = nil
+        speculativeCheckAttemptedForUtterance = false
         if isMicCapturing {
             audioCapture.onLevel = nil
             audioCapture.stop()
@@ -220,8 +227,13 @@ final class CommandModeController {
         if level >= activeThreshold {
             if speechStartedAt == nil {
                 speechStartedAt = now
+                speculativeCheckAttemptedForUtterance = false
             }
             lastVoiceAt = now
+            // If the user resumed speaking after a brief pause, allow a fresh speculative check later.
+            if now - (speechStartedAt ?? now) > 0.35 {
+                speculativeCheckAttemptedForUtterance = false
+            }
         } else if speechStartedAt == nil {
             // Smoothly track ambient noise floor while waiting for speech.
             ambientNoiseFloor = ambientNoiseFloor * 0.92 + level * 0.08
@@ -242,7 +254,7 @@ final class CommandModeController {
         vadMonitorTask?.cancel()
         vadMonitorTask = Task { @MainActor [weak self, weak model] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .milliseconds(60))
                 guard !Task.isCancelled, let self, let model,
                       self.isActive, self.isMicCapturing, !self.isExecutingCommand else {
                     break
@@ -259,8 +271,55 @@ final class CommandModeController {
                 let silenceDuration = now - lastVoice
                 let utteranceDuration = lastVoice - start
 
-                // End of utterance: ~0.80s of trailing silence (or 10s max single command)
-                let finishedBySilence = silenceDuration >= 0.80
+                // Adaptive fast-commit path: on a crisp short utterance after >= 0.30s silence,
+                // run one fast on-device speculative decode. If it matches a closed, reversible
+                // fast-path command (or "exit command mode"), fire immediately and reuse the
+                // already-decoded text (shaving ~450–500 ms off the standard 0.80s VAD tail).
+                if !self.speculativeCheckAttemptedForUtterance,
+                   silenceDuration >= 0.30,
+                   silenceDuration < 0.72,
+                   utteranceDuration >= 0.18,
+                   utteranceDuration <= 2.4,
+                   let speculativeDecode = self.onSpeculativePartialAudio {
+                    self.speculativeCheckAttemptedForUtterance = true
+                    let snapshot = await self.audioCapture.snapshotFloat16kHzAsync()
+                    guard !Task.isCancelled, self.isActive, self.isMicCapturing, !self.isExecutingCommand else {
+                        break
+                    }
+                    // Only commit if the user did not start talking again while we snapshotted.
+                    if let currentLastVoice = self.lastVoiceAt, currentLastVoice == lastVoice,
+                       snapshot.samples.count >= 2_880,
+                       let rawPartial = try? await speculativeDecode(snapshot.samples) {
+                        guard !Task.isCancelled, self.isActive, self.isMicCapturing, !self.isExecutingCommand else {
+                            break
+                        }
+                        if self.lastVoiceAt == lastVoice {
+                            let cleanedPartial = TextInsertionEdit.sanitizedInsertionText(rawPartial)
+                            let isExit = {
+                                if let d = CommandModeVoiceParser.parse(cleanedPartial), case .exit = d { return true }
+                                return false
+                            }()
+                            let isSafeFastCommit = DeterministicIntentPredictor.earlyCommitCommand(
+                                partial: cleanedPartial,
+                                silenceSeconds: Date.timeIntervalSinceReferenceDate - lastVoice,
+                                utteranceSeconds: utteranceDuration
+                            ) != nil
+                            if isExit || isSafeFastCommit {
+                                self.vadMonitorTask = nil
+                                self.activeUtteranceTask?.cancel()
+                                self.activeUtteranceTask = Task { @MainActor [weak self, weak model] in
+                                    guard let self, let model else { return }
+                                    await self.finalizeHandsFreeUtterance(model: model, predecodedText: cleanedPartial)
+                                }
+                                return
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // End of utterance: ~0.78s of trailing silence (or 10s max single command)
+                let finishedBySilence = silenceDuration >= 0.78
                 let finishedByMaxLength = (now - start) >= 10.0
 
                 if finishedBySilence || finishedByMaxLength {
@@ -268,6 +327,7 @@ final class CommandModeController {
                     if utteranceDuration < 0.22 {
                         self.speechStartedAt = nil
                         self.lastVoiceAt = nil
+                        self.speculativeCheckAttemptedForUtterance = false
                         self.audioCapture.trimToTrailingSeconds(0.35)
                         continue
                     }
@@ -278,7 +338,7 @@ final class CommandModeController {
                     self.activeUtteranceTask?.cancel()
                     self.activeUtteranceTask = Task { @MainActor [weak self, weak model] in
                         guard let self, let model else { return }
-                        await self.finalizeHandsFreeUtterance(model: model)
+                        await self.finalizeHandsFreeUtterance(model: model, predecodedText: nil)
                     }
                     return
                 }
@@ -286,10 +346,11 @@ final class CommandModeController {
         }
     }
 
-    private func finalizeHandsFreeUtterance(model: AppModel) async {
+    private func finalizeHandsFreeUtterance(model: AppModel, predecodedText: String?) async {
         defer { activeUtteranceTask = nil }
         speechStartedAt = nil
         lastVoiceAt = nil
+        speculativeCheckAttemptedForUtterance = false
 
         guard isMicCapturing else { return }
         audioCapture.onLevel = nil
@@ -297,52 +358,58 @@ final class CommandModeController {
         isMicCapturing = false
         overlay.updateMicState(isOpen: false, isMuted: false, isHearingSpeech: false, level: 0)
 
-        guard !wavData.isEmpty, let transcribe = onTranscribeAudio else {
-            resumeOpenMicIfActive()
-            return
-        }
-        DataPathMonitor.shared.beginEarsCapture(
-            provider: model.preferences.asrProvider.displayName,
-            targetApp: "Command Mode",
-            isCommandMode: true
-        )
-        DataPathMonitor.shared.endEarsCapture(sampleCount16k: max(1, wavData.count / 2))
-
-        overlay.setExecuting(true)
-        do {
-            let rawText = try await transcribe(wavData)
-            guard !Task.isCancelled, isActive else {
-                overlay.setExecuting(false)
-                return
-            }
-            let cleaned = TextInsertionEdit.sanitizedInsertionText(rawText)
-            overlay.setExecuting(false)
-
-            guard !cleaned.isEmpty else {
+        let cleaned: String
+        if let predecoded = predecodedText, !predecoded.isEmpty {
+            cleaned = predecoded
+        } else {
+            guard !wavData.isEmpty, let transcribe = onTranscribeAudio else {
                 resumeOpenMicIfActive()
                 return
             }
+            DataPathMonitor.shared.beginEarsCapture(
+                provider: model.preferences.asrProvider.displayName,
+                targetApp: "Command Mode",
+                isCommandMode: true
+            )
+            DataPathMonitor.shared.endEarsCapture(sampleCount16k: max(1, wavData.count / 2))
 
-            if let directive = CommandModeVoiceParser.parse(cleaned), case .exit = directive {
-                RecordingCuePlayer.shared.playStopCue(preferences: model.preferences)
-                exit(model: model)
+            overlay.setExecuting(true)
+            do {
+                let rawText = try await transcribe(wavData)
+                guard !Task.isCancelled, isActive else {
+                    overlay.setExecuting(false)
+                    return
+                }
+                cleaned = TextInsertionEdit.sanitizedInsertionText(rawText)
+                overlay.setExecuting(false)
+            } catch is CancellationError {
+                overlay.setExecuting(false)
+                return
+            } catch {
+                overlay.setExecuting(false)
+                overlay.appendLog(CommandModeLogEntry(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Transcription failed",
+                    detail: error.localizedDescription,
+                    isError: true
+                ))
+                resumeOpenMicIfActive()
                 return
             }
-
-            await execute(spokenCommand: cleaned, model: model)
-        } catch is CancellationError {
-            overlay.setExecuting(false)
-            return
-        } catch {
-            overlay.setExecuting(false)
-            overlay.appendLog(CommandModeLogEntry(
-                icon: "exclamationmark.triangle.fill",
-                title: "Transcription failed",
-                detail: error.localizedDescription,
-                isError: true
-            ))
         }
 
+        guard !cleaned.isEmpty else {
+            resumeOpenMicIfActive()
+            return
+        }
+
+        if let directive = CommandModeVoiceParser.parse(cleaned), case .exit = directive {
+            RecordingCuePlayer.shared.playStopCue(preferences: model.preferences)
+            exit(model: model)
+            return
+        }
+
+        await execute(spokenCommand: cleaned, model: model)
         resumeOpenMicIfActive()
     }
 
@@ -382,12 +449,11 @@ final class CommandModeController {
         overlay.appendLog(CommandModeLogEntry(
             icon: "waveform",
             title: "“\(trimmed)”",
-            detail: "Inspecting active window…"
+            detail: "Routing command…"
         ))
 
-        let desktopState = nativeDriver.captureDesktopState()
-
         // 0. Instant voice summon for the Ember agent ("Ember", "Call Ember", "Talk to Ember")
+        //    — runs BEFORE any macOS Accessibility tree walk.
         if let emberSummon = EmberVoiceCommandParser.parse(trimmed) {
             let summary = await model.summonEmber(initialMessage: emberSummon.initialMessage)
             overlay.appendLog(CommandModeLogEntry(
@@ -399,31 +465,50 @@ final class CommandModeController {
             return
         }
 
-        // 1. Instant zero-latency fast path for simple single-step voice commands
-        if let fast = NativeDesktopFastPath.match(trimmed) {
-            var args: [String: Any] = [:]
-            for (k, v) in fast.stringArgs { args[k] = v }
-            for (k, v) in fast.boolArgs { args[k] = v }
-            for (k, v) in fast.intArgs { args[k] = v }
-            for (k, v) in fast.arrayArgs { args[k] = v }
+        // 1. Instant zero-latency deterministic fast path for single-step AND 2–3 step chains
+        //    ("scroll down", "open Safari and new tab", "copy and switch to Slack").
+        //    Skips `captureDesktopState()` completely unless a step needs AX (`click_element`).
+        if let chain = NativeDesktopFastPath.matchChain(trimmed) {
+            var capturedAXForChain = false
+            for fast in chain {
+                if fast.requiresDesktopState && !capturedAXForChain {
+                    _ = nativeDriver.captureDesktopState()
+                    capturedAXForChain = true
+                }
+                var args: [String: Any] = [:]
+                for (k, v) in fast.stringArgs { args[k] = v }
+                for (k, v) in fast.boolArgs { args[k] = v }
+                for (k, v) in fast.intArgs { args[k] = v }
+                for (k, v) in fast.doubleArgs { args[k] = v }
+                for (k, v) in fast.arrayArgs { args[k] = v }
 
-            do {
-                let result = try await nativeDriver.execute(tool: fast.tool, arguments: args)
-                overlay.appendLog(CommandModeLogEntry(
-                    icon: "checkmark.circle.fill",
-                    title: fast.tool,
-                    detail: result
-                ))
-            } catch {
-                overlay.appendLog(CommandModeLogEntry(
-                    icon: "xmark.circle.fill",
-                    title: "\(fast.tool) failed",
-                    detail: error.localizedDescription,
-                    isError: true
-                ))
+                do {
+                    let result = try await nativeDriver.execute(tool: fast.tool, arguments: args)
+                    if fast.tool != "wait" {
+                        overlay.appendLog(CommandModeLogEntry(
+                            icon: "checkmark.circle.fill",
+                            title: fast.tool,
+                            detail: result
+                        ))
+                    }
+                    if fast.tool == "open_app" {
+                        // Invalidate cached AX nodes after switching active application
+                        capturedAXForChain = false
+                    }
+                } catch {
+                    overlay.appendLog(CommandModeLogEntry(
+                        icon: "xmark.circle.fill",
+                        title: "\(fast.tool) failed",
+                        detail: error.localizedDescription,
+                        isError: true
+                    ))
+                    return
+                }
             }
             return
         }
+
+        let desktopState = nativeDriver.captureDesktopState()
 
         // 2. Closed-loop step-verify-replan AI tool planner using the live native Accessibility tree
         //    plus automatic vision screenshot fallback when AX elements are sparse or a step fails.

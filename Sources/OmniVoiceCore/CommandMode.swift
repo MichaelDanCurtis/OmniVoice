@@ -131,6 +131,7 @@ public struct NativeDesktopFastAction: Equatable, Sendable {
     public let stringArgs: [String: String]
     public let boolArgs: [String: Bool]
     public let intArgs: [String: Int]
+    public let doubleArgs: [String: Double]
     public let arrayArgs: [String: [String]]
 
     public init(
@@ -138,13 +139,45 @@ public struct NativeDesktopFastAction: Equatable, Sendable {
         stringArgs: [String: String] = [:],
         boolArgs: [String: Bool] = [:],
         intArgs: [String: Int] = [:],
+        doubleArgs: [String: Double] = [:],
         arrayArgs: [String: [String]] = [:]
     ) {
         self.tool = tool
         self.stringArgs = stringArgs
         self.boolArgs = boolArgs
         self.intArgs = intArgs
+        self.doubleArgs = doubleArgs
         self.arrayArgs = arrayArgs
+    }
+
+    /// Whether executing this action requires walking the frontmost app's Accessibility tree first.
+    /// Zero-AX actions (`scroll`, `press_key`, `open_app`, `open_url`, `type_text`, `wait`) skip
+    /// `captureDesktopState()` entirely, cutting 15–120 ms of AX IPC overhead per command.
+    public var requiresDesktopState: Bool {
+        tool == "click_element"
+    }
+
+    /// Safety gate for adaptive early-fire streaming in hands-free Command Mode:
+    /// destructive or hard-to-undo actions always wait for the full silence window / confirmation.
+    public var isDestructive: Bool {
+        if tool == "press_key" {
+            let key = (stringArgs["key"] ?? "").lowercased()
+            let mods = Set((arrayArgs["modifiers"] ?? []).map { $0.lowercased() })
+            if key == "delete" || key == "backspace" {
+                return true
+            }
+            if mods.contains("cmd") && (key == "q" || key == "w" || key == "x") {
+                return true
+            }
+        }
+        if tool == "click_element" {
+            let label = (stringArgs["label"] ?? "").lowercased()
+            let risky = ["delete", "remove", "quit", "trash", "send", "submit", "merge", "pay", "buy", "confirm"]
+            if risky.contains(where: { label.contains($0) }) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -283,6 +316,117 @@ public enum NativeDesktopFastPath {
         }
 
         return nil
+    }
+
+    /// Deterministic multi-step fast path for 2–3 step spoken desktop chains
+    /// (e.g. `"open Safari and new tab"`, `"copy and switch to Slack"`, `"scroll down then click Send"`).
+    /// Inserts a brief `wait` settle step after `open_app` before executing subsequent steps.
+    /// Returns `nil` if any segment cannot be resolved deterministically so complex intents
+    /// fall cleanly through to the AI CUA planner.
+    public static func matchChain(_ spokenCommand: String) -> [NativeDesktopFastAction]? {
+        if let single = match(spokenCommand) {
+            return [single]
+        }
+
+        let trimmed = spokenCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Split on explicit chain connectors while avoiding splitting inside "google X and Y" / "type X and Y"
+        let lower = trimmed.lowercased()
+        let openEndedPrefixes = ["google ", "search for ", "search the web for ", "type ", "write "]
+        if openEndedPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return nil
+        }
+
+        let segments = splitChainSegments(trimmed)
+        guard segments.count >= 2, segments.count <= 3 else { return nil }
+
+        var actions: [NativeDesktopFastAction] = []
+        actions.reserveCapacity(segments.count + 1)
+        for (idx, seg) in segments.enumerated() {
+            guard let act = match(seg) else { return nil }
+            actions.append(act)
+            if act.tool == "open_app", idx + 1 < segments.count {
+                actions.append(NativeDesktopFastAction(tool: "wait", doubleArgs: ["seconds": 0.35]))
+            }
+        }
+        return actions.isEmpty ? nil : actions
+    }
+
+    /// Deterministic ranked Accessibility-label matcher for `"click <target>"` commands.
+    /// Strips spoken UI chrome suffixes (`"button"`, `"tab"`, `"icon"`, `"link"`, `"the "`)
+    /// and ranks exact -> prefix -> word-overlap -> normalized edit similarity.
+    public static func matchAccessibleLabel(_ spokenTarget: String, availableLabels: [String]) -> String? {
+        let cleaned = normalizeSpokenLabel(spokenTarget)
+        guard !cleaned.isEmpty, !availableLabels.isEmpty else { return nil }
+
+        // 1. Exact case-insensitive match
+        if let exact = availableLabels.first(where: { normalizeSpokenLabel($0) == cleaned }) {
+            return exact
+        }
+        // 2. Prefix match (prefer shortest matching visible label)
+        let prefixHits = availableLabels.filter { normalizeSpokenLabel($0).hasPrefix(cleaned) }
+        if let bestPrefix = prefixHits.min(by: { $0.count < $1.count }) {
+            return bestPrefix
+        }
+        // 3. Contains / word-overlap match
+        let spokenWords = Set(cleaned.split(separator: " ").map(String.init))
+        var bestMatch: String?
+        var bestScore: Double = 0.0
+        for label in availableLabels {
+            let norm = normalizeSpokenLabel(label)
+            guard !norm.isEmpty else { continue }
+            var score = ContextualTermTrie.normalizedSimilarity(cleaned, norm)
+            if norm.contains(cleaned) {
+                score = max(score, 0.85)
+            } else if !spokenWords.isEmpty {
+                let labelWords = Set(norm.split(separator: " ").map(String.init))
+                let overlap = spokenWords.intersection(labelWords).count
+                if overlap > 0 {
+                    let jaccard = Double(overlap) / Double(spokenWords.union(labelWords).count)
+                    score = max(score, 0.55 + jaccard * 0.40)
+                }
+            }
+            if score >= 0.72 && score > bestScore {
+                bestScore = score
+                bestMatch = label
+            }
+        }
+        return bestMatch
+    }
+
+    private static func splitChainSegments(_ text: String) -> [String] {
+        // Normalize connectors (", then ", " and then ", " then ", " and ") into a single sentinel.
+        let sentinel = "\u{001F}"
+        var working = text
+        let patterns = [
+            #"(?i),\s*and\s+then\s+"#,
+            #"(?i)\s+and\s+then\s+"#,
+            #"(?i),\s*then\s+"#,
+            #"(?i)\s+then\s+"#,
+            #"(?i),\s*and\s+"#,
+            #"(?i)\s+and\s+"#,
+        ]
+        for pattern in patterns {
+            working = working.replacingOccurrences(of: pattern, with: sentinel, options: .regularExpression)
+        }
+        return working
+            .components(separatedBy: sentinel)
+            .map { $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",.;"))) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func normalizeSpokenLabel(_ raw: String) -> String {
+        var s = raw
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        for prefix in ["the ", "that ", "this "] where s.hasPrefix(prefix) {
+            s = String(s.dropFirst(prefix.count))
+        }
+        for suffix in [" button", " tab", " icon", " link", " menu", " field", " item"] where s.hasSuffix(suffix) {
+            s = String(s.dropLast(suffix.count))
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

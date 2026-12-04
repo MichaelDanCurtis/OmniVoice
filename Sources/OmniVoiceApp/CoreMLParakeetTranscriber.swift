@@ -1,6 +1,7 @@
 import Accelerate
 import FluidAudio
 import Foundation
+import OmniVoiceCore
 
 /// Native CoreML / Apple Neural Engine Parakeet TDT v3 transcriber powered by `FluidAudio`.
 /// Runs directly in-process on Apple Silicon ANE without requiring the Python engine.
@@ -8,6 +9,7 @@ actor CoreMLParakeetTranscriber {
     static let shared = CoreMLParakeetTranscriber()
 
     private var manager: AsrManager?
+    private var cachedDecoderLayerCount: Int?
     private var loadingTask: Task<AsrManager, Error>?
     private let converter = AudioConverter(sampleRate: 16_000)
 
@@ -19,6 +21,7 @@ actor CoreMLParakeetTranscriber {
         loadingTask?.cancel()
         loadingTask = nil
         manager = nil
+        cachedDecoderLayerCount = nil
     }
 
     nonisolated var isModelCached: Bool {
@@ -94,7 +97,7 @@ actor CoreMLParakeetTranscriber {
         }
     }
 
-    func transcribe(samples16kHz: [Float]) async throws -> String {
+    func transcribe(samples16kHz: [Float], contextBiasTerms: [String] = []) async throws -> String {
         // Short-circuit ultra-short taps (< 0.15s) or digital silence before invoking ANE.
         guard samples16kHz.count >= 2_400 else { return "" }
         var peakAmplitude: Float = 0
@@ -105,9 +108,19 @@ actor CoreMLParakeetTranscriber {
         guard peakAmplitude >= 0.0015 else { return "" }
 
         let asrManager = try await loadedManager()
-        var decoderState = try TdtDecoderState(decoderLayers: await asrManager.decoderLayerCount)
+        let layerCount: Int
+        if let cached = cachedDecoderLayerCount {
+            layerCount = cached
+        } else {
+            let resolved = await asrManager.decoderLayerCount
+            cachedDecoderLayerCount = resolved
+            layerCount = resolved
+        }
+        var decoderState = try TdtDecoderState(decoderLayers: layerCount)
         let result = try await asrManager.transcribe(samples16kHz, decoderState: &decoderState)
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !contextBiasTerms.isEmpty else { return raw }
+        return ContextualTermTrie(terms: contextBiasTerms).snapTranscript(raw)
     }
 
     private func loadedManager() async throws -> AsrManager {

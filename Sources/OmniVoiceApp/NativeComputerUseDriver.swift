@@ -281,6 +281,12 @@ final class NativeComputerUseDriver {
             let lower = label.lowercased()
             matched = lastNodes.values.first(where: { $0.label.lowercased() == lower })
                 ?? lastNodes.values.first(where: { $0.label.lowercased().contains(lower) })
+            if matched == nil {
+                let allLabels = lastNodes.values.map(\.label)
+                if let fuzzyLabel = NativeDesktopFastPath.matchAccessibleLabel(label, availableLabels: allLabels) {
+                    matched = lastNodes.values.first(where: { $0.label == fuzzyLabel })
+                }
+            }
         }
         guard let node = matched else {
             return "Could not find UI element “\(label.isEmpty ? id : label)”"

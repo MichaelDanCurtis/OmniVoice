@@ -308,6 +308,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         commandModeController.onTranscribeAudio = sharedHandsFreeTranscribe
+        commandModeController.onSpeculativePartialAudio = { [weak self, weak model] samples16kHz in
+            guard let self, let model,
+                  !model.isServiceModeReady,
+                  model.preferences.asrProvider == .parakeetCoreMLANE else {
+                return ""
+            }
+            return try await self.coreMLParakeet.transcribe(samples16kHz: samples16kHz)
+        }
 
         // #7 Continuous Hands-Free Ember Walkie-Talkie Controller
         emberWalkieTalkieController.attach(model: model)
@@ -1833,10 +1841,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             let text: String
+            let biasTerms = activeSessionEphemeralVocabulary + model.preferences.dictionaryTerms
             if !samples16kHz.isEmpty {
-                text = try await coreMLParakeet.transcribe(samples16kHz: samples16kHz)
+                text = try await coreMLParakeet.transcribe(
+                    samples16kHz: samples16kHz,
+                    contextBiasTerms: biasTerms
+                )
             } else {
-                text = try await coreMLParakeet.transcribe(wavData: audio)
+                let raw = try await coreMLParakeet.transcribe(wavData: audio)
+                text = biasTerms.isEmpty ? raw : ContextualTermTrie(terms: biasTerms).snapTranscript(raw)
             }
             return TranscribeResult(text: text, provider: .parakeetCoreMLANE)
         }
@@ -3144,26 +3157,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Streams fast on-device partial transcripts during Parakeet CoreML ANE dictation
     /// so both the live caption HUD and "Live type draft into cursor" update in real time.
+    /// Uses an adaptive 260 ms tick with an energy-delta gate so silent pauses consume 0% ANE
+    /// while active speech stays within ~260 ms of release (maximizing 0 ms final-reuse hits).
     private func startCoreMLParakeetLivePartials(model: AppModel) {
         coreMLPartialTask?.cancel()
         lastCoreMLPartialRawText = ""
         lastCoreMLPartialSampleCount16kHz = 0
         coreMLPartialTask = Task { @MainActor [weak self, weak model] in
             var lastSampleCount = 0
+            var lastDecodedSampleCount16kHz = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(650))
+                try? await Task.sleep(for: .milliseconds(260))
                 guard !Task.isCancelled, let self, let model, model.session.state == .listening else {
                     break
                 }
                 let snapshot = await self.audioCapture.snapshotFloat16kHzAsync()
                 guard !Task.isCancelled, model.session.state == .listening else { break }
-                guard snapshot.rawSampleCount > lastSampleCount, snapshot.samples.count >= 4_800 else {
+                guard snapshot.rawSampleCount > lastSampleCount, snapshot.samples.count >= 4_000 else {
                     continue
                 }
+
+                // Energy-delta gate: if we already decoded an earlier partial and the newly captured
+                // tail contains only background silence, skip redundant ANE re-decoding.
+                if lastDecodedSampleCount16kHz > 0, snapshot.samples.count > lastDecodedSampleCount16kHz {
+                    let deltaCount = snapshot.samples.count - lastDecodedSampleCount16kHz
+                    var deltaPeak: Float = 0
+                    snapshot.samples.withUnsafeBufferPointer { buf in
+                        if let base = buf.baseAddress {
+                            vDSP_maxmgv(
+                                base.advanced(by: lastDecodedSampleCount16kHz),
+                                1,
+                                &deltaPeak,
+                                vDSP_Length(deltaCount)
+                            )
+                        }
+                    }
+                    if deltaPeak < 0.008 {
+                        lastSampleCount = snapshot.rawSampleCount
+                        continue
+                    }
+                }
+
                 lastSampleCount = snapshot.rawSampleCount
                 do {
-                    let partial = try await self.coreMLParakeet.transcribe(samples16kHz: snapshot.samples)
+                    let biasTerms = self.activeSessionEphemeralVocabulary + model.preferences.dictionaryTerms
+                    let partial = try await self.coreMLParakeet.transcribe(
+                        samples16kHz: snapshot.samples,
+                        contextBiasTerms: biasTerms
+                    )
                     guard !Task.isCancelled, model.session.state == .listening else { break }
+                    lastDecodedSampleCount16kHz = snapshot.samples.count
                     let cleanedRawPartial = partial.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanedRawPartial.isEmpty {
                         self.lastCoreMLPartialRawText = cleanedRawPartial

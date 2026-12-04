@@ -61,6 +61,9 @@ const CODEC_N_FFT: usize = 1280;
 const CODEC_HOP_LEN: usize = 320;
 
 const DEFAULT_IDLE_UNLOAD_SECONDS: u64 = 900;
+const PREFIX_CACHE_CAPACITY: usize = 8;
+const TRIE_ROOT_BOOST: f32 = 1.1;
+const TRIE_CONTINUATION_BOOST: f32 = 2.6;
 
 #[derive(Debug, Error)]
 pub enum Lfm3AudioError {
@@ -147,15 +150,283 @@ enum GenMode {
     Interleaved,
 }
 
+#[derive(Debug, Clone)]
+enum DecoderInputSlot {
+    InputIds,
+    AttentionMask,
+    PositionIds,
+    LogitsToKeep,
+    AudioFeatures,
+    AudioOutCodes,
+    ImageFeatures,
+    VideoFeatures,
+    Cache(usize),
+}
+
 struct DecoderMetadata {
-    input_names: Vec<String>,
+    input_plan: Vec<(String, DecoderInputSlot)>,
+    cache_slot_count: usize,
     hidden_dim: usize,
-    present_to_past: Vec<(String, String)>,
+    present_to_cache_slot: Vec<(String, usize)>,
     keep_one_tensor: Tensor<i64>,
     empty_audio_features: Tensor<f32>,
     empty_image_features: Tensor<f32>,
     empty_video_features: Tensor<f32>,
     empty_audio_out_codes: Tensor<i64>,
+}
+
+/// Owned snapshot of an ONNX KV/convolution cache tensor for cross-turn prefix reuse.
+#[derive(Clone)]
+enum CachedTensor {
+    Float32 { shape: Vec<usize>, data: Vec<f32> },
+    Float16 { shape: Vec<usize>, data: Vec<f16> },
+    Int64 { shape: Vec<usize>, data: Vec<i64> },
+}
+
+impl CachedTensor {
+    fn from_dyn_value(val: &DynValue) -> Result<Self, Lfm3AudioError> {
+        match val.dtype() {
+            ValueType::Tensor {
+                ty: TensorElementType::Float32,
+                ..
+            } => {
+                let (shape, data) = val
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+                let dims = shape.iter().map(|&d| d.max(0) as usize).collect();
+                Ok(Self::Float32 {
+                    shape: dims,
+                    data: data.to_vec(),
+                })
+            }
+            ValueType::Tensor {
+                ty: TensorElementType::Float16,
+                ..
+            } => {
+                let (shape, data) = val
+                    .try_extract_tensor::<f16>()
+                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+                let dims = shape.iter().map(|&d| d.max(0) as usize).collect();
+                Ok(Self::Float16 {
+                    shape: dims,
+                    data: data.to_vec(),
+                })
+            }
+            ValueType::Tensor {
+                ty: TensorElementType::Int64,
+                ..
+            } => {
+                let (shape, data) = val
+                    .try_extract_tensor::<i64>()
+                    .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+                let dims = shape.iter().map(|&d| d.max(0) as usize).collect();
+                Ok(Self::Int64 {
+                    shape: dims,
+                    data: data.to_vec(),
+                })
+            }
+            other => Err(Lfm3AudioError::Onnx(format!(
+                "unsupported prefix-cache dtype: {other:?}"
+            ))),
+        }
+    }
+
+    fn to_dyn_value(&self) -> Result<DynValue, Lfm3AudioError> {
+        match self {
+            Self::Float32 { shape, data } => Tensor::from_array((shape.clone(), data.clone()))
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))
+                .map(|t| t.into_dyn()),
+            Self::Float16 { shape, data } => Tensor::from_array((shape.clone(), data.clone()))
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))
+                .map(|t| t.into_dyn()),
+            Self::Int64 { shape, data } => Tensor::from_array((shape.clone(), data.clone()))
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))
+                .map(|t| t.into_dyn()),
+        }
+    }
+}
+
+struct PrefixCacheEntry {
+    prefix_ids: Vec<i64>,
+    tensors: Vec<Option<CachedTensor>>,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct PrefixStateCache {
+    entries: Vec<PrefixCacheEntry>,
+    clock: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl PrefixStateCache {
+    fn restore(&mut self, prefix_ids: &[i64]) -> Result<Option<Vec<Option<DynValue>>>, Lfm3AudioError> {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.prefix_ids == prefix_ids) {
+            self.clock += 1;
+            self.hits += 1;
+            entry.last_used_seq = self.clock;
+            let mut restored = Vec::with_capacity(entry.tensors.len());
+            for slot in &entry.tensors {
+                match slot {
+                    Some(ct) => restored.push(Some(ct.to_dyn_value()?)),
+                    None => restored.push(None),
+                }
+            }
+            return Ok(Some(restored));
+        }
+        self.misses += 1;
+        Ok(None)
+    }
+
+    fn insert(
+        &mut self,
+        prefix_ids: Vec<i64>,
+        caches: &[Option<DynValue>],
+    ) -> Result<(), Lfm3AudioError> {
+        let mut tensors = Vec::with_capacity(caches.len());
+        for slot in caches {
+            match slot {
+                Some(v) => tensors.push(Some(CachedTensor::from_dyn_value(v)?)),
+                None => tensors.push(None),
+            }
+        }
+        self.clock += 1;
+        let seq = self.clock;
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.prefix_ids == prefix_ids) {
+            existing.tensors = tensors;
+            existing.last_used_seq = seq;
+            return Ok(());
+        }
+        if self.entries.len() >= PREFIX_CACHE_CAPACITY {
+            if let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_seq)
+            {
+                self.entries.swap_remove(evict_idx);
+            }
+        }
+        self.entries.push(PrefixCacheEntry {
+            prefix_ids,
+            tensors,
+            last_used_seq: seq,
+        });
+        Ok(())
+    }
+}
+
+/// Deterministic subword prefix-trie for zero-overhead decode-time vocabulary biasing.
+/// Keeps custom terms (code identifiers, brands, UI labels) out of the static system prompt
+/// so the tri-hybrid prefix KV/conv cache stays warm while boosting exact spellings inside argmax.
+#[derive(Default)]
+struct TrieNode {
+    children: Vec<(i64, usize)>,
+}
+
+struct VocabTrieBiaser {
+    nodes: Vec<TrieNode>,
+    active_states: Vec<(usize, usize)>, // (node_idx, depth)
+    scratch_bonuses: Vec<(usize, f32)>,
+}
+
+impl VocabTrieBiaser {
+    fn from_terms(tokenizer: &Tokenizer, terms: &[String]) -> Option<Self> {
+        if terms.is_empty() {
+            return None;
+        }
+        let mut nodes = vec![TrieNode::default()];
+        let encode_opts = EncodeOptions::no_specials();
+        let mut inserted_any = false;
+
+        for raw in terms.iter().take(64) {
+            let trimmed = raw.trim();
+            if trimmed.len() < 3 {
+                continue;
+            }
+            // Insert both bare and leading-space forms so BPE tokenizers match mid-sentence tokens.
+            let forms = [trimmed.to_string(), format!(" {trimmed}")];
+            for form in &forms {
+                if let Ok(encodings) = tokenizer.encode(form.as_str(), &encode_opts).wait() {
+                    if let Some(first) = encodings.first() {
+                        let ids: Vec<i64> = first.ids().iter().map(|t| t.id() as i64).collect();
+                        if ids.is_empty() || ids.len() > 16 {
+                            continue;
+                        }
+                        let mut cur = 0usize;
+                        for &tid in &ids {
+                            if let Some(&(_, next_idx)) =
+                                nodes[cur].children.iter().find(|&&(k, _)| k == tid)
+                            {
+                                cur = next_idx;
+                            } else {
+                                let next_idx = nodes.len();
+                                nodes.push(TrieNode::default());
+                                nodes[cur].children.push((tid, next_idx));
+                                cur = next_idx;
+                            }
+                        }
+                        inserted_any = true;
+                    }
+                }
+            }
+        }
+
+        if !inserted_any {
+            return None;
+        }
+
+        Some(Self {
+            nodes,
+            active_states: vec![(0, 0)],
+            scratch_bonuses: Vec::with_capacity(64),
+        })
+    }
+
+    fn next_bonuses(&mut self) -> &[(usize, f32)] {
+        self.scratch_bonuses.clear();
+        for &(node_idx, depth) in &self.active_states {
+            let boost = if depth == 0 {
+                TRIE_ROOT_BOOST
+            } else {
+                TRIE_CONTINUATION_BOOST
+            };
+            for &(tid, _) in &self.nodes[node_idx].children {
+                if let Ok(idx) = usize::try_from(tid) {
+                    if let Some(existing) =
+                        self.scratch_bonuses.iter_mut().find(|(k, _)| *k == idx)
+                    {
+                        if boost > existing.1 {
+                            existing.1 = boost;
+                        }
+                    } else {
+                        self.scratch_bonuses.push((idx, boost));
+                    }
+                }
+            }
+        }
+        &self.scratch_bonuses
+    }
+
+    fn advance(&mut self, emitted_token: i64) {
+        let mut next_states: Vec<(usize, usize)> = Vec::with_capacity(self.active_states.len() + 1);
+        next_states.push((0, 0));
+        for &(node_idx, depth) in &self.active_states {
+            if let Some(&(_, child_idx)) = self.nodes[node_idx]
+                .children
+                .iter()
+                .find(|&&(k, _)| k == emitted_token)
+            {
+                if !self.nodes[child_idx].children.is_empty()
+                    && !next_states.iter().any(|&(n, _)| n == child_idx)
+                {
+                    next_states.push((child_idx, depth + 1));
+                }
+            }
+        }
+        self.active_states = next_states;
+    }
 }
 
 struct SparseMelFilter {
@@ -172,6 +443,7 @@ struct LoadedModel {
     vision_encoder: Option<Session>, // lazy-loaded only when image input is provided
     decoder: Session,
     decoder_meta: DecoderMetadata,
+    prefix_cache: PrefixStateCache,
     depth_decoder: Option<Session>,  // lazy-loaded only when TTS/audio generation runs
     codec_decoder: Option<Session>,  // lazy-loaded only when 24 kHz WAV synthesis runs
     tokenizer: Tokenizer,
@@ -295,12 +567,10 @@ impl Lfm3AudioRuntime {
         let style_lower = req.style.trim().to_ascii_lowercase();
         let is_raw = style_lower == "raw";
 
-        let system_prompt = build_dictation_system_prompt(
-            &style_lower,
-            req.language.as_deref(),
-            &req.vocabulary,
-            &req.app_context,
-        );
+        // Keep the system prompt strictly static so the tri-hybrid KV/conv prefix cache hits on
+        // every consecutive dictation turn; pass dynamic app context/vocab in the short user suffix
+        // AND bias exact spellings deterministically inside greedy argmax via `VocabTrieBiaser`.
+        let system_prompt = build_dictation_static_system_prompt(&style_lower, req.language.as_deref());
 
         let mut guard = self.inner.lock().expect("lfm3 mutex poisoned");
         let loaded = Self::ensure_loaded(&mut guard, models)?;
@@ -312,22 +582,27 @@ impl Lfm3AudioRuntime {
             "<|audio|>"
         };
 
-        let prompt = if is_raw {
-            format_chat_prompt(&system_prompt, Some(audio_tag), &[], None)
+        let user_content = if is_raw {
+            audio_tag.to_string()
         } else {
-            format_chat_prompt(&system_prompt, Some(audio_tag), &[], Some("<think></think>"))
+            build_dictation_user_turn(audio_tag, &req.vocabulary, &req.app_context)
         };
+        let prefill = if is_raw { None } else { Some("<think></think>") };
+        let (prefix_prompt, suffix_prompt) =
+            format_chat_prompt_parts(&system_prompt, Some(&user_content), &[], prefill);
 
         let max_tokens = req.max_tokens.unwrap_or(512).clamp(32, 1024);
         let gen = run_generation_on_loaded(
             loaded,
-            &prompt,
+            &prefix_prompt,
+            &suffix_prompt,
             Some(&samples),
             None,
             max_tokens,
             None,
             true,
             true,
+            &req.vocabulary,
         )?;
         loaded.last_used = Instant::now();
         self.sync_status_cache(&guard);
@@ -392,17 +667,23 @@ impl Lfm3AudioRuntime {
             "<|audio|>"
         };
 
-        let prompt =
-            format_chat_prompt(&system_prompt, Some(audio_tag), &[], Some("<think></think>"));
+        let (prefix_prompt, suffix_prompt) = format_chat_prompt_parts(
+            &system_prompt,
+            Some(audio_tag),
+            &[],
+            Some("<think></think>"),
+        );
         let gen = run_generation_on_loaded(
             loaded,
-            &prompt,
+            &prefix_prompt,
+            &suffix_prompt,
             Some(&samples),
             None,
             512,
             None,
             true,
             true,
+            &[],
         )?;
         let translated_text = sanitize_model_text(&gen.text);
 
@@ -411,7 +692,7 @@ impl Lfm3AudioRuntime {
                 "Perform TTS in {target_name} using a {} voice.",
                 normalize_voice(voice)
             );
-            let tts_prompt = format_chat_prompt(
+            let (tts_prefix, tts_suffix) = format_chat_prompt_parts(
                 &tts_sys,
                 Some(&translated_text),
                 &[],
@@ -419,13 +700,15 @@ impl Lfm3AudioRuntime {
             );
             let tts_gen = run_generation_on_loaded(
                 loaded,
-                &tts_prompt,
+                &tts_prefix,
+                &tts_suffix,
                 None,
                 None,
                 512,
                 Some(GenMode::Audio),
                 false,
                 false,
+                &[],
             )?;
             if !tts_gen.audio_frames.is_empty() {
                 let wave = decode_codec_frames(loaded, &tts_gen.audio_frames)?;
@@ -467,7 +750,8 @@ impl Lfm3AudioRuntime {
             "Perform TTS in {lang_name} using a {} voice.",
             normalize_voice(voice)
         );
-        let prompt = format_chat_prompt(&sys, Some(trimmed), &[], Some("<|audio_start|>"));
+        let (prefix_prompt, suffix_prompt) =
+            format_chat_prompt_parts(&sys, Some(trimmed), &[], Some("<|audio_start|>"));
 
         let mut guard = self.inner.lock().expect("lfm3 mutex poisoned");
         let loaded = Self::ensure_loaded(&mut guard, models)?;
@@ -475,13 +759,15 @@ impl Lfm3AudioRuntime {
 
         let gen = run_generation_on_loaded(
             loaded,
-            &prompt,
+            &prefix_prompt,
+            &suffix_prompt,
             None,
             None,
             512,
             Some(GenMode::Audio),
             false,
             false,
+            &[],
         )?;
         if gen.audio_frames.is_empty() {
             loaded.last_used = Instant::now();
@@ -552,22 +838,13 @@ impl Lfm3AudioRuntime {
         ];
         all_tools.extend(extra_tools.iter().cloned());
 
-        let mut sys = String::from(
-            "You are OmniCadence's fast on-device voice/vision assistant and smart router.\n\
+        // Keep the system+tools block 100% static so the ~300-token router prefix is prefilled
+        // ONCE and restored from `prefix_cache` on every subsequent turn. Dynamic memory/vocab
+        // context travels in the short user suffix + deterministic `VocabTrieBiaser`.
+        let sys = "You are OmniCadence's fast on-device voice/vision assistant and smart router.\n\
              - Answer simple factual questions, quick definitions, image/screen readings, short translations, greetings, or everyday conversational turns concisely.\n\
              - If the user asks you to remember a preference, fact, or project detail, call `remember_memory`.\n\
-             - If the user asks for coding, debugging, complex multi-step reasoning, architecture comparison, live web search, current events, multi-step UI automation, or mentions Claude/Codex/Gemini/Ember, call `escalate_to_heavy_llm` instead of guessing.",
-        );
-        if let Some(mem) = memory_context.map(str::trim).filter(|s| !s.is_empty()) {
-            sys.push_str("\n\nRelevant saved memories:\n");
-            sys.push_str(mem);
-        }
-        if !vocabulary.is_empty() {
-            let vocab_list: Vec<&str> = vocabulary.iter().take(40).map(|s| s.as_str()).collect();
-            sys.push_str("\nCustom vocabulary spellings: ");
-            sys.push_str(&vocab_list.join(", "));
-            sys.push('.');
-        }
+             - If the user asks for coding, debugging, complex multi-step reasoning, architecture comparison, live web search, current events, multi-step UI automation, or mentions Claude/Codex/Gemini/Kimi/GLM/Ember, call `escalate_to_heavy_llm` instead of guessing.";
 
         let mut guard = self.inner.lock().expect("lfm3 mutex poisoned");
         let loaded = Self::ensure_loaded(&mut guard, models)?;
@@ -598,6 +875,13 @@ impl Lfm3AudioRuntime {
         let user_text = text_prompt.map(str::trim).filter(|s| !s.is_empty());
 
         let mut user_parts: Vec<String> = Vec::new();
+        if let Some(mem) = memory_context.map(str::trim).filter(|s| !s.is_empty()) {
+            user_parts.push(format!("[Saved memories]\n{mem}"));
+        }
+        if !vocabulary.is_empty() {
+            let vocab_list: Vec<&str> = vocabulary.iter().take(32).map(|s| s.as_str()).collect();
+            user_parts.push(format!("[Vocabulary: {}]", vocab_list.join(", ")));
+        }
         if has_image {
             user_parts.push(image_tag.to_string());
         }
@@ -612,19 +896,22 @@ impl Lfm3AudioRuntime {
         let mode_prefill = if speak {
             Some("<|mixed_start|>")
         } else {
-            None
+            Some("<think></think>")
         };
-        let prompt = format_chat_prompt(&sys, Some(&user_content), &all_tools, mode_prefill);
+        let (prefix_prompt, suffix_prompt) =
+            format_chat_prompt_parts(sys, Some(&user_content), &all_tools, mode_prefill);
 
         let gen = run_generation_on_loaded(
             loaded,
-            &prompt,
+            &prefix_prompt,
+            &suffix_prompt,
             samples.as_deref(),
             if has_image { image_bytes } else { None },
             384,
             None,
             !speak,
             true,
+            vocabulary,
         )?;
 
         let (cleaned_text, calls) = parse_lfm3_tool_calls(&gen.text);
@@ -686,17 +973,19 @@ impl Lfm3AudioRuntime {
                     "Perform TTS in American English using a {} voice.",
                     normalize_voice(voice)
                 );
-                let tts_prompt =
-                    format_chat_prompt(&tts_sys, Some(&answer), &[], Some("<|audio_start|>"));
+                let (tts_prefix, tts_suffix) =
+                    format_chat_prompt_parts(&tts_sys, Some(&answer), &[], Some("<|audio_start|>"));
                 if let Ok(tts_gen) = run_generation_on_loaded(
                     loaded,
-                    &tts_prompt,
+                    &tts_prefix,
+                    &tts_suffix,
                     None,
                     None,
                     384,
                     Some(GenMode::Audio),
                     false,
                     false,
+                    &[],
                 ) {
                     if !tts_gen.audio_frames.is_empty() {
                         if let Ok(wave) = decode_codec_frames(loaded, &tts_gen.audio_frames) {
@@ -804,11 +1093,31 @@ fn load_tokenizer_compat(path: &Path) -> Result<Tokenizer, Lfm3AudioError> {
 }
 
 fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<DecoderMetadata, Lfm3AudioError> {
-    let input_names: Vec<String> = decoder
-        .inputs()
-        .iter()
-        .map(|i| i.name().to_string())
-        .collect();
+    let mut input_plan: Vec<(String, DecoderInputSlot)> = Vec::new();
+    let mut cache_name_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut next_cache_slot = 0usize;
+
+    for inlet in decoder.inputs() {
+        let name = inlet.name().to_string();
+        let slot = match name.as_str() {
+            "input_ids" => DecoderInputSlot::InputIds,
+            "attention_mask" => DecoderInputSlot::AttentionMask,
+            "position_ids" => DecoderInputSlot::PositionIds,
+            "logits_to_keep" => DecoderInputSlot::LogitsToKeep,
+            "audio_features" => DecoderInputSlot::AudioFeatures,
+            "audio_out_codes" => DecoderInputSlot::AudioOutCodes,
+            "image_features" => DecoderInputSlot::ImageFeatures,
+            "video_features" => DecoderInputSlot::VideoFeatures,
+            _ => {
+                let idx = next_cache_slot;
+                next_cache_slot += 1;
+                cache_name_to_slot.insert(name.clone(), idx);
+                DecoderInputSlot::Cache(idx)
+            }
+        };
+        input_plan.push((name, slot));
+    }
+
     let hidden_dim = decoder
         .outputs()
         .iter()
@@ -818,12 +1127,14 @@ fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<De
             _ => None,
         })
         .unwrap_or(2048) as usize;
-    let present_to_past: Vec<(String, String)> = decoder
+    let present_to_cache_slot: Vec<(String, usize)> = decoder
         .outputs()
         .iter()
         .filter_map(|o| {
             let name = o.name();
-            cache_input_name(name).map(|past| (name.to_string(), past))
+            let past = cache_input_name(name)?;
+            let slot = *cache_name_to_slot.get(&past)?;
+            Some((name.to_string(), slot))
         })
         .collect();
 
@@ -839,9 +1150,10 @@ fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<De
         .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
 
     Ok(DecoderMetadata {
-        input_names,
+        input_plan,
+        cache_slot_count: next_cache_slot,
         hidden_dim,
-        present_to_past,
+        present_to_cache_slot,
         keep_one_tensor,
         empty_audio_features,
         empty_image_features,
@@ -882,6 +1194,7 @@ fn load_onnx_bundle(provider_id: &str, model_dir: &Path) -> Result<LoadedModel, 
         vision_encoder: None,
         decoder,
         decoder_meta,
+        prefix_cache: PrefixStateCache::default(),
         depth_decoder: None,
         codec_decoder: None,
         tokenizer,
@@ -1024,13 +1337,15 @@ struct GeneratedOutput {
 
 fn run_generation_on_loaded(
     model: &mut LoadedModel,
-    prompt_text: &str,
+    prefix_prompt: &str,
+    suffix_prompt: &str,
     audio_samples_16k: Option<&[f32]>,
     image_bytes: Option<&[u8]>,
     max_new_tokens: usize,
     explicit_mode: Option<GenMode>,
     suppress_mixed: bool,
     suppress_audio_out: bool,
+    vocabulary: &[String],
 ) -> Result<GeneratedOutput, Lfm3AudioError> {
     // 1a. Lazy-load audio_encoder and encode audio if present -> audio_features [n_audio_tokens, audio_feat_dim]
     let (audio_features, n_audio_tokens) = if let Some(samples) = audio_samples_16k {
@@ -1086,21 +1401,37 @@ fn run_generation_on_loaded(
         (Vec::new(), 0)
     };
 
-    // 2. Tokenize prompt and expand `<|audio|>` and `<|image|>` placeholders
+    // 2. Tokenize static prefix and dynamic suffix separately so the static system+tools prefix
+    //    can be restored directly from `model.prefix_cache` without re-running ONNX prefill.
     let encode_opts = EncodeOptions::no_specials();
-    let encodings = model
+    let prefix_ids: Vec<i64> = if prefix_prompt.is_empty() {
+        Vec::new()
+    } else {
+        let enc = model
+            .tokenizer
+            .encode(prefix_prompt, &encode_opts)
+            .wait()
+            .map_err(|e| Lfm3AudioError::Tokenizer(e.to_string()))?;
+        enc.first()
+            .map(|e| e.ids().iter().map(|t| t.id() as i64).collect())
+            .unwrap_or_default()
+    };
+
+    let suffix_enc = model
         .tokenizer
-        .encode(prompt_text, &encode_opts)
+        .encode(suffix_prompt, &encode_opts)
         .wait()
         .map_err(|e| Lfm3AudioError::Tokenizer(e.to_string()))?;
-    let raw_ids = encodings
+    let raw_suffix_ids = suffix_enc
         .first()
         .ok_or_else(|| Lfm3AudioError::Tokenizer("tokenizer returned empty encoding".to_string()))?
         .ids();
-    let mut ids: Vec<i64> = Vec::with_capacity(raw_ids.len() + n_audio_tokens + n_image_tokens);
+
+    let mut suffix_ids: Vec<i64> =
+        Vec::with_capacity(raw_suffix_ids.len() + n_audio_tokens + n_image_tokens);
     let mut replaced_clips = 0usize;
     let mut replaced_images = 0usize;
-    for tok in raw_ids {
+    for tok in raw_suffix_ids {
         let tid = tok.id() as i64;
         if tid == TOK_AUDIO {
             if n_audio_tokens == 0 {
@@ -1109,7 +1440,7 @@ fn run_generation_on_loaded(
                 ));
             }
             for _ in 0..n_audio_tokens {
-                ids.push(TOK_AUDIO);
+                suffix_ids.push(TOK_AUDIO);
             }
             replaced_clips += 1;
         } else if tid == TOK_IMAGE {
@@ -1119,11 +1450,11 @@ fn run_generation_on_loaded(
                 ));
             }
             for _ in 0..n_image_tokens {
-                ids.push(TOK_IMAGE);
+                suffix_ids.push(TOK_IMAGE);
             }
             replaced_images += 1;
         } else {
-            ids.push(tid);
+            suffix_ids.push(tid);
         }
     }
     if n_audio_tokens > 0 && replaced_clips == 0 {
@@ -1141,53 +1472,25 @@ fn run_generation_on_loaded(
     let mut mode = match explicit_mode {
         Some(m) => {
             match m {
-                GenMode::Audio if ids.last().copied() != Some(TOK_AUDIO_START) => {
-                    ids.push(TOK_AUDIO_START);
+                GenMode::Audio if suffix_ids.last().copied() != Some(TOK_AUDIO_START) => {
+                    suffix_ids.push(TOK_AUDIO_START);
                 }
-                GenMode::Interleaved if ids.last().copied() != Some(TOK_MIXED_START) => {
-                    ids.push(TOK_MIXED_START);
+                GenMode::Interleaved if suffix_ids.last().copied() != Some(TOK_MIXED_START) => {
+                    suffix_ids.push(TOK_MIXED_START);
                 }
                 _ => {}
             }
             m
         }
-        None => match ids.last().copied() {
+        None => match suffix_ids.last().copied() {
             Some(TOK_AUDIO_START) | Some(TOK_AUDIO_OUT) => GenMode::Audio,
             Some(TOK_MIXED_START) => GenMode::Interleaved,
             _ => GenMode::Text,
         },
     };
 
-    // 4. Initialize decoder caches
-    let mut caches = init_decoder_caches(&model.decoder)?;
-    let mut past_len: usize = 0;
-    let audio_feat_dim = model.audio_feat_dim;
-    let needs_hidden_states = !suppress_audio_out || mode != GenMode::Text;
-
-    let prefill_out = run_decoder_step(
-        &mut model.decoder,
-        &model.decoder_meta,
-        &mut caches,
-        &ids,
-        past_len,
-        &audio_features,
-        n_audio_tokens,
-        audio_feat_dim,
-        &image_features,
-        n_image_tokens,
-        &[],
-        needs_hidden_states,
-    )?;
-    past_len += ids.len();
-    let mut last_logits = prefill_out.last_logits;
-    let mut last_hidden = prefill_out.last_hidden;
-
-    // 5. Generation loop
-    let mut text_tokens: Vec<u32> = Vec::new();
-    let mut text_history: VecDeque<i64> = VecDeque::with_capacity(32);
-    let mut audio_frames: Vec<[i64; NUM_CODEBOOKS]> = Vec::new();
-    let mut audio_history: VecDeque<[i64; NUM_CODEBOOKS]> = VecDeque::with_capacity(128);
-
+    // 4. Build optional deterministic vocabulary prefix-trie biaser and suppress list
+    let mut vocab_trie = VocabTrieBiaser::from_terms(&model.tokenizer, vocabulary);
     let mut suppress: Vec<i64> = vec![TOK_AUDIO, TOK_AUDIO_OUT, TOK_PAD];
     if suppress_mixed {
         suppress.push(TOK_MIXED_START);
@@ -1196,7 +1499,72 @@ fn run_generation_on_loaded(
         suppress.push(TOK_AUDIO_START);
     }
 
-    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (loaded_seed_mix(&ids));
+    // 5. Restore or prime the static system+tools prefix KV/conv cache
+    let audio_feat_dim = model.audio_feat_dim;
+    let mut past_len: usize = 0;
+    let mut caches = if !prefix_ids.is_empty() {
+        if let Some(restored) = model.prefix_cache.restore(&prefix_ids)? {
+            past_len = prefix_ids.len();
+            restored
+        } else {
+            let mut fresh = init_decoder_caches(&model.decoder, &model.decoder_meta)?;
+            let _ = run_decoder_step(
+                &mut model.decoder,
+                &model.decoder_meta,
+                &mut fresh,
+                &prefix_ids,
+                0,
+                &[],
+                0,
+                audio_feat_dim,
+                &[],
+                0,
+                &[],
+                false,
+                None,
+            )?;
+            model.prefix_cache.insert(prefix_ids.clone(), &fresh)?;
+            past_len = prefix_ids.len();
+            fresh
+        }
+    } else {
+        init_decoder_caches(&model.decoder, &model.decoder_meta)?
+    };
+
+    // 6. Prefill ONLY the dynamic suffix (user turn + audio/image + assistant prefill)
+    let needs_hidden_states = !suppress_audio_out || mode != GenMode::Text;
+    let initial_bonuses = vocab_trie
+        .as_mut()
+        .map(|t| t.next_bonuses())
+        .unwrap_or(&[]);
+    let prefill_out = run_decoder_step(
+        &mut model.decoder,
+        &model.decoder_meta,
+        &mut caches,
+        &suffix_ids,
+        past_len,
+        &audio_features,
+        n_audio_tokens,
+        audio_feat_dim,
+        &image_features,
+        n_image_tokens,
+        &[],
+        needs_hidden_states,
+        Some(GreedySampleSpec {
+            suppress: &suppress,
+            bonuses: initial_bonuses,
+        }),
+    )?;
+    past_len += suffix_ids.len();
+    let mut next_sampled_tok = prefill_out.sampled_token;
+    let mut last_hidden = prefill_out.last_hidden;
+
+    // 7. Generation loop (zero-copy greedy argmax + indexed cache slots)
+    let mut text_tokens: Vec<u32> = Vec::new();
+    let mut audio_frames: Vec<[i64; NUM_CODEBOOKS]> = Vec::new();
+    let mut audio_history: VecDeque<[i64; NUM_CODEBOOKS]> = VecDeque::with_capacity(128);
+
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ loaded_seed_mix(&suffix_ids);
     let mut slots_left = INTERLEAVED_N_TEXT;
     let mut speaking = false;
     let mut text_done = false;
@@ -1235,11 +1603,10 @@ fn run_generation_on_loaded(
                 finished = true;
             }
         } else {
-            let tok = sample_text_greedy(&last_logits, &text_history, 1.0, &suppress);
-            if text_history.len() >= 32 {
-                text_history.pop_front();
+            let tok = next_sampled_tok;
+            if let Some(trie) = vocab_trie.as_mut() {
+                trie.advance(tok);
             }
-            text_history.push_back(tok);
 
             if tok == TOK_TEXT_END {
                 if interleaving {
@@ -1280,6 +1647,15 @@ fn run_generation_on_loaded(
         }
 
         let step_needs_hidden = !suppress_audio_out || mode != GenMode::Text;
+        let next_will_sample_text = !(mode == GenMode::Audio || (interleaving && speaking));
+        let bonuses = if next_will_sample_text {
+            vocab_trie
+                .as_mut()
+                .map(|t| t.next_bonuses())
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
         let step_out = run_decoder_step(
             &mut model.decoder,
             &model.decoder_meta,
@@ -1293,9 +1669,17 @@ fn run_generation_on_loaded(
             0,
             &next_codes,
             step_needs_hidden,
+            if next_will_sample_text {
+                Some(GreedySampleSpec {
+                    suppress: &suppress,
+                    bonuses,
+                })
+            } else {
+                None
+            },
         )?;
         past_len += 1;
-        last_logits = step_out.last_logits;
+        next_sampled_tok = step_out.sampled_token;
         last_hidden = step_out.last_hidden;
     }
 
@@ -1310,8 +1694,13 @@ fn run_generation_on_loaded(
     })
 }
 
+struct GreedySampleSpec<'a> {
+    suppress: &'a [i64],
+    bonuses: &'a [(usize, f32)],
+}
+
 struct DecoderStepOutput {
-    last_logits: Vec<f32>,
+    sampled_token: i64,
     last_hidden: Vec<f32>,
 }
 
@@ -1325,10 +1714,23 @@ fn cache_input_name(output_name: &str) -> Option<String> {
     None
 }
 
-fn init_decoder_caches(session: &Session) -> Result<HashMap<String, DynValue>, Lfm3AudioError> {
-    let mut map = HashMap::new();
+fn init_decoder_caches(
+    session: &Session,
+    meta: &DecoderMetadata,
+) -> Result<Vec<Option<DynValue>>, Lfm3AudioError> {
+    let mut slots: Vec<Option<DynValue>> = (0..meta.cache_slot_count).map(|_| None).collect();
+    let mut name_to_slot: HashMap<&str, usize> = HashMap::with_capacity(meta.cache_slot_count);
+    for (name, slot) in &meta.input_plan {
+        if let DecoderInputSlot::Cache(idx) = slot {
+            name_to_slot.insert(name.as_str(), *idx);
+        }
+    }
+
     for inlet in session.inputs() {
         let name = inlet.name();
+        let Some(&slot_idx) = name_to_slot.get(name) else {
+            continue;
+        };
         if !name.starts_with("past") {
             continue;
         }
@@ -1379,15 +1781,16 @@ fn init_decoder_caches(session: &Session) -> Result<HashMap<String, DynValue>, L
                 )));
             }
         };
-        map.insert(name.to_string(), dyn_val);
+        slots[slot_idx] = Some(dyn_val);
     }
-    Ok(map)
+    Ok(slots)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_decoder_step(
     decoder: &mut Session,
     meta: &DecoderMetadata,
-    caches: &mut HashMap<String, DynValue>,
+    caches: &mut [Option<DynValue>],
     ids: &[i64],
     past_len: usize,
     audio_features: &[f32],
@@ -1397,6 +1800,7 @@ fn run_decoder_step(
     image_token_count: usize,
     audio_out_codes: &[[i64; NUM_CODEBOOKS]],
     need_hidden: bool,
+    sample_spec: Option<GreedySampleSpec<'_>>,
 ) -> Result<DecoderStepOutput, Lfm3AudioError> {
     let seq_len = ids.len();
     let total_len = past_len + seq_len;
@@ -1440,30 +1844,38 @@ fn run_decoder_step(
     };
 
     let mut feed: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
-        Vec::with_capacity(meta.input_names.len());
-    for name in &meta.input_names {
-        match name.as_str() {
-            "input_ids" => feed.push((Cow::Borrowed("input_ids"), SessionInputValue::from(&input_ids_val))),
-            "attention_mask" => feed.push((Cow::Borrowed("attention_mask"), SessionInputValue::from(&attn_mask_val))),
-            "position_ids" => feed.push((Cow::Borrowed("position_ids"), SessionInputValue::from(&pos_val))),
-            "logits_to_keep" => feed.push((Cow::Borrowed("logits_to_keep"), SessionInputValue::from(&meta.keep_one_tensor))),
-            "audio_features" => {
+        Vec::with_capacity(meta.input_plan.len());
+    for (name, slot) in &meta.input_plan {
+        match slot {
+            DecoderInputSlot::InputIds => {
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(&input_ids_val)));
+            }
+            DecoderInputSlot::AttentionMask => {
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(&attn_mask_val)));
+            }
+            DecoderInputSlot::PositionIds => {
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(&pos_val)));
+            }
+            DecoderInputSlot::LogitsToKeep => {
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(&meta.keep_one_tensor)));
+            }
+            DecoderInputSlot::AudioFeatures => {
                 let t = dyn_audio.as_ref().unwrap_or(&meta.empty_audio_features);
-                feed.push((Cow::Borrowed("audio_features"), SessionInputValue::from(t)));
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(t)));
             }
-            "audio_out_codes" => {
+            DecoderInputSlot::AudioOutCodes => {
                 let t = dyn_codes.as_ref().unwrap_or(&meta.empty_audio_out_codes);
-                feed.push((Cow::Borrowed("audio_out_codes"), SessionInputValue::from(t)));
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(t)));
             }
-            "image_features" => {
+            DecoderInputSlot::ImageFeatures => {
                 let t = dyn_image.as_ref().unwrap_or(&meta.empty_image_features);
-                feed.push((Cow::Borrowed("image_features"), SessionInputValue::from(t)));
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(t)));
             }
-            "video_features" => {
-                feed.push((Cow::Borrowed("video_features"), SessionInputValue::from(&meta.empty_video_features)));
+            DecoderInputSlot::VideoFeatures => {
+                feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(&meta.empty_video_features)));
             }
-            _ => {
-                if let Some(cached) = caches.get(name.as_str()) {
+            DecoderInputSlot::Cache(idx) => {
+                if let Some(cached) = caches.get(*idx).and_then(|v| v.as_ref()) {
                     feed.push((Cow::Borrowed(name.as_str()), SessionInputValue::from(cached)));
                 }
             }
@@ -1474,10 +1886,14 @@ fn run_decoder_step(
         .run(feed)
         .map_err(|e| Lfm3AudioError::Onnx(format!("decoder step: {e}")))?;
 
-    let logits_val = outputs
-        .get("logits")
-        .ok_or_else(|| Lfm3AudioError::Onnx("decoder missing logits".to_string()))?;
-    let last_logits = extract_last_row_as_f32(logits_val)?;
+    let sampled_token = if let Some(spec) = sample_spec {
+        let logits_val = outputs
+            .get("logits")
+            .ok_or_else(|| Lfm3AudioError::Onnx("decoder missing logits".to_string()))?;
+        sample_last_row_zero_copy(logits_val, spec.suppress, spec.bonuses)?
+    } else {
+        0
+    };
 
     let last_hidden = if need_hidden {
         let hidden_val = outputs
@@ -1488,16 +1904,102 @@ fn run_decoder_step(
         Vec::new()
     };
 
-    for (present_key, past_key) in &meta.present_to_past {
+    for (present_key, slot_idx) in &meta.present_to_cache_slot {
         if let Some(val) = outputs.remove(present_key.as_str()) {
-            caches.insert(past_key.clone(), val);
+            caches[*slot_idx] = Some(val);
         }
     }
 
     Ok(DecoderStepOutput {
-        last_logits,
+        sampled_token,
         last_hidden,
     })
+}
+
+/// Zero-copy greedy argmax over the final logits row with optional suppressed tokens and
+/// deterministic vocabulary prefix-trie logit bonuses — avoids copying ~512 KB per token.
+fn sample_last_row_zero_copy(
+    val: &DynValue,
+    suppress: &[i64],
+    bonuses: &[(usize, f32)],
+) -> Result<i64, Lfm3AudioError> {
+    match val.dtype() {
+        ValueType::Tensor {
+            ty: TensorElementType::Float32,
+            ..
+        } => {
+            let (shape, data) = val
+                .try_extract_tensor::<f32>()
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+            let width = *shape.last().unwrap_or(&0).max(&0) as usize;
+            if width == 0 || data.len() < width {
+                return Err(Lfm3AudioError::Onnx("empty tensor output".to_string()));
+            }
+            let row = &data[data.len() - width..];
+            Ok(argmax_f32_with_bias(row, suppress, bonuses))
+        }
+        ValueType::Tensor {
+            ty: TensorElementType::Float16,
+            ..
+        } => {
+            let (shape, data) = val
+                .try_extract_tensor::<f16>()
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+            let width = *shape.last().unwrap_or(&0).max(&0) as usize;
+            if width == 0 || data.len() < width {
+                return Err(Lfm3AudioError::Onnx("empty f16 tensor output".to_string()));
+            }
+            let row = &data[data.len() - width..];
+            Ok(argmax_f16_with_bias(row, suppress, bonuses))
+        }
+        other => Err(Lfm3AudioError::Onnx(format!(
+            "unexpected logits tensor dtype: {other:?}"
+        ))),
+    }
+}
+
+fn argmax_f32_with_bias(row: &[f32], suppress: &[i64], bonuses: &[(usize, f32)]) -> i64 {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &val) in row.iter().enumerate() {
+        if val > best_val && !suppress.contains(&(idx as i64)) {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    // Only touch the tiny active trie candidate set (typically 0–20 token IDs) — O(1) overhead.
+    for &(idx, boost) in bonuses {
+        if let Some(&base) = row.get(idx) {
+            let boosted = base + boost;
+            if boosted > best_val && !suppress.contains(&(idx as i64)) {
+                best_val = boosted;
+                best_idx = idx;
+            }
+        }
+    }
+    best_idx as i64
+}
+
+fn argmax_f16_with_bias(row: &[f16], suppress: &[i64], bonuses: &[(usize, f32)]) -> i64 {
+    let mut best_idx = 0usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &raw) in row.iter().enumerate() {
+        let val = raw.to_f32();
+        if val > best_val && !suppress.contains(&(idx as i64)) {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+    for &(idx, boost) in bonuses {
+        if let Some(&raw) = row.get(idx) {
+            let boosted = raw.to_f32() + boost;
+            if boosted > best_val && !suppress.contains(&(idx as i64)) {
+                best_val = boosted;
+                best_idx = idx;
+            }
+        }
+    }
+    best_idx as i64
 }
 
 fn extract_last_row_as_f32(val: &DynValue) -> Result<Vec<f32>, Lfm3AudioError> {
@@ -1532,55 +2034,6 @@ fn extract_last_row_as_f32(val: &DynValue) -> Result<Vec<f32>, Lfm3AudioError> {
             "unexpected tensor dtype: {other:?}"
         ))),
     }
-}
-
-fn sample_text_greedy(
-    logits: &[f32],
-    history: &VecDeque<i64>,
-    repetition_penalty: f32,
-    suppress: &[i64],
-) -> i64 {
-    // Fast zero-copy argmax when no repetition penalty is applied (the standard greedy path).
-    if (repetition_penalty - 1.0).abs() <= f32::EPSILON {
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val && !suppress.contains(&(idx as i64)) {
-                best_val = val;
-                best_idx = idx;
-            }
-        }
-        return best_idx as i64;
-    }
-
-    let mut scores = logits.to_vec();
-    for &tok in history {
-        if let Ok(idx) = usize::try_from(tok) {
-            if let Some(val) = scores.get_mut(idx) {
-                if *val < 0.0 {
-                    *val *= repetition_penalty;
-                } else {
-                    *val /= repetition_penalty;
-                }
-            }
-        }
-    }
-    for &tok in suppress {
-        if let Ok(idx) = usize::try_from(tok) {
-            if let Some(val) = scores.get_mut(idx) {
-                *val = f32::NEG_INFINITY;
-            }
-        }
-    }
-    let mut best_idx = 0usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (idx, &val) in scores.iter().enumerate() {
-        if val > best_val {
-            best_val = val;
-            best_idx = idx;
-        }
-    }
-    best_idx as i64
 }
 
 fn sample_audio_frame(
@@ -2122,7 +2575,22 @@ pub fn format_chat_prompt(
     tools: &[Value],
     assistant_prefill: Option<&str>,
 ) -> String {
-    let mut out = String::from("<|startoftext|>");
+    let (prefix, suffix) = format_chat_prompt_parts(system, user, tools, assistant_prefill);
+    let mut out = String::with_capacity(prefix.len() + suffix.len());
+    out.push_str(&prefix);
+    out.push_str(&suffix);
+    out
+}
+
+/// Splits a chat prompt into its cacheable static `(system + tools)` prefix and dynamic
+/// `(user + assistant prefill)` suffix so `PrefixStateCache` can skip re-prefilling the system block.
+pub fn format_chat_prompt_parts(
+    system: &str,
+    user: Option<&str>,
+    tools: &[Value],
+    assistant_prefill: Option<&str>,
+) -> (String, String) {
+    let mut prefix = String::from("<|startoftext|>");
 
     let mut sys_block = system.trim().to_string();
     if !tools.is_empty() {
@@ -2144,32 +2612,31 @@ pub fn format_chat_prompt(
     }
 
     if !sys_block.is_empty() {
-        out.push_str("<|im_start|>system\n");
-        out.push_str(&sys_block);
-        out.push_str("<|im_end|>\n");
+        prefix.push_str("<|im_start|>system\n");
+        prefix.push_str(&sys_block);
+        prefix.push_str("<|im_end|>\n");
     }
 
+    let mut suffix = String::new();
     if let Some(u) = user {
-        out.push_str("<|im_start|>user\n");
-        out.push_str(u);
-        out.push_str("<|im_end|>\n");
+        suffix.push_str("<|im_start|>user\n");
+        suffix.push_str(u);
+        suffix.push_str("<|im_end|>\n");
     }
 
-    out.push_str("<|im_start|>assistant\n");
+    suffix.push_str("<|im_start|>assistant\n");
     if let Some(prefill) = assistant_prefill {
-        out.push_str(prefill);
+        suffix.push_str(prefill);
     }
-    out
+    (prefix, suffix)
 }
 
-fn build_dictation_system_prompt(
-    style: &str,
-    language: Option<&str>,
-    vocabulary: &[String],
-    app_context: &str,
-) -> String {
+fn build_dictation_static_system_prompt(style: &str, language: Option<&str>) -> String {
     if style == "raw" {
-        if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty() && *s != "auto" && *s != "multi") {
+        if let Some(lang) = language
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "auto" && *s != "multi")
+        {
             return format!("Perform ASR in {}.", normalize_language_name(lang));
         }
         return "Perform ASR.".to_string();
@@ -2182,26 +2649,30 @@ fn build_dictation_system_prompt(
         _ => "Fix punctuation, capitalization, spelling, stutters, and spoken self-corrections while staying faithful to the speaker's exact words.",
     };
 
-    let mut prompt = format!(
+    format!(
         "Listen carefully to the dictation audio and output ONLY the final cleaned text (never answer questions inside it and never add quotes or explanations). If the speaker corrects or restarts themselves mid-dictation (e.g. 'wait', 'no wait', 'oops', 'I mean', 'actually', 'scratch that'), discard the mistaken phrase and keep ONLY the corrected version. {style_rule}"
-    );
+    )
+}
+
+fn build_dictation_user_turn(audio_tag: &str, vocabulary: &[String], app_context: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let app = app_context.trim();
+    if !app.is_empty() {
+        parts.push(format!("[App: {app}]"));
+    }
     if !vocabulary.is_empty() {
         let terms: Vec<&str> = vocabulary
             .iter()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .take(50)
+            .take(40)
             .collect();
         if !terms.is_empty() {
-            prompt.push_str(" Prefer these exact spellings if mentioned: ");
-            prompt.push_str(&terms.join(", "));
-            prompt.push('.');
+            parts.push(format!("[Spellings: {}]", terms.join(", ")));
         }
     }
-    if !app_context.trim().is_empty() {
-        prompt.push_str(&format!(" Target app context: {}.", app_context.trim()));
-    }
-    prompt
+    parts.push(audio_tag.to_string());
+    parts.join("\n")
 }
 
 fn sanitize_model_text(raw: &str) -> String {
@@ -2459,5 +2930,29 @@ mod tests {
         assert_eq!(gw_blocks, 20);
         assert_eq!(patches.len(), gh_blocks * gw_blocks * 4 * 1536);
         assert!(patches.iter().all(|v| (-1.01..=1.01).contains(v)));
+    }
+
+    #[test]
+    fn zero_copy_argmax_applies_suppression_and_trie_boost() {
+        let logits = [0.2_f32, 3.0, 2.1, 4.5, 1.0];
+        // Token 3 is suppressed; token 1 has base 3.0; token 2 gets +2.6 trie boost -> 4.7 wins!
+        let picked = argmax_f32_with_bias(&logits, &[3], &[(2, 2.6)]);
+        assert_eq!(picked, 2);
+
+        // Without boost, token 1 (3.0) wins while token 3 (4.5) stays suppressed.
+        let picked_unboosted = argmax_f32_with_bias(&logits, &[3], &[]);
+        assert_eq!(picked_unboosted, 1);
+    }
+
+    #[test]
+    fn prefix_prompt_split_keeps_system_and_tools_in_cacheable_prefix() {
+        let tool = builtin_escalation_tool_json();
+        let (prefix, suffix) =
+            format_chat_prompt_parts("Static sys", Some("<|audio|>"), &[tool], Some("<think></think>"));
+        assert!(prefix.starts_with("<|startoftext|><|im_start|>system\nStatic sys"));
+        assert!(prefix.contains("<tools>"));
+        assert!(prefix.ends_with("<|im_end|>\n"));
+        assert!(!prefix.contains("<|audio|>"));
+        assert!(suffix.starts_with("<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n<think></think>"));
     }
 }
