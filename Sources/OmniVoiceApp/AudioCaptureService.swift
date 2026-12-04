@@ -51,6 +51,7 @@ final class AudioCaptureService: @unchecked Sendable {
         var bufferList: UnsafeMutableAudioBufferListPointer
         private var rawBufferList: UnsafeMutablePointer<AudioBufferList>
         private var channelStorage: [UnsafeMutableRawPointer] = []
+        private var scratchFloat: UnsafeMutablePointer<Float>
         private var allocatedFrames: Int
 
         init(
@@ -69,6 +70,7 @@ final class AudioCaptureService: @unchecked Sendable {
             self.allocatedFrames = max(512, initialFrames)
             self.bufferList = AudioBufferList.allocate(maximumBuffers: self.channelCount)
             self.rawBufferList = self.bufferList.unsafeMutablePointer
+            self.scratchFloat = UnsafeMutablePointer<Float>.allocate(capacity: self.allocatedFrames)
             allocateChannelStorage(frameCapacity: self.allocatedFrames)
         }
 
@@ -90,6 +92,10 @@ final class AudioCaptureService: @unchecked Sendable {
                     mData: ptr
                 )
             }
+            if frameCapacity != allocatedFrames {
+                scratchFloat.deallocate()
+                scratchFloat = UnsafeMutablePointer<Float>.allocate(capacity: frameCapacity)
+            }
             allocatedFrames = frameCapacity
         }
 
@@ -107,6 +113,10 @@ final class AudioCaptureService: @unchecked Sendable {
             return rawBufferList
         }
 
+        var scratchBuffer: UnsafeMutablePointer<Float> {
+            scratchFloat
+        }
+
         func floatChannelPointer(at channel: Int) -> UnsafePointer<Float>? {
             guard channel >= 0, channel < channelStorage.count else { return nil }
             return UnsafePointer(channelStorage[channel].assumingMemoryBound(to: Float.self))
@@ -116,6 +126,7 @@ final class AudioCaptureService: @unchecked Sendable {
             for ptr in channelStorage {
                 ptr.deallocate()
             }
+            scratchFloat.deallocate()
             rawBufferList.deallocate()
         }
     }
@@ -611,6 +622,22 @@ final class AudioCaptureService: @unchecked Sendable {
         return (Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate), captured.count)
     }
 
+    /// Async variant that keeps PCM16->16kHz Float32 resampling off `@MainActor`.
+    func snapshotFloat16kHzAsync() async -> (samples: [Float], rawSampleCount: Int) {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let captured = self.samples
+                let rate = self.captureSampleRate
+                guard !captured.isEmpty else {
+                    continuation.resume(returning: ([], 0))
+                    return
+                }
+                let resampled = Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate)
+                continuation.resume(returning: (resampled, captured.count))
+            }
+        }
+    }
+
     func stop() {
         teardownEngine()
         queue.sync {
@@ -687,16 +714,54 @@ final class AudioCaptureService: @unchecked Sendable {
         return out
     }
 
-    /// Applies digital gain with a smooth `tanh` soft-knee limiter above 0.80 so quiet microphones
-    /// are lifted into ASR's optimal dynamic range without harsh digital clipping on loud plosives.
-    private static func applyGainWithSoftLimit(_ sample: Float, gain: Float) -> Float {
-        let boosted = sample * gain
-        let absVal = abs(boosted)
-        guard absVal > 0.80 else { return boosted }
-        let sign: Float = boosted < 0 ? -1.0 : 1.0
-        let excess = absVal - 0.80
-        // Smooth asymptotic knee approaching 0.995
-        return sign * (0.80 + 0.195 * tanhf(excess / 0.195))
+    /// Mixes channels into `context.scratchBuffer` and applies vectorized gain + soft-knee limiter only when peak > 0.80.
+    private static func fillMonoFloatScratch(
+        context: RenderContext,
+        frameCount: Int,
+        channelCount: Int,
+        gainBoost: Float
+    ) -> UnsafePointer<Float>? {
+        guard frameCount > 0, channelCount > 0 else { return nil }
+        guard let ch0 = context.floatChannelPointer(at: 0) else { return nil }
+        let applyBoost = gainBoost > 1.01
+        if channelCount == 1 && !applyBoost {
+            return ch0
+        }
+
+        let dst = context.scratchBuffer
+        let count = vDSP_Length(frameCount)
+
+        if channelCount == 1 {
+            var gain = gainBoost
+            vDSP_vsmul(ch0, 1, &gain, dst, 1, count)
+        } else {
+            memcpy(dst, ch0, frameCount * MemoryLayout<Float>.size)
+            var activeChannels = 1
+            for ch in 1..<channelCount {
+                if let ptr = context.floatChannelPointer(at: ch) {
+                    vDSP_vadd(dst, 1, ptr, 1, dst, 1, count)
+                    activeChannels += 1
+                }
+            }
+            var scale = (applyBoost ? gainBoost : 1.0) / Float(activeChannels)
+            vDSP_vsmul(dst, 1, &scale, dst, 1, count)
+        }
+
+        if applyBoost {
+            var peak: Float = 0
+            vDSP_maxmgv(dst, 1, &peak, count)
+            if peak > 0.80 {
+                for frame in 0..<frameCount {
+                    let val = dst[frame]
+                    let absVal = abs(val)
+                    if absVal > 0.80 {
+                        let sign: Float = val < 0 ? -1.0 : 1.0
+                        dst[frame] = sign * (0.80 + 0.195 * tanhf((absVal - 0.80) / 0.195))
+                    }
+                }
+            }
+        }
+        return UnsafePointer(dst)
     }
 
     private static func float32MonoData(
@@ -705,34 +770,15 @@ final class AudioCaptureService: @unchecked Sendable {
         channelCount: Int,
         gainBoost: Float
     ) -> Data? {
-        guard frameCount > 0, channelCount > 0 else { return nil }
-        guard let ch0 = context.floatChannelPointer(at: 0) else { return nil }
-
-        let applyBoost = gainBoost > 1.01
-        var monoSamples = [Float](repeating: 0, count: frameCount)
-        if channelCount == 1 {
-            if !applyBoost {
-                return Data(bytes: ch0, count: frameCount * MemoryLayout<Float>.size)
-            }
-            for frame in 0..<frameCount {
-                monoSamples[frame] = applyGainWithSoftLimit(ch0[frame], gain: gainBoost)
-            }
-        } else {
-            let channels = (0..<channelCount).compactMap { context.floatChannelPointer(at: $0) }
-            guard !channels.isEmpty else { return nil }
-            let invChannels = 1.0 / Float(channels.count)
-            for frame in 0..<frameCount {
-                var mixed: Float = 0
-                for ch in channels {
-                    mixed += ch[frame]
-                }
-                let mono = mixed * invChannels
-                monoSamples[frame] = applyBoost ? applyGainWithSoftLimit(mono, gain: gainBoost) : mono
-            }
+        guard let monoPtr = fillMonoFloatScratch(
+            context: context,
+            frameCount: frameCount,
+            channelCount: channelCount,
+            gainBoost: gainBoost
+        ) else {
+            return nil
         }
-        return monoSamples.withUnsafeBufferPointer { pointer in
-            Data(buffer: pointer)
-        }
+        return Data(bytes: monoPtr, count: frameCount * MemoryLayout<Float>.size)
     }
 
     private static func appendMonoPCM16Samples(
@@ -742,49 +788,33 @@ final class AudioCaptureService: @unchecked Sendable {
         gainBoost: Float,
         to samples: inout [Int16]
     ) {
-        guard frameCount > 0, channelCount > 0 else { return }
-        guard let ch0 = context.floatChannelPointer(at: 0) else { return }
-
-        let applyBoost = gainBoost > 1.01
-        samples.reserveCapacity(samples.count + frameCount)
-
-        if channelCount == 1 && !applyBoost {
-            var clipped = [Float](repeating: 0, count: frameCount)
-            var lo: Float = -1.0
-            var hi: Float = 1.0
-            var scale: Float = Float(Int16.max)
-            let startCount = samples.count
-            samples.append(contentsOf: repeatElement(0, count: frameCount))
-            clipped.withUnsafeMutableBufferPointer { tmp in
-                samples.withUnsafeMutableBufferPointer { dst in
-                    guard let t = tmp.baseAddress, let d = dst.baseAddress else { return }
-                    vDSP_vclip(ch0, 1, &lo, &hi, t, 1, vDSP_Length(frameCount))
-                    vDSP_vsmul(t, 1, &scale, t, 1, vDSP_Length(frameCount))
-                    vDSP_vfix16(t, 1, d.advanced(by: startCount), 1, vDSP_Length(frameCount))
-                }
-            }
+        guard let monoPtr = fillMonoFloatScratch(
+            context: context,
+            frameCount: frameCount,
+            channelCount: channelCount,
+            gainBoost: gainBoost
+        ) else {
             return
         }
 
-        let channels = (0..<channelCount).compactMap { context.floatChannelPointer(at: $0) }
-        guard !channels.isEmpty else { return }
-        let invChannels = 1.0 / Float(channels.count)
-        for frame in 0..<frameCount {
-            var mixed: Float = 0
-            for ch in channels {
-                mixed += ch[frame]
-            }
-            let mono = mixed * invChannels
-            let shaped = applyBoost ? applyGainWithSoftLimit(mono, gain: gainBoost) : mono
-            samples.append(Self.floatToInt16(shaped))
-        }
-    }
+        let tmp = context.scratchBuffer
+        let count = vDSP_Length(frameCount)
+        var lo: Float = -1.0
+        var hi: Float = 1.0
+        var scale: Float = Float(Int16.max)
+        vDSP_vclip(monoPtr, 1, &lo, &hi, tmp, 1, count)
+        vDSP_vsmul(tmp, 1, &scale, tmp, 1, count)
 
-    private static func floatToInt16(_ value: Float) -> Int16 {
-        let clipped = min(max(value, -1), 1)
-        if clipped == -1 {
-            return Int16.min
+        let chunk = [Int16](unsafeUninitializedCapacity: frameCount) { buffer, initializedCount in
+            if let dst = buffer.baseAddress {
+                vDSP_vfix16(tmp, 1, dst, 1, count)
+                initializedCount = frameCount
+            }
         }
-        return Int16(clipped * Float(Int16.max))
+        if samples.isEmpty {
+            samples = chunk
+        } else {
+            samples.append(contentsOf: chunk)
+        }
     }
 }

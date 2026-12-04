@@ -544,28 +544,4 @@ public enum InfernoCLIParser {
             ?? (root["error"] as? String)
         return InfernoLaunchReceipt(sessionID: sessionID, outcomeKind: outcomeKind, detail: detail)
     }
-
-    public static func parseReadOutput(from data: Data) -> String? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            let plain = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return plain.isEmpty ? nil : plain
-        }
-        let result = (root["result"] as? [String: Any]) ?? root
-        for key in ["lastAssistantMessage", "latestMessage", "text", "output", "content", "body"] {
-            if let value = result[key] as? String {
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
-            }
-        }
-        if let messages = result["messages"] as? [[String: Any]],
-           let lastAssistant = messages.last(where: { (($0["role"] as? String) ?? "").lowercased() == "assistant" }) {
-            let text = (lastAssistant["text"] as? String)
-                ?? (lastAssistant["content"] as? String)
-                ?? (lastAssistant["body"] as? String)
-                ?? ""
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
-        }
-        return nil
-    }
 }

@@ -428,6 +428,13 @@ public enum ModularGraphEvaluator {
         let enabledEdges = graph.edges.filter {
             enabledNodes[$0.sourceNodeID] != nil && enabledNodes[$0.targetNodeID] != nil
         }
+        var outgoingBySource: [String: [PipelineEdge]] = [:]
+        outgoingBySource.reserveCapacity(enabledNodes.count)
+        var incomingTargets = Set<String>()
+        for edge in enabledEdges {
+            outgoingBySource[edge.sourceNodeID, default: []].append(edge)
+            incomingTargets.insert(edge.targetNodeID)
+        }
 
         let earsNode = graph.nodes.first(where: { $0.enabled && $0.kind == .earsAudioIn })
         let earsID = earsNode?.id
@@ -461,11 +468,12 @@ public enum ModularGraphEvaluator {
         }
 
         // 1. Evaluate all enabled Logic Router nodes reachable from Ears (or standalone enabled logic nodes).
+        let earsOutgoing = earsID.flatMap { outgoingBySource[$0] } ?? []
         let logicNodes: [PipelineNode] = graph.nodes.filter { node in
             guard node.enabled && node.kind == .logicBranch else { return false }
-            if let earsID {
-                let isWiredFromEars = enabledEdges.contains { $0.sourceNodeID == earsID && $0.targetNodeID == node.id }
-                let hasIncomingEdge = enabledEdges.contains { $0.targetNodeID == node.id }
+            if earsID != nil {
+                let isWiredFromEars = earsOutgoing.contains { $0.targetNodeID == node.id }
+                let hasIncomingEdge = incomingTargets.contains(node.id)
                 return isWiredFromEars || !hasIncomingEdge
             }
             return true
@@ -473,12 +481,12 @@ public enum ModularGraphEvaluator {
 
         for logicNode in logicNodes {
             if let strippedPayload = matchLogicPattern(logicNode.config.matchPattern, against: text, stripPrefix: logicNode.config.stripTriggerPrefix) {
-                if let earsID, let edgeFromEars = enabledEdges.first(where: { $0.sourceNodeID == earsID && $0.targetNodeID == logicNode.id }) {
+                if let edgeFromEars = earsOutgoing.first(where: { $0.targetNodeID == logicNode.id }) {
                     traversedEdges.append(edgeFromEars.id)
                 }
                 traversedNodes.append(logicNode.id)
 
-                let outgoing = enabledEdges.filter { $0.sourceNodeID == logicNode.id }
+                let outgoing = outgoingBySource[logicNode.id] ?? []
                 // Walk downstream from the matched Logic node to Translator / MemorySave / Tier1 / Tier2 / Outputs
                 var downstreamNodes: [String] = []
                 var downstreamEdges: [String] = []
@@ -486,6 +494,7 @@ public enum ModularGraphEvaluator {
                     downstreamEdges.append($0.id)
                     return $0.targetNodeID
                 }
+                var queueHead = 0
                 var visited = Set<String>([logicNode.id])
                 var matchedTranslator: PipelineNode?
                 var matchedMemorySave = false
@@ -493,8 +502,9 @@ public enum ModularGraphEvaluator {
                 var wantsPaste = false
                 var wantsMouth = false
 
-                while !queue.isEmpty {
-                    let nid = queue.removeFirst()
+                while queueHead < queue.count {
+                    let nid = queue[queueHead]
+                    queueHead += 1
                     guard visited.insert(nid).inserted, let node = enabledNodes[nid] else { continue }
                     downstreamNodes.append(nid)
                     switch node.kind {
@@ -511,9 +521,11 @@ public enum ModularGraphEvaluator {
                     default:
                         break
                     }
-                    for nextEdge in enabledEdges where nextEdge.sourceNodeID == nid {
-                        downstreamEdges.append(nextEdge.id)
-                        queue.append(nextEdge.targetNodeID)
+                    if let nextEdges = outgoingBySource[nid] {
+                        for nextEdge in nextEdges {
+                            downstreamEdges.append(nextEdge.id)
+                            queue.append(nextEdge.targetNodeID)
+                        }
                     }
                 }
 
@@ -605,7 +617,7 @@ public enum ModularGraphEvaluator {
                 let rawID = brain.config.agentID.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !rawID.isEmpty { tier2Override = rawID }
             }
-            for outEdge in enabledEdges where outEdge.sourceNodeID == brain.id {
+            for outEdge in outgoingBySource[brain.id] ?? [] {
                 traversedEdges.append(outEdge.id)
                 if let outNode = enabledNodes[outEdge.targetNodeID] {
                     traversedNodes.append(outNode.id)
@@ -631,6 +643,18 @@ public enum ModularGraphEvaluator {
         )
     }
 
+    private static let punctuationTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":,.-"))
+    private static let agentMarkers = [
+        "ask claude", "use claude", "tell claude", "ask codex", "use codex",
+        "ask gemini", "use gemini", "ask ember", "hey ember", "deep think",
+    ]
+    private static let complexCues = [
+        "refactor", "debug", "stack trace", "compile error", "architecture",
+        "algorithm", "optimize", "implement", "write a function", "analyze",
+        "compare", "tradeoff", "sql", "rust", "swift", "typescript", "python",
+        "docker", "kubernetes", "git ", "pull request", "why does my",
+    ]
+
     public static func matchLogicPattern(
         _ rawPattern: String,
         against input: String,
@@ -638,31 +662,30 @@ public enum ModularGraphEvaluator {
     ) -> String? {
         let trimmedInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedInput.isEmpty else { return nil }
-        let lowerInput = trimmedInput.lowercased()
 
         let variants = rawPattern
             .split(whereSeparator: { $0 == "|" || $0 == "," || $0 == "\n" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .sorted { $0.count > $1.count }
 
         for phrase in variants {
-            if lowerInput.hasPrefix(phrase) {
+            if let anchored = trimmedInput.range(of: phrase, options: [.caseInsensitive, .anchored]) {
                 if !stripPrefix { return trimmedInput }
-                let after = trimmedInput.dropFirst(phrase.count)
-                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":,.-")))
+                let after = String(trimmedInput[anchored.upperBound...])
+                    .trimmingCharacters(in: punctuationTrimSet)
                 return after.isEmpty ? nil : after
             }
             // Also allow polite openers like "please say this in spanish ..." or "could you ..."
-            if let range = lowerInput.range(of: phrase) {
+            if let range = trimmedInput.range(of: phrase, options: [.caseInsensitive]) {
                 if !stripPrefix { return trimmedInput }
                 let after = String(trimmedInput[range.upperBound...])
-                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":,.-")))
+                    .trimmingCharacters(in: punctuationTrimSet)
                 if !after.isEmpty {
                     return after
                 }
                 let before = String(trimmedInput[..<range.lowerBound])
-                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":,.-")))
+                    .trimmingCharacters(in: punctuationTrimSet)
                 if !before.isEmpty {
                     return before
                 }
@@ -675,21 +698,11 @@ public enum ModularGraphEvaluator {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.isEmpty { return hasImage ? 0.30 : 0.05 }
 
-        let agentMarkers = [
-            "ask claude", "use claude", "tell claude", "ask codex", "use codex",
-            "ask gemini", "use gemini", "ask ember", "hey ember", "deep think",
-        ]
         if agentMarkers.contains(where: { lower.contains($0) }) {
             return 0.95
         }
 
         var score = hasImage ? 0.25 : 0.0
-        let complexCues = [
-            "refactor", "debug", "stack trace", "compile error", "architecture",
-            "algorithm", "optimize", "implement", "write a function", "analyze",
-            "compare", "tradeoff", "sql", "rust", "swift", "typescript", "python",
-            "docker", "kubernetes", "git ", "pull request", "why does my",
-        ]
         var hits = 0
         for cue in complexCues where lower.contains(cue) {
             hits += 1

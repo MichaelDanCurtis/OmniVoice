@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AVFoundation
 import OmniVoiceCore
@@ -1158,8 +1159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let target = insertionService.captureTarget()
-        let snapshot = retroCaptureMonitor.captureSnapshot(lastSeconds: 15.0)
-        guard !snapshot.wavData.isEmpty, snapshot.durationSeconds >= 0.35 else {
+        let needsRetroWAV = model.isServiceModeReady || model.preferences.asrProvider != .parakeetCoreMLANE
+        let snapshot = retroCaptureMonitor.captureSnapshot(lastSeconds: 15.0, encodeWAV: needsRetroWAV)
+        guard !snapshot.samples16kHz.isEmpty, snapshot.durationSeconds >= 0.35 else {
             showOverlay(
                 text: "No recent audio buffered yet.",
                 styleName: "Retro-Capture",
@@ -1187,7 +1189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     keyterms: model.preferences.dictionaryTerms
                 )
             } else if model.preferences.asrProvider == .parakeetCoreMLANE {
-                rawText = try await coreMLParakeet.transcribe(wavData: snapshot.wavData)
+                rawText = try await coreMLParakeet.transcribe(samples16kHz: snapshot.samples16kHz)
             } else {
                 let provider: ASRProviderKind = model.preferences.asrProvider.isEngineBacked
                     ? model.preferences.asrProvider
@@ -1266,7 +1268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dictationCaptureGeneration &+= 1
         dictationTriggerState.cancel()
         if audioCaptureHasStartedForSession {
-            _ = try? audioCapture.stopWAVData()   // stop capture, drop the audio
+            audioCapture.stop()   // stop capture, drop the audio without encoding WAV
             audioCaptureHasStartedForSession = false
         }
         backgroundAudioMuter.endDictationMute()
@@ -1752,7 +1754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     guard model.session.state == .listening else { return }
                     model.session.fail("Apple Speech failed: \(error.localizedDescription)")
                     model.statusText = "Apple Speech unavailable"
-                    _ = try? self.audioCapture.stopWAVData()
+                    self.audioCapture.stop()
                     self.backgroundAudioMuter.endDictationMute()
                     self.dictationTriggerState.cancel()
                     self.cancelAppleSpeechIfNeeded()
@@ -1814,9 +1816,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     trailingHasSpeech = false
                 } else {
                     var trailingPeak: Float = 0
-                    for idx in lastCoreMLPartialSampleCount16kHz..<samples16kHz.count {
-                        let mag = abs(samples16kHz[idx])
-                        if mag > trailingPeak { trailingPeak = mag }
+                    samples16kHz.withUnsafeBufferPointer { buf in
+                        if let base = buf.baseAddress {
+                            vDSP_maxmgv(
+                                base.advanced(by: lastCoreMLPartialSampleCount16kHz),
+                                1,
+                                &trailingPeak,
+                                vDSP_Length(trailingCount)
+                            )
+                        }
                     }
                     trailingHasSpeech = trailingPeak >= 0.015
                 }
@@ -1837,7 +1845,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defer {
                 activeDictationUsesLfm3Omni = false
             }
-            let audioBase64 = audio.base64EncodedString()
+            let audioBase64 = await Task.detached(priority: .userInitiated) {
+                audio.base64EncodedString()
+            }.value
             if model.preferences.liveTranslationEnabled {
                 let targetLanguage = model.translationLanguageLabel(
                     for: model.preferences.translationTargetLanguage,
@@ -2409,24 +2419,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 3. Voice Snippets & Dynamic Macros
-        let clipboardString = NSPasteboard.general.string(forType: .string) ?? ""
-        if let expandedSnippet = VoiceSnippetExpander.expand(
-            rawTranscript,
-            snippets: model.preferences.voiceSnippets,
-            clipboardText: clipboardString
-        ) {
-            model.session.releaseHotkey(finalTranscript: rawTranscript)
-            model.session.finishCleanup(expandedSnippet)
-            await insertFinalText(
-                expandedSnippet,
-                target: capturedTarget,
-                liveDraft: &capturedLiveDraft,
-                sessionID: sessionID,
-                model: model,
-                successStatus: "Snippet inserted",
-                learnable: false
-            )
-            return
+        if !model.preferences.voiceSnippets.isEmpty {
+            let clipboardString = NSPasteboard.general.string(forType: .string) ?? ""
+            if let expandedSnippet = VoiceSnippetExpander.expand(
+                rawTranscript,
+                snippets: model.preferences.voiceSnippets,
+                clipboardText: clipboardString
+            ) {
+                model.session.releaseHotkey(finalTranscript: rawTranscript)
+                model.session.finishCleanup(expandedSnippet)
+                await insertFinalText(
+                    expandedSnippet,
+                    target: capturedTarget,
+                    liveDraft: &capturedLiveDraft,
+                    sessionID: sessionID,
+                    model: model,
+                    successStatus: "Snippet inserted",
+                    learnable: false
+                )
+                return
+            }
         }
 
         // 4. Highlight & Transform ("Voice Edit Mode") when text is selected
@@ -2642,12 +2654,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ? (await codeSpeakContext.currentSnapshot(for: capturedTarget) ?? capturedCodeSnapshot)
             : nil
 
+        let lfm3AlreadyPolished = activeDictationLfm3AlreadyPolished
         let finalText: String
         var instantUpgradeContext: (style: StyleProfile, appContext: String, codeSnapshot: RepoCodeSnapshot?)? = nil
         if let literalText = literalPayload(from: rawTranscript) {
             finalText = TextInsertionEdit.sanitizedInsertionText(literalText)
             model.statusText = "Literal mode"
-        } else if activeDictationLfm3AlreadyPolished {
+        } else if lfm3AlreadyPolished {
             activeDictationLfm3AlreadyPolished = false
             let resolvedText = effectiveCleanupStyle == .raw
                 ? rawTranscript
@@ -2762,23 +2775,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 model: model
             )
         }
-        if activeDictationLfm3AlreadyPolished {
-            DataPathMonitor.shared.recordDictationPass(
-                provider: model.preferences.asrProvider.displayName,
-                style: model.preferences.style.displayName,
-                polishedText: insertionText,
-                translated: alreadyTranslatedByLfm3,
-                latencyMs: Int((speakingSeconds * 1000).rounded())
-            )
-        } else {
-            DataPathMonitor.shared.recordDictationPass(
-                provider: model.preferences.asrProvider.displayName,
-                style: model.preferences.style.displayName,
-                polishedText: insertionText,
-                translated: model.preferences.liveTranslationEnabled,
-                latencyMs: Int((speakingSeconds * 1000).rounded())
-            )
-        }
+        DataPathMonitor.shared.recordDictationPass(
+            provider: model.preferences.asrProvider.displayName,
+            style: model.preferences.style.displayName,
+            polishedText: insertionText,
+            translated: lfm3AlreadyPolished ? alreadyTranslatedByLfm3 : model.preferences.liveTranslationEnabled,
+            latencyMs: Int((speakingSeconds * 1000).rounded())
+        )
         model.recordDictationStats(text: insertionText, speakingSeconds: speakingSeconds, appName: targetAppName)
         await model.recordDictationTranscript(
             rawText: rawTranscript,
@@ -3153,7 +3156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard !Task.isCancelled, let self, let model, model.session.state == .listening else {
                     break
                 }
-                let snapshot = self.audioCapture.snapshotFloat16kHz()
+                let snapshot = await self.audioCapture.snapshotFloat16kHzAsync()
+                guard !Task.isCancelled, model.session.state == .listening else { break }
                 guard snapshot.rawSampleCount > lastSampleCount, snapshot.samples.count >= 4_800 else {
                     continue
                 }

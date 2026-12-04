@@ -32,14 +32,6 @@ extension AppModel {
         setCommandModeCorner(preferences.commandModeCorner.next)
     }
 
-    func setCommandModeMCPCommand(_ command: String) {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = trimmed.isEmpty ? "cua-driver" : trimmed
-        guard preferences.commandModeMCPCommand != resolved else { return }
-        preferences.commandModeMCPCommand = resolved
-        _ = persistPreferences()
-    }
-
     func addVoiceSnippet(trigger: String, expansion: String) {
         let cleanTrigger = trigger.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanExpansion = expansion.trimmingCharacters(in: .whitespacesAndNewlines)

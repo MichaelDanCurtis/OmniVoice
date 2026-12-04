@@ -56,7 +56,7 @@ final class CodeSpeakContextService {
         return false
     }
 
-    static var defaultWorkspaceRoots: [String] {
+    static let defaultWorkspaceRoots: [String] = {
         let home = NSHomeDirectory()
         var roots = [
             "\(home)/Development",
@@ -72,7 +72,7 @@ final class CodeSpeakContextService {
             roots.append(cwd)
         }
         return roots
-    }
+    }()
 
     /// Call at dictation start: kicks off an async off-main-actor repo resolution + scan
     /// without blocking `@MainActor` on filesystem enumeration or `git`, and immediately returns
@@ -134,17 +134,21 @@ final class CodeSpeakContextService {
         }
 
         let task = startOrReuseScanTask(forHint: hint)
-        // Bound release wait to 25 ms (prepareSnapshot already kicked off the background scan
-        // at dictation start so cold external volumes never stall paste latency).
-        let deadline = Date().addingTimeInterval(0.025)
-        while Date() < deadline {
-            if let ready = cachedSnapshotForHint(hint) {
-                return ready
+        // Race the in-flight scan against a 25 ms deadline (no polling loop) so cold external
+        // volumes never stall paste latency while fast scans return immediately.
+        let result: RepoCodeSnapshot? = await withTaskGroup(of: RepoCodeSnapshot?.self) { group in
+            group.addTask {
+                await task.value
             }
-            try? await Task.sleep(for: .milliseconds(8))
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(25))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
-        _ = task
-        return cachedSnapshotForHint(hint) ?? latestActiveSnapshot
+        return result ?? cachedSnapshotForHint(hint) ?? latestActiveSnapshot
     }
 
     private func cachedSnapshotForHint(_ hint: String) -> RepoCodeSnapshot? {

@@ -1782,10 +1782,6 @@ final class AppModel {
         statusText = "Conversation AI → \(unifiedAIRouteLabel(route))"
     }
 
-    func setSelectedAskAIProvider(_ provider: TextLLMProviderKind) {
-        setSelectedAskAIRoutePickerID(UnifiedAIRoute.textLLM(provider: provider).pickerID)
-    }
-
     func setSelectedAskAIModel(_ modelName: String) {
         guard let index = ensureAskAIThreadForCurrentSelection() else { return }
 
@@ -1803,10 +1799,6 @@ final class AppModel {
         askAIThreads[index].updatedAt = OmniWorkspaceClock.now()
         persistWorkspace()
         statusText = enabled ? "Ask AI web search on" : "Ask AI web search off"
-    }
-
-    func setSelectedConversationAIProvider(_ provider: TextLLMProviderKind) {
-        setSelectedConversationAIRoutePickerID(UnifiedAIRoute.textLLM(provider: provider).pickerID)
     }
 
     func setSelectedConversationAIModel(_ modelName: String) {
@@ -1984,14 +1976,6 @@ final class AppModel {
     func addTranscriptToAskAI(_ transcript: EngineTranscriptRecord) {
         addAttachmentToSelectedAskAIThread(AskAIContextAttachment(transcript: transcript))
         statusText = "Transcript added to Ask AI"
-    }
-
-    func addLatestTranscriptToAskAI() {
-        guard let transcript = transcripts.first else {
-            statusText = "No transcripts available"
-            return
-        }
-        addTranscriptToAskAI(transcript)
     }
 
     func addURLToAskAI(url: URL) {
@@ -3100,10 +3084,6 @@ final class AppModel {
         statusText = "Translation target: \(translationLanguageLabel(for: target, in: translationTargetLanguageOptions))"
     }
 
-    func hotMenuActionLabel(_ action: HotMenuAction) -> String {
-        preferences.hotMenuStatusLabel(for: action, targetLanguageOptions: translationTargetLanguageOptions)
-    }
-
     func loadHuggingFaceTokenFromKeychain() {
         huggingFaceTokenDraft = huggingFaceTokenStore.load() ?? ""
         statusText = huggingFaceTokenDraft.isEmpty ? "No Hugging Face token in Keychain" : "Hugging Face token loaded"
@@ -3770,13 +3750,6 @@ final class AppModel {
         persistPreferences()
         onMouseShortcutsChanged?(preferences)
         statusText = "Transcript cache: \(binding.displayName)"
-    }
-
-    func setHotMenuAction(_ action: HotMenuAction, for direction: HotMenuDirection) {
-        preferences.setHotMenuActions([action], for: direction)
-
-        persistPreferences()
-        statusText = "\(direction.displayName): \(action.displayName)"
     }
 
     func setHotMenuAction(_ action: HotMenuAction, for direction: HotMenuDirection, slot: Int) {
@@ -4614,59 +4587,6 @@ final class AppModel {
         }
     }
 
-    func generateConversationInsights() async {
-        guard !isGeneratingConversationInsights else { return }
-        let route = effectiveConversationAIRoute
-        guard isUnifiedAIRouteReady(route) else {
-            statusText = "Configure an AI provider or agent in Settings → AI first"
-            return
-        }
-        guard let detail = await conversationDetailForInsightGeneration() else {
-            statusText = "No conversation selected"
-            return
-        }
-        guard detail.segments.contains(where: { $0.state != .live && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
-            statusText = "No transcript yet"
-            return
-        }
-
-        isGeneratingConversationInsights = true
-        statusText = "Generating insights"
-        defer { isGeneratingConversationInsights = false }
-
-        do {
-            let reply = try await runUnifiedAI(
-                messages: [
-                    AIChatMessage(role: .system, content: ConversationInsightSynthesis.systemPrompt),
-                    AIChatMessage(role: .user, content: ConversationInsightSynthesis.userPrompt(for: detail)),
-                ],
-                attachments: [],
-                webSearchEnabled: conversationAIWebSearchEnabled,
-                routeOverride: route,
-                modelOverride: conversationAIModelOverride
-            )
-
-            let requests = nonDuplicateInsightRequests(
-                ConversationInsightSynthesis.cardRequests(from: reply),
-                existingCards: detail.assistCards
-            )
-            guard !requests.isEmpty else {
-                statusText = "No new insights"
-                return
-            }
-
-            var cards: [ConversationAssistCard] = []
-            for request in requests {
-                let card = try await engineClient.addConversationAssistCard(sessionID: detail.session.id, request: request)
-                cards.append(card)
-            }
-            mergeGeneratedConversationAssistCards(cards, sessionID: detail.session.id)
-            statusText = cards.count == 1 ? "Generated 1 insight" : "Generated \(cards.count) insights"
-        } catch {
-            statusText = "Insight AI failed"
-        }
-    }
-
     func stopConversationSession() async {
         guard let activeConversation else {
             isConversationRecording = false
@@ -5219,33 +5139,6 @@ final class AppModel {
         conversationSegments.removeAll { $0.id == liveID }
     }
 
-    private func conversationDetailForInsightGeneration() async -> ConversationDetail? {
-        if let activeConversation {
-            return ConversationDetail(
-                session: activeConversation,
-                segments: conversationSegments.filter { $0.state != .live },
-                assistCards: conversationAssistCards
-            )
-        }
-
-        if let selectedConversationDetail {
-            return selectedConversationDetail
-        }
-
-        guard let session = conversationSessions.first else {
-            return nil
-        }
-
-        do {
-            let detail = try await engineClient.conversationDetail(sessionID: session.id)
-            selectedConversationDetail = detail
-            return detail
-        } catch {
-            statusText = "Conversation unavailable"
-            return nil
-        }
-    }
-
     private func conversationDetailForAIChat() async -> ConversationDetail? {
         if let activeConversation {
             return ConversationDetail(
@@ -5300,22 +5193,6 @@ final class AppModel {
         ].joined(separator: "|")
     }
 
-    private func mergeGeneratedConversationAssistCards(_ cards: [ConversationAssistCard], sessionID: String) {
-        guard !cards.isEmpty else { return }
-
-        if activeConversation?.id == sessionID {
-            conversationAssistCards.append(contentsOf: cards)
-        }
-
-        if let detail = selectedConversationDetail, detail.session.id == sessionID {
-            selectedConversationDetail = ConversationDetail(
-                session: detail.session,
-                segments: detail.segments,
-                assistCards: detail.assistCards + cards
-            )
-        }
-    }
-
     func archiveConversation(_ detail: ConversationDetail, revealInFinder: Bool = false) {
         do {
             let folder = try ConversationArchive.write(detail, rootURL: conversationArchiveRootURL)
@@ -5365,14 +5242,6 @@ final class AppModel {
 
     private func liveConversationSegmentID(sessionID: String) -> String {
         "live-\(sessionID)"
-    }
-
-    func refreshModelStatus() async {
-        do {
-            modelStatuses = try await engineClient.models()
-        } catch {
-            statusText = "Model status refresh failed"
-        }
     }
 
     func refreshProviderAndModelStatus() async {
@@ -6106,71 +5975,6 @@ final class AppModel {
         }
 
         return reconciled.isEmpty ? OmniVoicePreferences.defaultTranslationQuickTargetLanguages : reconciled
-    }
-
-    private func translationValidationSummary(_ report: TranslationValidationResponse) -> String {
-        let header = "Validated \(report.tested) languages: \(report.passed) pass, \(report.review) review, \(report.failed) fail."
-        let context = "Provider: \(report.provider.displayName) • Source: \(report.sourceLanguage) • Capabilities: \(report.capabilitySource)"
-        let failures = report.items.filter { $0.status == "fail" }
-        let reviews = report.items.filter { $0.status == "review" }
-        let categoryLines = translationValidationCategoryLines(report.items)
-        let failureLines = failures
-            .prefix(30)
-            .map(translationValidationIssueLine)
-        let reviewLines = reviews
-            .prefix(20)
-            .map(translationValidationIssueLine)
-
-        var lines = [header, context]
-        if !categoryLines.isEmpty {
-            lines.append("Buckets: \(categoryLines.joined(separator: ", "))")
-        }
-
-        if !failureLines.isEmpty {
-            lines.append("")
-            lines.append("Failures")
-            lines.append(contentsOf: failureLines)
-            if failures.count > failureLines.count {
-                lines.append("... \(failures.count - failureLines.count) more failures")
-            }
-        }
-
-        if !reviewLines.isEmpty {
-            lines.append("")
-            lines.append("Needs review")
-            lines.append(contentsOf: reviewLines)
-            if reviews.count > reviewLines.count {
-                lines.append("... \(reviews.count - reviewLines.count) more review items")
-            }
-        }
-
-        return lines.joined(separator: "\n")
-    }
-
-    private func translationValidationCategoryLines(_ items: [TranslationValidationItem]) -> [String] {
-        let grouped = Dictionary(grouping: items.filter { $0.status != "pass" }) { item in
-            item.failureCategory?.nilIfEmpty ?? item.status
-        }
-        return grouped
-            .map { key, value in "\(key): \(value.count)" }
-            .sorted()
-    }
-
-    private func translationValidationIssueLine(_ item: TranslationValidationItem) -> String {
-        let note = item.notes.first ?? "Review output manually."
-        let expected = item.expectedScripts.isEmpty ? "any script" : item.expectedScripts.joined(separator: "/")
-        let dominant = item.dominantScript?.nilIfEmpty ?? "none"
-        let ratio = item.expectedScriptRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "n/a"
-        let preview = translationValidationPreview(for: item)
-        return "\(item.status.uppercased()) \(item.code) \(item.name) [expected \(expected), got \(dominant), match \(ratio)]: \(note) Output: \"\(preview)\""
-    }
-
-    private func translationValidationPreview(for item: TranslationValidationItem) -> String {
-        let preview = item.outputPreview?.nilIfEmpty ?? item.text.nilIfEmpty ?? "<empty>"
-        if preview.count <= 96 {
-            return preview
-        }
-        return "\(preview.prefix(95))…"
     }
 
     private static func omniVoiceLaunchServicesRegistrationCount() async -> Int {

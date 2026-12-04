@@ -293,37 +293,6 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         defaults.set(center.y, forKey: DefaultsKey.centerY)
     }
 
-    private func commitTargetFrame(from frame: CGRect, anchorFrame: CGRect?, mode: CommitAnimationMode) -> CGRect {
-        let center = anchorFrame?.center ?? frame.center
-        let size: CGSize
-        let yOffset: CGFloat
-
-        switch mode {
-        case .magicPoof:
-            size = frame.size
-            yOffset = 0
-        case .glyphStream:
-            size = CGSize(width: max(120, frame.width * 0.36), height: max(22, frame.height * 0.34))
-            yOffset = 18
-        case .beamSnap:
-            size = CGSize(width: 96, height: 8)
-            yOffset = 6
-        case .cometCollapse:
-            size = CGSize(width: 28, height: 28)
-            yOffset = 28
-        case .none:
-            size = frame.size
-            yOffset = 0
-        }
-
-        return CGRect(
-            x: center.x - size.width / 2,
-            y: center.y - size.height / 2 + (anchorFrame == nil ? yOffset : 0),
-            width: size.width,
-            height: size.height
-        )
-    }
-
     private func duration(for mode: CommitAnimationMode) -> TimeInterval {
         switch mode {
         case .magicPoof:

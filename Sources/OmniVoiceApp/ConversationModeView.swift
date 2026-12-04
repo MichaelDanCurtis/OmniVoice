@@ -1482,24 +1482,6 @@ private struct ConversationStatusPill: View {
     }
 }
 
-private struct ConversationAssistHint: View {
-    let systemImage: String
-    let text: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: systemImage)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
 private struct ConversationAIMessageBubble: View {
     let message: AskAIMessage
     let theme: OmniVoiceTheme
@@ -1891,79 +1873,6 @@ private struct ConversationSegmentRow: View {
     private func timestampLabel(_ milliseconds: Int) -> String {
         let totalSeconds = max(0, milliseconds / 1000)
         return String(format: "%02d:%02d", totalSeconds / 60, totalSeconds % 60)
-    }
-}
-
-private struct AssistCardView: View {
-    let card: ConversationAssistCard
-    let theme: OmniVoiceTheme
-    let copy: (String) -> Void
-    let speak: (String) -> Void
-    let copySources: ([String]) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: card.kind.systemImage)
-                    .font(.headline)
-                    .themeAccentForeground(theme)
-                    .frame(width: 20)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(card.title)
-                        .font(.headline)
-                        .lineLimit(2)
-                    Text(card.kind.displayName)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-                }
-
-                Spacer(minLength: 8)
-            }
-
-            Text(card.body)
-                .font(.callout)
-                .lineLimit(8)
-                .textSelection(.enabled)
-
-            if !card.sourceReferences.isEmpty {
-                Text(sourceSummary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    copy(card.copyText)
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
-                }
-
-                Button {
-                    speak(card.copyText)
-                } label: {
-                    Label("Speak", systemImage: "speaker.wave.2")
-                }
-
-                Button {
-                    copySources(card.sourceReferences)
-                } label: {
-                    Label("Sources", systemImage: "link")
-                }
-                .disabled(card.sourceReferences.isEmpty)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(12)
-        .themeSurface(theme, cornerRadius: 10, interactive: false)
-    }
-
-    private var sourceSummary: String {
-        "Sources: \(card.sourceReferences.joined(separator: ", "))"
     }
 }
 

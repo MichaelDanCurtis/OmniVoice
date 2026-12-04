@@ -83,13 +83,16 @@ final class RetroCaptureMonitor {
     }
 
     /// Snapshots the most recent buffered speech from RAM (chronological oldest → newest)
-    /// and encodes WAV directly from the single snapshot (zero redundant ring-buffer copy).
-    func captureSnapshot(lastSeconds: Double = 15.0) -> (wavData: Data, samples16kHz: [Float], durationSeconds: Double) {
+    /// and optionally encodes WAV directly from the single snapshot (skip WAV when Parakeet ANE only needs Float32).
+    func captureSnapshot(lastSeconds: Double = 15.0, encodeWAV: Bool = true) -> (wavData: Data, samples16kHz: [Float], durationSeconds: Double) {
         let samples = ringBuffer.snapshotSamples(lastSeconds: lastSeconds)
         guard !samples.isEmpty else {
             return (Data(), [], 0)
         }
         let duration = Double(samples.count) / Double(ringBuffer.sampleRate)
+        guard encodeWAV else {
+            return (Data(), samples, duration)
+        }
         var pcm16 = [Int16](repeating: 0, count: samples.count)
         var clipped = [Float](repeating: 0, count: samples.count)
         var lo: Float = -1.0
@@ -191,7 +194,12 @@ final class RetroCaptureMonitor {
         startTask?.cancel()
         startTask = nil
         captureService.onPCMChunk = nil
-        captureService.stop()
+        if isEngineRunning {
+            let service = captureService
+            audioQueue.async {
+                service.stop()
+            }
+        }
         isEngineRunning = false
     }
 
@@ -200,18 +208,29 @@ final class RetroCaptureMonitor {
         if abs(sourceSampleRate - 16_000.0) < 1.0 {
             return input
         }
-        let ratio = sourceSampleRate / 16_000.0
+        let ratio = Float(sourceSampleRate / 16_000.0)
         guard ratio > 0 else { return input }
-        let outputCount = max(1, Int((Double(input.count) / ratio).rounded(.down)))
-        var output = [Float](repeating: 0, count: outputCount)
-        let lastIndex = input.count - 1
-        for i in 0..<outputCount {
-            let srcPos = Double(i) * ratio
-            let idx0 = min(Int(srcPos), lastIndex)
-            let idx1 = min(idx0 + 1, lastIndex)
-            let frac = Float(srcPos - Double(idx0))
-            output[i] = input[idx0] + (input[idx1] - input[idx0]) * frac
+        let outputCount = max(1, Int((Double(input.count) / Double(ratio)).rounded(.down)))
+        var start: Float = 0
+        var step: Float = ratio
+        var lo: Float = 0
+        var hi: Float = Float(max(0, input.count - 1))
+        var control = [Float](unsafeUninitializedCapacity: outputCount) { buffer, initializedCount in
+            guard let ptr = buffer.baseAddress else { return }
+            let n = vDSP_Length(outputCount)
+            vDSP_vramp(&start, &step, ptr, 1, n)
+            vDSP_vclip(ptr, 1, &lo, &hi, ptr, 1, n)
+            initializedCount = outputCount
         }
-        return output
+        return [Float](unsafeUninitializedCapacity: outputCount) { buffer, initializedCount in
+            guard let dst = buffer.baseAddress else { return }
+            input.withUnsafeBufferPointer { src in
+                control.withUnsafeBufferPointer { ctrl in
+                    guard let s = src.baseAddress, let c = ctrl.baseAddress else { return }
+                    vDSP_vlint(s, c, 1, dst, 1, vDSP_Length(outputCount), vDSP_Length(input.count))
+                }
+            }
+            initializedCount = outputCount
+        }
     }
 }

@@ -124,6 +124,8 @@ public final class EngineStreamingClient: @unchecked Sendable {
     private var onDiagnostics: (@Sendable (EngineStreamingDiagnostics) -> Void)?
     private var diagnostics: EngineStreamingDiagnostics = .idle
     private var lastDiagnosticsEmit: DispatchTime = .now()
+    private var inFlightSends: Int = 0
+    private static let maxInFlightSends: Int = 32
 
     public init(
         baseURL: URL = URL(string: "ws://127.0.0.1:8765")!,
@@ -163,6 +165,7 @@ public final class EngineStreamingClient: @unchecked Sendable {
             self.task?.cancel(with: .normalClosure, reason: nil)
             let token = self.connectionGate.start()
             self.connectionToken = token
+            self.inFlightSends = 0
             self.updateDiagnostics {
                 $0 = EngineStreamingDiagnostics(
                     state: .connecting,
@@ -239,7 +242,8 @@ public final class EngineStreamingClient: @unchecked Sendable {
     }
 
     public func sendPCMFloat32(_ data: Data) {
-        queue.async {
+        queue.async { [weak self] in
+            guard let self else { return }
             guard let task = self.task, let token = self.connectionToken else {
                 self.updateDiagnostics {
                     $0.droppedChunks += 1
@@ -247,15 +251,24 @@ public final class EngineStreamingClient: @unchecked Sendable {
                 }
                 return
             }
+            guard self.inFlightSends < Self.maxInFlightSends else {
+                self.updateDiagnostics {
+                    $0.droppedChunks += 1
+                    $0.droppedBytes += data.count
+                }
+                return
+            }
 
+            self.inFlightSends += 1
             self.updateDiagnostics {
                 $0.chunksSent += 1
                 $0.bytesSent += data.count
             }
             task.send(.data(data)) { [weak self] error in
-                guard let self, let error else { return }
+                guard let self else { return }
                 self.queue.async {
-                    guard self.isCurrent(task: task, token: token) else { return }
+                    self.inFlightSends = max(0, self.inFlightSends - 1)
+                    guard let error, self.isCurrent(task: task, token: token) else { return }
                     self.updateDiagnostics {
                         $0.state = .failed
                         $0.lastError = error.localizedDescription
@@ -266,7 +279,8 @@ public final class EngineStreamingClient: @unchecked Sendable {
     }
 
     public func finish() {
-        queue.async {
+        queue.async { [weak self] in
+            guard let self else { return }
             guard let task = self.task, let token = self.connectionToken else {
                 self.updateDiagnostics { $0.state = .closed }
                 return
@@ -287,13 +301,15 @@ public final class EngineStreamingClient: @unchecked Sendable {
     }
 
     public func cancel() {
-        queue.async {
+        queue.async { [weak self] in
+            guard let self else { return }
             self.task?.cancel(with: .normalClosure, reason: nil)
             if let token = self.connectionToken {
                 self.connectionGate.clear(token)
             }
             self.connectionToken = nil
             self.task = nil
+            self.inFlightSends = 0
             self.updateDiagnostics { $0.state = .cancelled }
         }
     }
@@ -375,17 +391,16 @@ public final class EngineStreamingClient: @unchecked Sendable {
         }
     }
 
-    private static let streamingDecoder = JSONDecoder()
-
     static func decode(_ json: String) -> EngineStreamingMessage? {
         struct StreamingPayload: Decodable {
             let type: String
             let text: String
         }
 
+        let decoder = JSONDecoder()
         guard
             let data = json.data(using: .utf8),
-            let payload = try? streamingDecoder.decode(StreamingPayload.self, from: data)
+            let payload = try? decoder.decode(StreamingPayload.self, from: data)
         else {
             return nil
         }

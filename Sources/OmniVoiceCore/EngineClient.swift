@@ -1339,24 +1339,6 @@ public struct EngineClient: Sendable {
         return try EngineCoding.decoder.decode(SaveEnvelope.self, from: data).memory
     }
 
-    public func recallOmniMemories(query: String, limit: Int = 6) async throws -> [OmniMemoryRecord] {
-        struct RecallRequest: Encodable {
-            let query: String
-            let limit: Int
-        }
-        struct MemoriesEnvelope: Decodable {
-            let memories: [OmniMemoryRecord]
-        }
-        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "memories").appending(path: "recall")
-        var urlRequest = URLRequest(url: endpoint)
-        urlRequest.httpMethod = "POST"
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlRequest.httpBody = try EngineCoding.encoder.encode(RecallRequest(query: query, limit: limit))
-        let (data, response) = try await perform(urlRequest)
-        try validate(response, data: data)
-        return try EngineCoding.decoder.decode(MemoriesEnvelope.self, from: data).memories
-    }
-
     @discardableResult
     public func deleteOmniMemory(id: String) async throws -> Bool {
         struct DeleteEnvelope: Decodable { let deleted: Bool }

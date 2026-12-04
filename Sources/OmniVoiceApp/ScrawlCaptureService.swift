@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreGraphics
 import Foundation
@@ -31,6 +32,9 @@ final class ScrawlCaptureService: ObservableObject {
     private var markDebounceTask: Task<Void, Never>?
     private var globalClickMonitor: Any?
     private var escapeMonitor: Any?
+    private var cachedContentFilter: SCContentFilter?
+    private var cachedStreamConfig: SCStreamConfiguration?
+    private var audioStartTask: Task<Void, Never>?
 
     var onFinishAndPresentHUD: ((ScrawlMemoryItem) -> Void)?
     var onCancelCapture: (() -> Void)?
@@ -63,6 +67,8 @@ final class ScrawlCaptureService: ObservableObject {
         }
 
         activeSelection = selection
+        cachedContentFilter = nil
+        cachedStreamConfig = nil
         startDate = Date()
         rawKeyframes = []
         events = []
@@ -74,16 +80,22 @@ final class ScrawlCaptureService: ObservableObject {
         self.markupModifier = markupModifier
         isCapturing = true
 
-        // Start mic recording using the user's selected microphone
+        // Start mic recording off MainActor using the user's selected microphone
         audioCapture.onLevel = { [weak self] level in
             Task { @MainActor [weak self] in
                 self?.micLevel = level
             }
         }
-        do {
-            _ = try audioCapture.start(deviceUID: microphoneUID, retainSamples: true)
-        } catch {
-            logger.error("Scrawl mic capture failed to start: \(error.localizedDescription, privacy: .public)")
+        audioStartTask?.cancel()
+        let capture = audioCapture
+        audioStartTask = Task { [weak self] in
+            do {
+                _ = try await capture.startAsync(deviceUID: microphoneUID, retainSamples: true)
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.logger.error("Scrawl mic capture failed to start: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
 
         // Show red-ink overlay + compact recording pill
@@ -144,13 +156,20 @@ final class ScrawlCaptureService: ObservableObject {
     }
 
     func cancelCapture() {
+        audioStartTask?.cancel()
+        audioStartTask = nil
         teardownMonitorsAndOverlay()
-        audioCapture.stop()
+        let capture = audioCapture
+        Task.detached(priority: .utility) {
+            capture.stop()
+        }
         isCapturing = false
         isPacking = false
         rawKeyframes.removeAll()
         events.removeAll()
         pendingMarkStrokes.removeAll()
+        cachedContentFilter = nil
+        cachedStreamConfig = nil
         activeSelection = nil
         startDate = nil
         onCancelCapture?()
@@ -180,17 +199,19 @@ final class ScrawlCaptureService: ObservableObject {
         let start = startDate ?? Date()
         let durationMs = max(250, Int((Date().timeIntervalSince(start) * 1000.0).rounded()))
 
+        audioStartTask?.cancel()
+        audioStartTask = nil
         teardownMonitorsAndOverlay()
 
-        var wavData = Data()
-        var samples16kHz: [Float] = []
-        do {
-            let captured = try audioCapture.stopCapturingAudio(encodeWAV: true)
-            wavData = captured.wavData
-            samples16kHz = captured.samples16kHz
-        } catch {
-            logger.error("Scrawl audio stop error: \(error.localizedDescription, privacy: .public)")
-        }
+        let capture = audioCapture
+        let (wavData, samples16kHz): (Data, [Float]) = await Task.detached(priority: .userInitiated) {
+            do {
+                let captured = try capture.stopCapturingAudio(encodeWAV: true)
+                return (captured.wavData, captured.samples16kHz)
+            } catch {
+                return (Data(), [])
+            }
+        }.value
 
         guard let selection else {
             isPacking = false
@@ -256,6 +277,8 @@ final class ScrawlCaptureService: ObservableObject {
 
         rawKeyframes.removeAll()
         events.removeAll()
+        cachedContentFilter = nil
+        cachedStreamConfig = nil
         activeSelection = nil
         startDate = nil
         isPacking = false
@@ -366,6 +389,14 @@ final class ScrawlCaptureService: ObservableObject {
     }
 
     private func grabCurrentFrameImage(for selection: ScrawlCaptureSelection) async -> CGImage? {
+        if let filter = cachedContentFilter, let config = cachedStreamConfig {
+            if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
+                return image
+            }
+            cachedContentFilter = nil
+            cachedStreamConfig = nil
+        }
+
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let ownBundleID = Bundle.main.bundleIdentifier
@@ -382,6 +413,8 @@ final class ScrawlCaptureService: ObservableObject {
                 filter = SCContentFilter(desktopIndependentWindow: scWindow)
                 config.width = max(320, Int((scWindow.frame.width * selection.scale).rounded()))
                 config.height = max(200, Int((scWindow.frame.height * selection.scale).rounded()))
+                cachedContentFilter = filter
+                cachedStreamConfig = config
                 return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             }
 
@@ -411,6 +444,8 @@ final class ScrawlCaptureService: ObservableObject {
                 config.height = max(200, Int((Double(display.height) * Double(scale)).rounded()))
             }
 
+            cachedContentFilter = filter
+            cachedStreamConfig = config
             return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         } catch {
             logger.error("ScreenCaptureKit frame grab failed: \(error.localizedDescription, privacy: .public)")
@@ -459,7 +494,16 @@ final class ScrawlCaptureService: ObservableObject {
 
             let startIdx = min(totalSamples, max(0, Int((Double(tStartMs) / 1000.0) * 16_000.0)))
             let endIdx = min(totalSamples, max(startIdx, Int((Double(tEndMs) / 1000.0) * 16_000.0)))
-            guard endIdx - startIdx >= 2_400 else { continue }
+            let sliceCount = endIdx - startIdx
+            guard sliceCount >= 2_400 else { continue }
+
+            var slicePeak: Float = 0
+            samples16kHz.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    vDSP_maxmgv(base.advanced(by: startIdx), 1, &slicePeak, vDSP_Length(sliceCount))
+                }
+            }
+            guard slicePeak >= 0.012 else { continue }
 
             let slice = Array(samples16kHz[startIdx..<endIdx])
             let text = await transcriber(slice).trimmingCharacters(in: .whitespacesAndNewlines)

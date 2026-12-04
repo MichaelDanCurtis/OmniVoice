@@ -81,26 +81,35 @@ final class DataPathMonitor {
 
     var events: [DataPathTraceEvent] = []
     var isProbeRunning = false
+    var isAnimatingEdges = false
 
     private var clearHighlightTask: Task<Void, Never>?
 
     private init() {}
 
     func syncStatus(_ status: OmniRuntimeStatus?, memoryCount: Int) {
-        self.memoryCount = memoryCount
+        if self.memoryCount != memoryCount {
+            self.memoryCount = memoryCount
+        }
         guard let status else { return }
-        omniInstalled = status.installed
-        omniLoaded = status.loaded
-        omniProviderID = status.providerID
-        loadTimeMs = status.loadTimeMs
-        visionCapable = status.visionCapable ?? (status.providerID == "lfm3-omni-2b")
-        visionLoaded = status.visionLoaded ?? false
-        if visionLoaded {
-            visionStatusLabel = "Loaded (vision_encoder_q8)"
-        } else if visionCapable {
-            visionStatusLabel = "Lazy · 0 MB RAM"
+        if omniInstalled != status.installed { omniInstalled = status.installed }
+        if omniLoaded != status.loaded { omniLoaded = status.loaded }
+        if omniProviderID != status.providerID { omniProviderID = status.providerID }
+        if loadTimeMs != status.loadTimeMs { loadTimeMs = status.loadTimeMs }
+        let nextVisionCapable = status.visionCapable ?? (status.providerID == "lfm3-omni-2b")
+        if visionCapable != nextVisionCapable { visionCapable = nextVisionCapable }
+        let nextVisionLoaded = status.visionLoaded ?? false
+        if visionLoaded != nextVisionLoaded { visionLoaded = nextVisionLoaded }
+        let nextVisionLabel: String
+        if nextVisionLoaded {
+            nextVisionLabel = "Loaded (vision_encoder_q8)"
+        } else if nextVisionCapable {
+            nextVisionLabel = "Lazy · 0 MB RAM"
         } else {
-            visionStatusLabel = "Escalates to Tier 2 Vision"
+            nextVisionLabel = "Escalates to Tier 2 Vision"
+        }
+        if visionStatusLabel != nextVisionLabel {
+            visionStatusLabel = nextVisionLabel
         }
     }
 
@@ -114,6 +123,7 @@ final class DataPathMonitor {
         activeStage = .ears
         activeGraphNodeIDs = ["ears"]
         activeGraphEdgeIDs = []
+        isAnimatingEdges = false
         isListening = true
         activeASRLabel = provider
         targetAppLabel = (targetApp?.isEmpty == false ? targetApp : nil) ?? "Active Window"
@@ -171,6 +181,7 @@ final class DataPathMonitor {
     func recordGraphPlan(_ plan: ModularExecutionPlan, outputText: String? = nil, latencyMs: Int? = nil) {
         activeGraphNodeIDs.formUnion(plan.traversedNodeIDs)
         activeGraphEdgeIDs.formUnion(plan.traversedEdgeIDs)
+        isAnimatingEdges = !activeGraphEdgeIDs.isEmpty
         lastComplexityScore = plan.complexityScore
 
         switch plan.action {
@@ -211,6 +222,7 @@ final class DataPathMonitor {
         markActive(.outputs)
         activeGraphNodeIDs.formUnion(["ears", "tier1-lfm3", "out-paste"])
         activeGraphEdgeIDs.formUnion(["e-ears-gate"])
+        isAnimatingEdges = true
         routeDecision = translated ? .logicTranslated : .directDictation
         lastComplexityScore = 0.12
         lastRoutingReason = translated ? "Translated dictation pass" : "Single-pass ASR + \(style) cleanup"
@@ -243,6 +255,7 @@ final class DataPathMonitor {
             markActive(.tier2)
             activeGraphNodeIDs.formUnion(["ears", "gate-complexity", "tier2-frontier"])
             activeGraphEdgeIDs.formUnion(["e-ears-gate", "e-gate-tier2"])
+            isAnimatingEdges = true
             activeTier2Target = routed.toolName?.capitalized ?? "Frontier LLM"
             currentFlowLabel = "Complexity gate escalated → \(activeTier2Target)"
             record(
@@ -258,6 +271,7 @@ final class DataPathMonitor {
             markActive(.outputs)
             activeGraphNodeIDs.formUnion(["ears", "gate-complexity", "tier1-lfm3"])
             activeGraphEdgeIDs.formUnion(["e-ears-gate", "e-gate-tier1"])
+            isAnimatingEdges = true
             if routed.wavBase64 != nil {
                 activeGraphNodeIDs.insert("out-mouth")
                 activeGraphEdgeIDs.insert("e-tier1-mouth")
@@ -283,6 +297,7 @@ final class DataPathMonitor {
         markActive(.outputs)
         activeGraphNodeIDs.formUnion(["tier2-frontier", "out-paste"])
         activeGraphEdgeIDs.insert("e-tier2-paste")
+        isAnimatingEdges = true
         routeDecision = .escalatedFrontier
         activeTier2Target = targetLabel
         lastOutputKind = targetLabel
@@ -321,6 +336,7 @@ final class DataPathMonitor {
         recalledSnippets.removeAll()
         activeGraphNodeIDs.removeAll()
         activeGraphEdgeIDs.removeAll()
+        isAnimatingEdges = false
         currentFlowLabel = "Trace cleared — ready"
     }
 
@@ -336,6 +352,7 @@ final class DataPathMonitor {
 
         activeGraphNodeIDs = Set(plan.traversedNodeIDs)
         activeGraphEdgeIDs = Set(plan.traversedEdgeIDs)
+        isAnimatingEdges = !activeGraphEdgeIDs.isEmpty
         lastAudioSummary = "Input: \"\(preview(trimmed, limit: 48))\""
         currentFlowLabel = "Running modular graph…"
         record(stage: .ears, badge: "INPUT", message: "\"\(trimmed)\"")
@@ -460,6 +477,7 @@ final class DataPathMonitor {
             try? await Task.sleep(for: .seconds(3.5))
             guard !Task.isCancelled, let self else { return }
             self.activeStage = nil
+            self.isAnimatingEdges = false
         }
     }
 
@@ -502,6 +520,7 @@ struct DataPathMonitorView: View {
     @State private var magnifyBaseZoom: CGFloat = 0.78
     @State private var draggingNodeID: String?
     @State private var dragNodeOrigin: CGPoint = .zero
+    @State private var draggingNodePosition: PipelinePoint?
     @State private var wiringFromNodeID: String?
     @State private var wiringFromPort: PipelinePortKind = .text
     @State private var wiringCursorPoint: CGPoint = .zero
@@ -566,12 +585,16 @@ struct DataPathMonitorView: View {
             monitor.isWindowOpen = false
         }
         .task {
+            var tick = 0
             while !Task.isCancelled {
                 if let status = try? await model.engineClient.omniStatus() {
-                    await model.refreshOmniMemories()
+                    if tick % 5 == 0 {
+                        await model.refreshOmniMemories()
+                    }
                     monitor.syncStatus(status, memoryCount: model.omniMemories.count)
                 }
-                try? await Task.sleep(for: .seconds(1.25))
+                tick &+= 1
+                try? await Task.sleep(for: .seconds(4.0))
             }
         }
     }
@@ -715,37 +738,47 @@ struct DataPathMonitorView: View {
 
     @ViewBuilder
     private func reactFlowCanvas(theme: OmniVoiceTheme, accent: Color) -> some View {
+        let currentGraph = graph
+        let nodeByID = Dictionary(uniqueKeysWithValues: currentGraph.nodes.map { ($0.id, $0) })
+
         GeometryReader { _ in
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: monitor.activeGraphEdgeIDs.isEmpty && wiringFromNodeID == nil)) { timeline in
-                let phase = timeline.date.timeIntervalSinceReferenceDate
-
-                ZStack(alignment: .topLeading) {
-                    // Subtle dotted grid background + edge wires rendered via SwiftUI Canvas
-                    Canvas { ctx, size in
-                        drawDottedGrid(ctx: ctx, size: size)
-                        drawEdges(ctx: ctx, phase: phase)
-                        drawLiveWiringPreview(ctx: ctx)
-                    }
-                    .contentShape(Rectangle())
-                    .gesture(canvasPanGesture)
-                    .gesture(canvasMagnifyGesture)
-                    .onTapGesture {
-                        wiringFromNodeID = nil
-                        selectedNodeID = nil
-                    }
-
-                    // Clickable Edge Labels (click pill to inspect or remove wire)
-                    ForEach(graph.edges) { edge in
-                        edgeLabelButton(edge: edge, accent: accent)
-                    }
-
-                    // Draggable Module Nodes
-                    ForEach(graph.nodes) { node in
-                        nodeCardView(node: node, theme: theme, accent: accent)
-                    }
+            ZStack(alignment: .topLeading) {
+                // Static dotted grid + edge wires + live wire preview
+                Canvas { ctx, size in
+                    drawDottedGrid(ctx: ctx, size: size)
+                    drawStaticEdges(ctx: ctx, edges: currentGraph.edges, nodeByID: nodeByID)
+                    drawLiveWiringPreview(ctx: ctx, nodeByID: nodeByID)
                 }
-                .clipped()
+                .contentShape(Rectangle())
+                .gesture(canvasPanGesture)
+                .gesture(canvasMagnifyGesture)
+                .onTapGesture {
+                    wiringFromNodeID = nil
+                    selectedNodeID = nil
+                }
+
+                // Animated pulse dots isolated strictly to their own lightweight overlay Canvas
+                if monitor.isAnimatingEdges && !monitor.activeGraphEdgeIDs.isEmpty {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                        let phase = timeline.date.timeIntervalSinceReferenceDate
+                        Canvas { ctx, _ in
+                            drawEdgePulses(ctx: ctx, edges: currentGraph.edges, nodeByID: nodeByID, phase: phase)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Clickable Edge Labels (click pill to inspect or remove wire)
+                ForEach(currentGraph.edges) { edge in
+                    edgeLabelButton(edge: edge, nodeByID: nodeByID, accent: accent)
+                }
+
+                // Draggable Module Nodes
+                ForEach(currentGraph.nodes) { node in
+                    nodeCardView(node: node, theme: theme, accent: accent)
+                }
             }
+            .clipped()
         }
     }
 
@@ -753,23 +786,21 @@ struct DataPathMonitorView: View {
         let spacing = max(14, 26 * canvasZoom)
         let offsetX = canvasOffset.width.truncatingRemainder(dividingBy: spacing)
         let offsetY = canvasOffset.height.truncatingRemainder(dividingBy: spacing)
+        var gridPath = Path()
         var x = offsetX
         while x < size.width {
             var y = offsetY
             while y < size.height {
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)),
-                    with: .color(Color.secondary.opacity(0.22))
-                )
+                gridPath.addEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
                 y += spacing
             }
             x += spacing
         }
+        ctx.fill(gridPath, with: .color(Color.secondary.opacity(0.22)))
     }
 
-    private func drawEdges(ctx: GraphicsContext, phase: TimeInterval) {
-        let nodeByID = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0) })
-        for edge in graph.edges {
+    private func drawStaticEdges(ctx: GraphicsContext, edges: [PipelineEdge], nodeByID: [String: PipelineNode]) {
+        for edge in edges {
             guard let src = nodeByID[edge.sourceNodeID], let dst = nodeByID[edge.targetNodeID] else { continue }
             let p0 = screenOutputPort(for: src)
             let p3 = screenInputPort(for: dst)
@@ -785,22 +816,28 @@ struct DataPathMonitorView: View {
                     lineCap: .round
                 )
             )
-
-            if isLit {
-                let t = CGFloat((phase * 0.85).truncatingRemainder(dividingBy: 1.0))
-                let pt = cubicBezierPoint(t: t, p0: p0, p3: p3)
-                let r = max(3.5, 4.5 * canvasZoom)
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)),
-                    with: .color(wireColor)
-                )
-            }
         }
     }
 
-    private func drawLiveWiringPreview(ctx: GraphicsContext) {
+    private func drawEdgePulses(ctx: GraphicsContext, edges: [PipelineEdge], nodeByID: [String: PipelineNode], phase: TimeInterval) {
+        let t = CGFloat((phase * 0.85).truncatingRemainder(dividingBy: 1.0))
+        let r = max(3.5, 4.5 * canvasZoom)
+        for edge in edges where monitor.activeGraphEdgeIDs.contains(edge.id) {
+            guard let src = nodeByID[edge.sourceNodeID], let dst = nodeByID[edge.targetNodeID] else { continue }
+            let p0 = screenOutputPort(for: src)
+            let p3 = screenInputPort(for: dst)
+            let pt = cubicBezierPoint(t: t, p0: p0, p3: p3)
+            let wireColor = Color(hexString: edge.sourcePort.accentHex)
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)),
+                with: .color(wireColor)
+            )
+        }
+    }
+
+    private func drawLiveWiringPreview(ctx: GraphicsContext, nodeByID: [String: PipelineNode]) {
         guard let fromID = wiringFromNodeID,
-              let src = graph.nodes.first(where: { $0.id == fromID }) else { return }
+              let src = nodeByID[fromID] else { return }
         let p0 = screenOutputPort(for: src)
         let path = bezierPath(from: p0, to: wiringCursorPoint)
         ctx.stroke(
@@ -811,8 +848,7 @@ struct DataPathMonitorView: View {
     }
 
     @ViewBuilder
-    private func edgeLabelButton(edge: PipelineEdge, accent: Color) -> some View {
-        let nodeByID = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0) })
+    private func edgeLabelButton(edge: PipelineEdge, nodeByID: [String: PipelineNode], accent: Color) -> some View {
         if let src = nodeByID[edge.sourceNodeID], let dst = nodeByID[edge.targetNodeID] {
             let p0 = screenOutputPort(for: src)
             let p3 = screenInputPort(for: dst)
@@ -848,7 +884,7 @@ struct DataPathMonitorView: View {
     private func nodeCardView(node: PipelineNode, theme: OmniVoiceTheme, accent: Color) -> some View {
         let w = Self.nodeWidth * canvasZoom
         let h = Self.nodeHeight * canvasZoom
-        let topLeft = screenPoint(for: node.position)
+        let topLeft = screenPoint(for: effectivePosition(for: node))
         let isSelected = selectedNodeID == node.id
         let isLit = monitor.activeGraphNodeIDs.contains(node.id)
         let nodeAccent = Color(hexString: node.kind.accentHex)
@@ -915,11 +951,14 @@ struct DataPathMonitorView: View {
                         }
                         let nx = dragNodeOrigin.x + (value.translation.width / canvasZoom)
                         let ny = dragNodeOrigin.y + (value.translation.height / canvasZoom)
-                        updateNodePosition(node.id, to: PipelinePoint(x: nx, y: ny))
+                        draggingNodePosition = PipelinePoint(x: nx, y: ny)
                     }
                     .onEnded { _ in
+                        if let finalPos = draggingNodePosition {
+                            commitNodePosition(node.id, to: finalPos)
+                        }
                         draggingNodeID = nil
-                        model.setModularSystemGraph(graph)
+                        draggingNodePosition = nil
                     }
             )
 
@@ -1119,14 +1158,7 @@ struct DataPathMonitorView: View {
     private func bottomLivePanel(theme: OmniVoiceTheme, accent: Color) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                HStack(spacing: 5) {
-                    Image(systemName: "waveform")
-                        .font(.caption)
-                        .foregroundStyle(monitor.isListening ? .green : accent)
-                    ProgressView(value: Double(monitor.micLevel), total: 1.0)
-                        .frame(width: 68)
-                        .tint(monitor.isListening ? .green : accent)
-                }
+                LiveMicMeterView(monitor: monitor, accent: accent)
                 Divider().frame(height: 14)
                 Text("Last Output:")
                     .font(.caption2.weight(.semibold))
@@ -1221,17 +1253,24 @@ struct DataPathMonitorView: View {
 
     // MARK: - Geometry & Graph Mutators
 
+    private func effectivePosition(for node: PipelineNode) -> PipelinePoint {
+        if draggingNodeID == node.id, let dragPos = draggingNodePosition {
+            return dragPos
+        }
+        return node.position
+    }
+
     private func screenPoint(for p: PipelinePoint) -> CGPoint {
         CGPoint(x: p.x * canvasZoom + canvasOffset.width, y: p.y * canvasZoom + canvasOffset.height)
     }
 
     private func screenOutputPort(for node: PipelineNode) -> CGPoint {
-        let p = screenPoint(for: node.position)
+        let p = screenPoint(for: effectivePosition(for: node))
         return CGPoint(x: p.x + Self.nodeWidth * canvasZoom, y: p.y + (Self.nodeHeight * canvasZoom) / 2)
     }
 
     private func screenInputPort(for node: PipelineNode) -> CGPoint {
-        let p = screenPoint(for: node.position)
+        let p = screenPoint(for: effectivePosition(for: node))
         return CGPoint(x: p.x, y: p.y + (Self.nodeHeight * canvasZoom) / 2)
     }
 
@@ -1304,11 +1343,11 @@ struct DataPathMonitorView: View {
         )
     }
 
-    private func updateNodePosition(_ id: String, to point: PipelinePoint) {
+    private func commitNodePosition(_ id: String, to point: PipelinePoint) {
         var updated = graph
         guard let idx = updated.nodes.firstIndex(where: { $0.id == id }) else { return }
         updated.nodes[idx].position = point
-        model.preferences.nextGenVoice.modularSystemGraph = updated
+        model.setModularSystemGraph(updated)
     }
 
     private func toggleNodeEnabled(_ id: String) {
@@ -1396,32 +1435,63 @@ struct DataPathMonitorView: View {
     }
 }
 
+private struct LiveMicMeterView: View {
+    let monitor: DataPathMonitor
+    let accent: Color
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "waveform")
+                .font(.caption)
+                .foregroundStyle(monitor.isListening ? .green : accent)
+            ProgressView(value: Double(monitor.micLevel), total: 1.0)
+                .frame(width: 68)
+                .tint(monitor.isListening ? .green : accent)
+        }
+    }
+}
+
 private struct WindowLevelSetter: NSViewRepresentable {
     let floating: Bool
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
+        let target: NSWindow.Level = floating ? .floating : .normal
         DispatchQueue.main.async {
-            view.window?.level = floating ? .floating : .normal
+            if view.window?.level != target {
+                view.window?.level = target
+            }
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        let target: NSWindow.Level = floating ? .floating : .normal
+        guard nsView.window?.level != target else { return }
         DispatchQueue.main.async {
-            nsView.window?.level = floating ? .floating : .normal
+            if nsView.window?.level != target {
+                nsView.window?.level = target
+            }
         }
     }
 }
 
 private extension Color {
     init(hexString: String) {
-        let cleaned = hexString.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var int: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&int)
-        let r = Double((int >> 16) & 0xFF) / 255.0
-        let g = Double((int >> 8) & 0xFF) / 255.0
-        let b = Double(int & 0xFF) / 255.0
+        var value: UInt64 = 0
+        for byte in hexString.utf8 {
+            let digit: UInt64
+            switch byte {
+            case 48...57: digit = UInt64(byte - 48)       // '0'...'9'
+            case 65...70: digit = UInt64(byte - 55)       // 'A'...'F'
+            case 97...102: digit = UInt64(byte - 87)      // 'a'...'f'
+            default: continue
+            }
+            value = (value << 4) | digit
+        }
+        let r = Double((value >> 16) & 0xFF) / 255.0
+        let g = Double((value >> 8) & 0xFF) / 255.0
+        let b = Double(value & 0xFF) / 255.0
         self.init(red: r, green: g, blue: b)
     }
 }
