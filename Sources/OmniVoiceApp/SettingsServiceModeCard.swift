@@ -9,7 +9,7 @@ struct SettingsServiceModeCard: View {
     var body: some View {
         let cfg = model.preferences.serviceMode
         let hasKey = !model.effectiveDeepgramAPIKey.isEmpty
-        let registry = AgentRegistry(custom: model.preferences.customAgents)
+        let registry = model.cachedAgentRegistry
         let discoveredIDs = Set(model.discoveredAgents.map(\.id))
 
         OmniGlassCard(theme: model.activeTheme, cornerRadius: 14, strong: cfg.enabled, padding: 14) {

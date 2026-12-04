@@ -5,8 +5,6 @@ import OmniVoiceCore
 struct SettingsOverviewView<RecoveryContent: View>: View {
     @Bindable var model: AppModel
     let selectedProviderStatus: String
-    let streamChunkText: String
-    let streamBytesText: String
     let showTestCaption: () -> Void
     let requestAccessibilityPermission: () -> Void
     let resetAccessibilityPermission: () -> Void
@@ -32,7 +30,7 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
             LazyVGrid(columns: healthColumns, spacing: 10) {
                 microphoneHealthTile(theme: theme)
                 accessibilityHealthTile(theme: theme)
-                streamHealthTile(theme: theme)
+                SettingsStreamHealthTile(model: model, theme: theme)
             }
 
             productivityStatsCard(theme: theme)
@@ -310,38 +308,6 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
     }
 
     @ViewBuilder
-    private func streamHealthTile(theme: OmniVoiceTheme) -> some View {
-        OmniGlassCard(theme: theme, cornerRadius: 13, strong: false, padding: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label("Stream Pipeline", systemImage: "waveform.path.ecg")
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    Circle()
-                        .fill(Color(themeColor: theme.accentColor))
-                        .frame(width: 8, height: 8)
-                }
-
-                Text(model.streamingDiagnostics.state.displayName)
-                    .font(.subheadline.weight(.semibold))
-
-                Text("\(model.streamingDiagnostics.chunksSent) sent · \(model.streamingDiagnostics.partialsReceived) partials · \(streamBytesText)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-
-                if let lastError = model.streamingDiagnostics.lastError {
-                    Text(lastError)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .lineLimit(1)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
     private func recentDictationsCard(theme: OmniVoiceTheme) -> some View {
         OmniGlassCard(theme: theme, cornerRadius: 14, strong: false, padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
@@ -548,6 +514,52 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
             .orange
         case .offline:
             .red
+        }
+    }
+}
+
+/// Isolated child view so high-frequency `streamingDiagnostics` counter updates during
+/// live dictation only re-render this single tile instead of the entire Settings window.
+private struct SettingsStreamHealthTile: View {
+    let model: AppModel
+    let theme: OmniVoiceTheme
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .binary
+        return formatter
+    }()
+
+    var body: some View {
+        let diag = model.streamingDiagnostics
+        let bytesText = Self.byteFormatter.string(fromByteCount: Int64(diag.bytesSent))
+        OmniGlassCard(theme: theme, cornerRadius: 13, strong: false, padding: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label("Stream Pipeline", systemImage: "waveform.path.ecg")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Circle()
+                        .fill(Color(themeColor: theme.accentColor))
+                        .frame(width: 8, height: 8)
+                }
+
+                Text(diag.state.displayName)
+                    .font(.subheadline.weight(.semibold))
+
+                Text("\(diag.chunksSent) sent · \(diag.partialsReceived) partials · \(bytesText)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                if let lastError = diag.lastError {
+                    Text(lastError)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+            }
         }
     }
 }

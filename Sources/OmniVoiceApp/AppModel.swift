@@ -154,11 +154,14 @@ final class AppModel {
     var localDownloadProgress: [String: Double] = [:]
     var localDownloadMessages: [String: String] = [:]
     var installedMLXModelIDs: Set<String> = []
+    var isParakeetModelCached: Bool = false
     var isParakeetLoadedInRAM: Bool = false
     var isOmniModelLoadedInRAM: Bool = false
     var isOmniVisionLoadedInRAM: Bool = false
     var omniLoadedProviderID: String?
     var isMLXCleanupLoadedInRAM: Bool = false
+    var cachedScrawlCapturesDirectory: URL = ScrawlBundleStore.resolvedCapturesDirectory(configuredPath: "")
+    var cachedAgentRegistry: AgentRegistry = AgentRegistry(custom: [])
     var transcripts: [EngineTranscriptRecord]
     var engineRuntimeStatus: EngineRuntimeStatus?
     var engineVoiceProfiles: [EngineVoiceProfileInfo] = []
@@ -430,6 +433,18 @@ final class AppModel {
             self.preferences.asrProvider = .parakeetCoreMLANE
         }
         EngineSupervisor.shared.selectedASRProvider = self.preferences.asrProvider
+        self.cachedAgentRegistry = AgentRegistry(custom: self.preferences.customAgents)
+        let configuredScrawlPath = self.preferences.nextGenVoice.scrawlCapturesDirectory
+        Task { [weak self] in
+            let (parakeetCached, scrawlDir) = await Task.detached(priority: .utility) {
+                let cached = CoreMLParakeetTranscriber.shared.isModelCached
+                let dir = ScrawlBundleStore.resolvedCapturesDirectory(configuredPath: configuredScrawlPath)
+                return (cached, dir)
+            }.value
+            guard let self else { return }
+            self.isParakeetModelCached = parakeetCached
+            self.cachedScrawlCapturesDirectory = scrawlDir
+        }
         loadWorkspace()
     }
 
@@ -825,6 +840,12 @@ final class AppModel {
         guard preferences.nextGenVoice.scrawlCapturesDirectory != path else { return }
         preferences.nextGenVoice.scrawlCapturesDirectory = path
         _ = persistPreferences()
+        Task { [weak self] in
+            let dir = await Task.detached(priority: .utility) {
+                ScrawlBundleStore.resolvedCapturesDirectory(configuredPath: path)
+            }.value
+            self?.cachedScrawlCapturesDirectory = dir
+        }
     }
 
     func setScrawlPasteAttachesContactSheet(_ enabled: Bool) {
@@ -2462,14 +2483,32 @@ final class AppModel {
 
     @MainActor
     func refreshLoadedModelMemoryState() async {
+        let parakeetCached = await Task.detached(priority: .utility) {
+            CoreMLParakeetTranscriber.shared.isModelCached
+        }.value
         let parakeetLoaded = await CoreMLParakeetTranscriber.shared.isLoadedInMemory
         let mlxLoaded = await MLXLocalCleanupService.shared.isLoaded(providerID: preferences.llmCleanupLocalModelID)
         let omniStatus = try? await engineClient.omniStatus()
-        isParakeetLoadedInRAM = parakeetLoaded
-        isMLXCleanupLoadedInRAM = mlxLoaded
-        isOmniModelLoadedInRAM = omniStatus?.loaded == true
-        isOmniVisionLoadedInRAM = omniStatus?.visionLoaded == true
-        omniLoadedProviderID = omniStatus?.providerID
+        if isParakeetModelCached != parakeetCached {
+            isParakeetModelCached = parakeetCached
+        }
+        if isParakeetLoadedInRAM != parakeetLoaded {
+            isParakeetLoadedInRAM = parakeetLoaded
+        }
+        if isMLXCleanupLoadedInRAM != mlxLoaded {
+            isMLXCleanupLoadedInRAM = mlxLoaded
+        }
+        let nextOmniLoaded = omniStatus?.loaded == true
+        if isOmniModelLoadedInRAM != nextOmniLoaded {
+            isOmniModelLoadedInRAM = nextOmniLoaded
+        }
+        let nextVisionLoaded = omniStatus?.visionLoaded == true
+        if isOmniVisionLoadedInRAM != nextVisionLoaded {
+            isOmniVisionLoadedInRAM = nextVisionLoaded
+        }
+        if omniLoadedProviderID != omniStatus?.providerID {
+            omniLoadedProviderID = omniStatus?.providerID
+        }
         if let omniStatus {
             DataPathMonitor.shared.syncStatus(omniStatus, memoryCount: omniMemories.count)
         }
@@ -2808,43 +2847,44 @@ final class AppModel {
         translationCapabilities?.sourceLanguages ?? [TranslationLanguageOption(code: "en", name: "English", isDefault: true)]
     }
 
+    private static let curatedDefaultLanguages: [TranslationLanguageOption] = [
+        TranslationLanguageOption(code: "en", name: "English"),
+        TranslationLanguageOption(code: "es", name: "Spanish", isDefault: true),
+        TranslationLanguageOption(code: "fr", name: "French"),
+        TranslationLanguageOption(code: "de", name: "German"),
+        TranslationLanguageOption(code: "ja", name: "Japanese"),
+        TranslationLanguageOption(code: "zh", name: "Chinese"),
+        TranslationLanguageOption(code: "ko", name: "Korean"),
+        TranslationLanguageOption(code: "it", name: "Italian"),
+        TranslationLanguageOption(code: "pt", name: "Portuguese"),
+        TranslationLanguageOption(code: "nl", name: "Dutch"),
+        TranslationLanguageOption(code: "ru", name: "Russian"),
+        TranslationLanguageOption(code: "ar", name: "Arabic"),
+        TranslationLanguageOption(code: "hi", name: "Hindi"),
+        TranslationLanguageOption(code: "tr", name: "Turkish"),
+        TranslationLanguageOption(code: "pl", name: "Polish"),
+        TranslationLanguageOption(code: "sv", name: "Swedish"),
+        TranslationLanguageOption(code: "no", name: "Norwegian"),
+        TranslationLanguageOption(code: "da", name: "Danish"),
+        TranslationLanguageOption(code: "fi", name: "Finnish"),
+        TranslationLanguageOption(code: "cs", name: "Czech"),
+        TranslationLanguageOption(code: "el", name: "Greek"),
+        TranslationLanguageOption(code: "he", name: "Hebrew"),
+        TranslationLanguageOption(code: "vi", name: "Vietnamese"),
+        TranslationLanguageOption(code: "th", name: "Thai"),
+        TranslationLanguageOption(code: "id", name: "Indonesian"),
+        TranslationLanguageOption(code: "uk", name: "Ukrainian"),
+        TranslationLanguageOption(code: "ro", name: "Romanian"),
+        TranslationLanguageOption(code: "hu", name: "Hungarian"),
+        TranslationLanguageOption(code: "ca", name: "Catalan"),
+        TranslationLanguageOption(code: "ms", name: "Malay"),
+    ]
+
     var translationTargetLanguageOptions: [TranslationLanguageOption] {
-        let curatedDefaultLanguages: [TranslationLanguageOption] = [
-            TranslationLanguageOption(code: "en", name: "English"),
-            TranslationLanguageOption(code: "es", name: "Spanish", isDefault: true),
-            TranslationLanguageOption(code: "fr", name: "French"),
-            TranslationLanguageOption(code: "de", name: "German"),
-            TranslationLanguageOption(code: "ja", name: "Japanese"),
-            TranslationLanguageOption(code: "zh", name: "Chinese"),
-            TranslationLanguageOption(code: "ko", name: "Korean"),
-            TranslationLanguageOption(code: "it", name: "Italian"),
-            TranslationLanguageOption(code: "pt", name: "Portuguese"),
-            TranslationLanguageOption(code: "nl", name: "Dutch"),
-            TranslationLanguageOption(code: "ru", name: "Russian"),
-            TranslationLanguageOption(code: "ar", name: "Arabic"),
-            TranslationLanguageOption(code: "hi", name: "Hindi"),
-            TranslationLanguageOption(code: "tr", name: "Turkish"),
-            TranslationLanguageOption(code: "pl", name: "Polish"),
-            TranslationLanguageOption(code: "sv", name: "Swedish"),
-            TranslationLanguageOption(code: "no", name: "Norwegian"),
-            TranslationLanguageOption(code: "da", name: "Danish"),
-            TranslationLanguageOption(code: "fi", name: "Finnish"),
-            TranslationLanguageOption(code: "cs", name: "Czech"),
-            TranslationLanguageOption(code: "el", name: "Greek"),
-            TranslationLanguageOption(code: "he", name: "Hebrew"),
-            TranslationLanguageOption(code: "vi", name: "Vietnamese"),
-            TranslationLanguageOption(code: "th", name: "Thai"),
-            TranslationLanguageOption(code: "id", name: "Indonesian"),
-            TranslationLanguageOption(code: "uk", name: "Ukrainian"),
-            TranslationLanguageOption(code: "ro", name: "Romanian"),
-            TranslationLanguageOption(code: "hu", name: "Hungarian"),
-            TranslationLanguageOption(code: "ca", name: "Catalan"),
-            TranslationLanguageOption(code: "ms", name: "Malay"),
-        ]
-        if let options = translationCapabilities?.targetLanguages, options.count >= curatedDefaultLanguages.count {
+        if let options = translationCapabilities?.targetLanguages, options.count >= Self.curatedDefaultLanguages.count {
             return options
         }
-        return curatedDefaultLanguages
+        return Self.curatedDefaultLanguages
     }
 
     func translationLanguageLabel(for code: String, in options: [TranslationLanguageOption]) -> String {
@@ -3427,6 +3467,7 @@ final class AppModel {
 
     func addCustomAgent(_ agent: AgentConfiguration) {
         preferences.customAgents.append(agent)
+        cachedAgentRegistry = AgentRegistry(custom: preferences.customAgents)
         guard persistPreferences() else {
             return
         }
@@ -3436,6 +3477,7 @@ final class AppModel {
 
     func removeCustomAgent(id: String) {
         preferences.customAgents.removeAll { $0.id == id }
+        cachedAgentRegistry = AgentRegistry(custom: preferences.customAgents)
         guard persistPreferences() else {
             return
         }
