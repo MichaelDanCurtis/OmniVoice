@@ -43,7 +43,13 @@ async fn main() {
             }
         }
     }
-    let state = Arc::new(AppState::with_model_root(store, auth_token, model_root));
+    let kv_memory_path = data_dir.join("ember_kv_memory.bin");
+    let state = Arc::new(AppState::with_paths(
+        store,
+        auth_token,
+        model_root,
+        Some(kv_memory_path),
+    ));
     let idle_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));

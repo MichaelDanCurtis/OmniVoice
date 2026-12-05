@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,9 @@ use crate::models::ModelManager;
 use crate::omni_router::{
     assess_query_complexity, builtin_escalation_tool_json, builtin_remember_memory_tool_json,
     parse_lfm3_tool_calls, ComplexityAssessment, RouteTarget,
+};
+use crate::titans_lmm::{
+    GlobalKvLayerSlice, GlobalKvMemoryBank, LFM3_GLOBAL_ATTN_LAYERS, TITANS_LFM3_SWA_LAYERS,
 };
 
 // Default special token IDs from LiquidAI/LFM3-Audio-2B-ONNX & LFM3-Omni-2B-ONNX tokenizer.json
@@ -62,6 +66,7 @@ const CODEC_HOP_LEN: usize = 320;
 
 const DEFAULT_IDLE_UNLOAD_SECONDS: u64 = 900;
 const PREFIX_CACHE_CAPACITY: usize = 8;
+const MAX_KV_MEMORY_TOKENS: usize = 1536;
 const TRIE_ROOT_BOOST: f32 = 1.1;
 const TRIE_CONTINUATION_BOOST: f32 = 2.6;
 
@@ -79,6 +84,15 @@ pub enum Lfm3AudioError {
     InvalidArgument(String),
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KvMemoryStatus {
+    pub tokens: usize,
+    pub bytes: usize,
+    pub layers: usize,
+    pub entries: usize,
+    pub persisted_path: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmniRuntimeStatus {
     pub provider_id: String,
@@ -91,6 +105,12 @@ pub struct OmniRuntimeStatus {
     pub missing_files: Vec<String>,
     pub load_time_ms: Option<u64>,
     pub last_used_seconds_ago: Option<u64>,
+    #[serde(default)]
+    pub kv_memory_tokens: usize,
+    #[serde(default)]
+    pub kv_memory_bytes: usize,
+    #[serde(default)]
+    pub kv_memory_entries: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +186,10 @@ enum DecoderInputSlot {
 struct DecoderMetadata {
     input_plan: Vec<(String, DecoderInputSlot)>,
     cache_slot_count: usize,
+    cache_slot_names: Vec<String>,
+    cache_slot_is_f16: Vec<bool>,
+    global_kv_slots: Vec<(usize, usize, usize)>, // (layer_idx, key_slot_idx, value_slot_idx)
+    swa_kv_slots: Vec<(usize, usize, usize)>,    // (layer_idx, key_slot_idx, value_slot_idx)
     hidden_dim: usize,
     present_to_cache_slot: Vec<(String, usize)>,
     keep_one_tensor: Tensor<i64>,
@@ -247,6 +271,7 @@ impl CachedTensor {
 }
 
 struct PrefixCacheEntry {
+    kv_gen: u64,
     prefix_ids: Vec<i64>,
     tensors: Vec<Option<CachedTensor>>,
     last_used_seq: u64,
@@ -261,8 +286,16 @@ struct PrefixStateCache {
 }
 
 impl PrefixStateCache {
-    fn restore(&mut self, prefix_ids: &[i64]) -> Result<Option<Vec<Option<DynValue>>>, Lfm3AudioError> {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.prefix_ids == prefix_ids) {
+    fn restore(
+        &mut self,
+        kv_gen: u64,
+        prefix_ids: &[i64],
+    ) -> Result<Option<Vec<Option<DynValue>>>, Lfm3AudioError> {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.kv_gen == kv_gen && e.prefix_ids == prefix_ids)
+        {
             self.clock += 1;
             self.hits += 1;
             entry.last_used_seq = self.clock;
@@ -281,6 +314,7 @@ impl PrefixStateCache {
 
     fn insert(
         &mut self,
+        kv_gen: u64,
         prefix_ids: Vec<i64>,
         caches: &[Option<DynValue>],
     ) -> Result<(), Lfm3AudioError> {
@@ -293,7 +327,11 @@ impl PrefixStateCache {
         }
         self.clock += 1;
         let seq = self.clock;
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.prefix_ids == prefix_ids) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.kv_gen == kv_gen && e.prefix_ids == prefix_ids)
+        {
             existing.tensors = tensors;
             existing.last_used_seq = seq;
             return Ok(());
@@ -309,6 +347,7 @@ impl PrefixStateCache {
             }
         }
         self.entries.push(PrefixCacheEntry {
+            kv_gen,
             prefix_ids,
             tensors,
             last_used_seq: seq,
@@ -464,6 +503,10 @@ struct LoadedStatusSnapshot {
 pub struct Lfm3AudioRuntime {
     inner: Mutex<Option<LoadedModel>>,
     status_cache: RwLock<LoadedStatusSnapshot>,
+    kv_memory_path: Option<PathBuf>,
+    kv_memory: RwLock<Option<GlobalKvMemoryBank>>,
+    kv_memory_generation: AtomicU64,
+    kv_memory_entries: AtomicUsize,
     idle_unload_after: Duration,
 }
 
@@ -478,8 +521,212 @@ impl Lfm3AudioRuntime {
         Self {
             inner: Mutex::new(None),
             status_cache: RwLock::new(LoadedStatusSnapshot::default()),
+            kv_memory_path: None,
+            kv_memory: RwLock::new(None),
+            kv_memory_generation: AtomicU64::new(0),
+            kv_memory_entries: AtomicUsize::new(0),
             idle_unload_after: Duration::from_secs(DEFAULT_IDLE_UNLOAD_SECONDS),
         }
+    }
+
+    /// Creates a runtime backed by a persistent on-disk `GlobalKvMemoryBank` (`ember_kv_memory.bin`).
+    /// If the file already exists, loads its 6 global-attention KV layers immediately.
+    pub fn with_kv_memory_path(path: PathBuf) -> Self {
+        let loaded_bank = if path.is_file() {
+            GlobalKvMemoryBank::load_from_path(&path).ok()
+        } else {
+            None
+        };
+        let initial_gen = if loaded_bank.is_some() { 1 } else { 0 };
+        let initial_entries = if loaded_bank.is_some() { 1 } else { 0 };
+        Self {
+            inner: Mutex::new(None),
+            status_cache: RwLock::new(LoadedStatusSnapshot::default()),
+            kv_memory_path: Some(path),
+            kv_memory: RwLock::new(loaded_bank),
+            kv_memory_generation: AtomicU64::new(initial_gen),
+            kv_memory_entries: AtomicUsize::new(initial_entries),
+            idle_unload_after: Duration::from_secs(DEFAULT_IDLE_UNLOAD_SECONDS),
+        }
+    }
+
+    pub fn kv_memory_status(&self) -> KvMemoryStatus {
+        let guard = self.kv_memory.read().ok();
+        let bank = guard.as_deref().and_then(|o| o.as_ref());
+        KvMemoryStatus {
+            tokens: bank.map_or(0, |b| b.past_seq_len),
+            bytes: bank.map_or(0, GlobalKvMemoryBank::total_bytes),
+            layers: bank.map_or(0, |b| b.layers.len()),
+            entries: self.kv_memory_entries.load(Ordering::Relaxed),
+            persisted_path: self
+                .kv_memory_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        }
+    }
+
+    /// Appends a fact or session note directly into LFM3's 6 global-attention KV layers
+    /// (`[2, 6, 10, 14, 18, 22]`) and persists `ember_kv_memory.bin` to disk.
+    pub fn remember_kv_memory(
+        &self,
+        models: &ModelManager,
+        text: &str,
+    ) -> Result<KvMemoryStatus, Lfm3AudioError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(Lfm3AudioError::InvalidArgument(
+                "memory text must not be empty".to_string(),
+            ));
+        }
+        let existing_bank = self.kv_memory.read().ok().and_then(|g| g.clone());
+        let formatted = if existing_bank.is_some() {
+            format!("\n- {trimmed}")
+        } else {
+            format!("<|startoftext|>Saved memory notes:\n- {trimmed}")
+        };
+
+        let mut guard = self.inner.lock().expect("lfm3 mutex poisoned");
+        let loaded = Self::ensure_loaded(&mut guard, models)?;
+        loaded.last_used = Instant::now();
+
+        let encode_opts = EncodeOptions::no_specials();
+        let enc = loaded
+            .tokenizer
+            .encode(formatted.as_str(), &encode_opts)
+            .wait()
+            .map_err(|e| Lfm3AudioError::Tokenizer(e.to_string()))?;
+        let new_ids: Vec<i64> = enc
+            .first()
+            .map(|e| e.ids().iter().map(|t| t.id() as i64).collect())
+            .unwrap_or_default();
+        if new_ids.is_empty() {
+            return Ok(self.kv_memory_status());
+        }
+
+        let (mut caches, past_len) = match existing_bank.as_ref() {
+            Some(bank) if bank.past_seq_len > 0 => (
+                seed_global_kv_caches(&loaded.decoder, &loaded.decoder_meta, bank)?,
+                bank.past_seq_len,
+            ),
+            _ => (init_decoder_caches(&loaded.decoder, &loaded.decoder_meta)?, 0),
+        };
+
+        let audio_feat_dim = loaded.audio_feat_dim;
+        let _ = run_decoder_step(
+            &mut loaded.decoder,
+            &loaded.decoder_meta,
+            &mut caches,
+            &new_ids,
+            past_len,
+            &[],
+            0,
+            audio_feat_dim,
+            &[],
+            0,
+            &[],
+            false,
+            None,
+        )?;
+        let total_len = past_len + new_ids.len();
+        let new_bank = extract_global_kv_bank(&caches, &loaded.decoder_meta, total_len)?;
+
+        if let Some(path) = self.kv_memory_path.as_ref() {
+            save_kv_bank_atomic(&new_bank, path)?;
+        }
+        if let Ok(mut slot) = self.kv_memory.write() {
+            *slot = Some(new_bank);
+        }
+        self.kv_memory_generation.fetch_add(1, Ordering::Relaxed);
+        self.kv_memory_entries.fetch_add(1, Ordering::Relaxed);
+        loaded.last_used = Instant::now();
+        self.sync_status_cache(&guard);
+        Ok(self.kv_memory_status())
+    }
+
+    /// Rebuilds the 6-layer Global-KV memory bank cleanly from a list of saved facts.
+    pub fn rebuild_kv_memory(
+        &self,
+        models: &ModelManager,
+        facts: &[String],
+    ) -> Result<KvMemoryStatus, Lfm3AudioError> {
+        let cleaned: Vec<&str> = facts
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return self.clear_kv_memory();
+        }
+        let mut block = String::from("<|startoftext|>Saved memory notes:");
+        for f in &cleaned {
+            block.push_str("\n- ");
+            block.push_str(f);
+        }
+
+        let mut guard = self.inner.lock().expect("lfm3 mutex poisoned");
+        let loaded = Self::ensure_loaded(&mut guard, models)?;
+        loaded.last_used = Instant::now();
+
+        let encode_opts = EncodeOptions::no_specials();
+        let enc = loaded
+            .tokenizer
+            .encode(block.as_str(), &encode_opts)
+            .wait()
+            .map_err(|e| Lfm3AudioError::Tokenizer(e.to_string()))?;
+        let ids: Vec<i64> = enc
+            .first()
+            .map(|e| e.ids().iter().map(|t| t.id() as i64).collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return self.clear_kv_memory();
+        }
+
+        let mut caches = init_decoder_caches(&loaded.decoder, &loaded.decoder_meta)?;
+        let audio_feat_dim = loaded.audio_feat_dim;
+        let _ = run_decoder_step(
+            &mut loaded.decoder,
+            &loaded.decoder_meta,
+            &mut caches,
+            &ids,
+            0,
+            &[],
+            0,
+            audio_feat_dim,
+            &[],
+            0,
+            &[],
+            false,
+            None,
+        )?;
+        let new_bank = extract_global_kv_bank(&caches, &loaded.decoder_meta, ids.len())?;
+
+        if let Some(path) = self.kv_memory_path.as_ref() {
+            save_kv_bank_atomic(&new_bank, path)?;
+        }
+        if let Ok(mut slot) = self.kv_memory.write() {
+            *slot = Some(new_bank);
+        }
+        self.kv_memory_generation.fetch_add(1, Ordering::Relaxed);
+        self.kv_memory_entries
+            .store(cleaned.len(), Ordering::Relaxed);
+        loaded.last_used = Instant::now();
+        self.sync_status_cache(&guard);
+        Ok(self.kv_memory_status())
+    }
+
+    /// Clears the in-transformer Global-KV memory bank and removes its persisted disk file.
+    pub fn clear_kv_memory(&self) -> Result<KvMemoryStatus, Lfm3AudioError> {
+        if let Ok(mut slot) = self.kv_memory.write() {
+            *slot = None;
+        }
+        if let Some(path) = self.kv_memory_path.as_ref() {
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.kv_memory_generation.fetch_add(1, Ordering::Relaxed);
+        self.kv_memory_entries.store(0, Ordering::Relaxed);
+        Ok(self.kv_memory_status())
     }
 
     fn sync_status_cache(&self, slot: &Option<LoadedModel>) {
@@ -517,6 +764,7 @@ impl Lfm3AudioRuntime {
             .provider_id
             .unwrap_or_else(|| provider_id.to_string());
         let vision_capable = active_provider == "lfm3-omni-2b";
+        let kv_status = self.kv_memory_status();
         OmniRuntimeStatus {
             provider_id: active_provider,
             installed,
@@ -532,6 +780,9 @@ impl Lfm3AudioRuntime {
             missing_files: missing,
             load_time_ms: snap.load_time_ms,
             last_used_seconds_ago: snap.last_used.map(|t| t.elapsed().as_secs()),
+            kv_memory_tokens: kv_status.tokens,
+            kv_memory_bytes: kv_status.bytes,
+            kv_memory_entries: kv_status.entries,
         }
     }
 
@@ -603,6 +854,8 @@ impl Lfm3AudioRuntime {
             true,
             true,
             &req.vocabulary,
+            None,
+            0,
         )?;
         loaded.last_used = Instant::now();
         self.sync_status_cache(&guard);
@@ -684,6 +937,8 @@ impl Lfm3AudioRuntime {
             true,
             true,
             &[],
+            None,
+            0,
         )?;
         let translated_text = sanitize_model_text(&gen.text);
 
@@ -709,6 +964,8 @@ impl Lfm3AudioRuntime {
                 false,
                 false,
                 &[],
+                None,
+                0,
             )?;
             if !tts_gen.audio_frames.is_empty() {
                 let wave = decode_codec_frames(loaded, &tts_gen.audio_frames)?;
@@ -768,6 +1025,8 @@ impl Lfm3AudioRuntime {
             false,
             false,
             &[],
+            None,
+            0,
         )?;
         if gen.audio_frames.is_empty() {
             loaded.last_used = Instant::now();
@@ -901,6 +1160,12 @@ impl Lfm3AudioRuntime {
         let (prefix_prompt, suffix_prompt) =
             format_chat_prompt_parts(sys, Some(&user_content), &all_tools, mode_prefill);
 
+        let kv_snapshot = self.kv_memory.read().ok().and_then(|g| g.clone());
+        let kv_gen = if kv_snapshot.is_some() {
+            self.kv_memory_generation.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let gen = run_generation_on_loaded(
             loaded,
             &prefix_prompt,
@@ -912,6 +1177,8 @@ impl Lfm3AudioRuntime {
             !speak,
             true,
             vocabulary,
+            kv_snapshot.as_ref(),
+            kv_gen,
         )?;
 
         let (cleaned_text, calls) = parse_lfm3_tool_calls(&gen.text);
@@ -986,6 +1253,8 @@ impl Lfm3AudioRuntime {
                     false,
                     false,
                     &[],
+                    None,
+                    0,
                 ) {
                     if !tts_gen.audio_frames.is_empty() {
                         if let Ok(wave) = decode_codec_frames(loaded, &tts_gen.audio_frames) {
@@ -1095,6 +1364,8 @@ fn load_tokenizer_compat(path: &Path) -> Result<Tokenizer, Lfm3AudioError> {
 fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<DecoderMetadata, Lfm3AudioError> {
     let mut input_plan: Vec<(String, DecoderInputSlot)> = Vec::new();
     let mut cache_name_to_slot: HashMap<String, usize> = HashMap::new();
+    let mut cache_slot_names: Vec<String> = Vec::new();
+    let mut cache_slot_is_f16: Vec<bool> = Vec::new();
     let mut next_cache_slot = 0usize;
 
     for inlet in decoder.inputs() {
@@ -1111,11 +1382,43 @@ fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<De
             _ => {
                 let idx = next_cache_slot;
                 next_cache_slot += 1;
+                let is_f16 = matches!(
+                    inlet.dtype(),
+                    ValueType::Tensor {
+                        ty: TensorElementType::Float16,
+                        ..
+                    }
+                );
+                cache_slot_names.push(name.clone());
+                cache_slot_is_f16.push(is_f16);
                 cache_name_to_slot.insert(name.clone(), idx);
                 DecoderInputSlot::Cache(idx)
             }
         };
         input_plan.push((name, slot));
+    }
+
+    let mut global_kv_slots: Vec<(usize, usize, usize)> = Vec::new();
+    for &layer_idx in &LFM3_GLOBAL_ATTN_LAYERS {
+        let k_name = format!("past_key_values.{layer_idx}.key");
+        let v_name = format!("past_key_values.{layer_idx}.value");
+        if let (Some(&k_slot), Some(&v_slot)) = (
+            cache_name_to_slot.get(&k_name),
+            cache_name_to_slot.get(&v_name),
+        ) {
+            global_kv_slots.push((layer_idx, k_slot, v_slot));
+        }
+    }
+    let mut swa_kv_slots: Vec<(usize, usize, usize)> = Vec::new();
+    for &layer_idx in &TITANS_LFM3_SWA_LAYERS {
+        let k_name = format!("past_key_values.{layer_idx}.key");
+        let v_name = format!("past_key_values.{layer_idx}.value");
+        if let (Some(&k_slot), Some(&v_slot)) = (
+            cache_name_to_slot.get(&k_name),
+            cache_name_to_slot.get(&v_name),
+        ) {
+            swa_kv_slots.push((layer_idx, k_slot, v_slot));
+        }
     }
 
     let hidden_dim = decoder
@@ -1152,6 +1455,10 @@ fn build_decoder_metadata(decoder: &Session, audio_feat_dim: usize) -> Result<De
     Ok(DecoderMetadata {
         input_plan,
         cache_slot_count: next_cache_slot,
+        cache_slot_names,
+        cache_slot_is_f16,
+        global_kv_slots,
+        swa_kv_slots,
         hidden_dim,
         present_to_cache_slot,
         keep_one_tensor,
@@ -1335,6 +1642,7 @@ struct GeneratedOutput {
     audio_frames: Vec<[i64; NUM_CODEBOOKS]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_generation_on_loaded(
     model: &mut LoadedModel,
     prefix_prompt: &str,
@@ -1346,6 +1654,8 @@ fn run_generation_on_loaded(
     suppress_mixed: bool,
     suppress_audio_out: bool,
     vocabulary: &[String],
+    kv_memory: Option<&GlobalKvMemoryBank>,
+    kv_gen: u64,
 ) -> Result<GeneratedOutput, Lfm3AudioError> {
     // 1a. Lazy-load audio_encoder and encode audio if present -> audio_features [n_audio_tokens, audio_feat_dim]
     let (audio_features, n_audio_tokens) = if let Some(samples) = audio_samples_16k {
@@ -1500,20 +1810,27 @@ fn run_generation_on_loaded(
     }
 
     // 5. Restore or prime the static system+tools prefix KV/conv cache
+    //    (optionally seeded with persisted 6-layer Global-KV episodic memory!).
     let audio_feat_dim = model.audio_feat_dim;
+    let mem_past_len = kv_memory.map_or(0, |b| b.past_seq_len);
     let mut past_len: usize = 0;
     let mut caches = if !prefix_ids.is_empty() {
-        if let Some(restored) = model.prefix_cache.restore(&prefix_ids)? {
-            past_len = prefix_ids.len();
+        if let Some(restored) = model.prefix_cache.restore(kv_gen, &prefix_ids)? {
+            past_len = mem_past_len + prefix_ids.len();
             restored
         } else {
-            let mut fresh = init_decoder_caches(&model.decoder, &model.decoder_meta)?;
+            let mut fresh = match kv_memory {
+                Some(bank) if bank.past_seq_len > 0 => {
+                    seed_global_kv_caches(&model.decoder, &model.decoder_meta, bank)?
+                }
+                _ => init_decoder_caches(&model.decoder, &model.decoder_meta)?,
+            };
             let _ = run_decoder_step(
                 &mut model.decoder,
                 &model.decoder_meta,
                 &mut fresh,
                 &prefix_ids,
-                0,
+                mem_past_len,
                 &[],
                 0,
                 audio_feat_dim,
@@ -1523,12 +1840,18 @@ fn run_generation_on_loaded(
                 false,
                 None,
             )?;
-            model.prefix_cache.insert(prefix_ids.clone(), &fresh)?;
-            past_len = prefix_ids.len();
+            model.prefix_cache.insert(kv_gen, prefix_ids.clone(), &fresh)?;
+            past_len = mem_past_len + prefix_ids.len();
             fresh
         }
     } else {
-        init_decoder_caches(&model.decoder, &model.decoder_meta)?
+        match kv_memory {
+            Some(bank) if bank.past_seq_len > 0 => {
+                past_len = bank.past_seq_len;
+                seed_global_kv_caches(&model.decoder, &model.decoder_meta, bank)?
+            }
+            _ => init_decoder_caches(&model.decoder, &model.decoder_meta)?,
+        }
     };
 
     // 6. Prefill ONLY the dynamic suffix (user turn + audio/image + assistant prefill)
@@ -1784,6 +2107,218 @@ fn init_decoder_caches(
         slots[slot_idx] = Some(dyn_val);
     }
     Ok(slots)
+}
+
+fn extract_tensor_to_f16_kv(val: &DynValue) -> Result<(usize, usize, usize, Vec<u16>), Lfm3AudioError> {
+    match val.dtype() {
+        ValueType::Tensor {
+            ty: TensorElementType::Float32,
+            ..
+        } => {
+            let (shape, data) = val
+                .try_extract_tensor::<f32>()
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+            if shape.len() != 4 {
+                return Err(Lfm3AudioError::Onnx(format!(
+                    "expected 4D KV tensor [1, H, T, D], got {:?}",
+                    shape
+                )));
+            }
+            let h = shape[1].max(0) as usize;
+            let t = shape[2].max(0) as usize;
+            let d = shape[3].max(0) as usize;
+            let bits = data.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+            Ok((h, t, d, bits))
+        }
+        ValueType::Tensor {
+            ty: TensorElementType::Float16,
+            ..
+        } => {
+            let (shape, data) = val
+                .try_extract_tensor::<f16>()
+                .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))?;
+            if shape.len() != 4 {
+                return Err(Lfm3AudioError::Onnx(format!(
+                    "expected 4D f16 KV tensor [1, H, T, D], got {:?}",
+                    shape
+                )));
+            }
+            let h = shape[1].max(0) as usize;
+            let t = shape[2].max(0) as usize;
+            let d = shape[3].max(0) as usize;
+            let bits = data.iter().map(|v| v.to_bits()).collect();
+            Ok((h, t, d, bits))
+        }
+        other => Err(Lfm3AudioError::Onnx(format!(
+            "unsupported global KV dtype: {other:?}"
+        ))),
+    }
+}
+
+fn trim_kv_heads_f16(
+    bits: &[u16],
+    num_heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+    max_tokens: usize,
+) -> (usize, Vec<u16>) {
+    if seq_len <= max_tokens || max_tokens < 2 {
+        return (seq_len, bits.to_vec());
+    }
+    let tail_keep = max_tokens - 1;
+    let tail_start = seq_len - tail_keep;
+    let mut out = Vec::with_capacity(num_heads * max_tokens * head_dim);
+    for h in 0..num_heads {
+        let head_base = h * seq_len * head_dim;
+        // Preserve token 0 (BOS sink) + the most recent `tail_keep` tokens
+        out.extend_from_slice(&bits[head_base..head_base + head_dim]);
+        let tail_off = head_base + tail_start * head_dim;
+        out.extend_from_slice(&bits[tail_off..tail_off + tail_keep * head_dim]);
+    }
+    (max_tokens, out)
+}
+
+fn extract_global_kv_bank(
+    caches: &[Option<DynValue>],
+    meta: &DecoderMetadata,
+    fallback_seq_len: usize,
+) -> Result<GlobalKvMemoryBank, Lfm3AudioError> {
+    if meta.global_kv_slots.is_empty() {
+        return Err(Lfm3AudioError::Onnx(format!(
+            "decoder ONNX exposes no global KV slots among {:?} (cache slots: {:?})",
+            LFM3_GLOBAL_ATTN_LAYERS, meta.cache_slot_names
+        )));
+    }
+    let mut layers = Vec::with_capacity(meta.global_kv_slots.len());
+    let mut effective_seq_len = fallback_seq_len.min(MAX_KV_MEMORY_TOKENS);
+    for &(layer_idx, k_slot, v_slot) in &meta.global_kv_slots {
+        let k_val = caches
+            .get(k_slot)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| Lfm3AudioError::Onnx(format!("missing global K cache for layer {layer_idx}")))?;
+        let v_val = caches
+            .get(v_slot)
+            .and_then(|v| v.as_ref())
+            .ok_or_else(|| Lfm3AudioError::Onnx(format!("missing global V cache for layer {layer_idx}")))?;
+
+        let (kh, kt, kd, k_bits) = extract_tensor_to_f16_kv(k_val)?;
+        let (vh, vt, vd, v_bits) = extract_tensor_to_f16_kv(v_val)?;
+        if kh != vh || kt != vt || kd != vd {
+            return Err(Lfm3AudioError::Onnx(format!(
+                "layer {layer_idx} K/V shape mismatch: ({kh},{kt},{kd}) vs ({vh},{vt},{vd})"
+            )));
+        }
+        let (trimmed_t, k_trim) = trim_kv_heads_f16(&k_bits, kh, kt, kd, MAX_KV_MEMORY_TOKENS);
+        let (_, v_trim) = trim_kv_heads_f16(&v_bits, vh, vt, vd, MAX_KV_MEMORY_TOKENS);
+        effective_seq_len = trimmed_t;
+        layers.push(GlobalKvLayerSlice {
+            layer_idx,
+            num_kv_heads: kh,
+            head_dim: kd,
+            seq_len: trimmed_t,
+            keys_f16: k_trim,
+            values_f16: v_trim,
+        });
+    }
+    Ok(GlobalKvMemoryBank {
+        past_seq_len: effective_seq_len,
+        layers,
+    })
+}
+
+fn kv_bits_to_dyn_value(
+    bits: &[u16],
+    num_heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+    as_f16: bool,
+) -> Result<DynValue, Lfm3AudioError> {
+    let shape = [1usize, num_heads, seq_len, head_dim];
+    if as_f16 {
+        let data: Vec<f16> = bits.iter().map(|&b| f16::from_bits(b)).collect();
+        Tensor::from_array((shape, data))
+            .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))
+            .map(|t| t.into_dyn())
+    } else {
+        let data: Vec<f32> = bits.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+        Tensor::from_array((shape, data))
+            .map_err(|e| Lfm3AudioError::Onnx(e.to_string()))
+            .map(|t| t.into_dyn())
+    }
+}
+
+fn seed_global_kv_caches(
+    session: &Session,
+    meta: &DecoderMetadata,
+    bank: &GlobalKvMemoryBank,
+) -> Result<Vec<Option<DynValue>>, Lfm3AudioError> {
+    let mut slots = init_decoder_caches(session, meta)?;
+    let mut ref_heads = 4usize;
+    let mut ref_dim = 128usize;
+    for slice in &bank.layers {
+        ref_heads = slice.num_kv_heads;
+        ref_dim = slice.head_dim;
+        if let Some(&(_, k_slot, v_slot)) = meta
+            .global_kv_slots
+            .iter()
+            .find(|&&(idx, _, _)| idx == slice.layer_idx)
+        {
+            let k_f16 = meta.cache_slot_is_f16.get(k_slot).copied().unwrap_or(false);
+            let v_f16 = meta.cache_slot_is_f16.get(v_slot).copied().unwrap_or(false);
+            slots[k_slot] = Some(kv_bits_to_dyn_value(
+                &slice.keys_f16,
+                slice.num_kv_heads,
+                slice.seq_len,
+                slice.head_dim,
+                k_f16,
+            )?);
+            slots[v_slot] = Some(kv_bits_to_dyn_value(
+                &slice.values_f16,
+                slice.num_kv_heads,
+                slice.seq_len,
+                slice.head_dim,
+                v_f16,
+            )?);
+        }
+    }
+    // ONNX GroupQueryAttention requires dynamic SWA past caches to match `bank.past_seq_len`
+    // (`total_sequence_length == past_sequence_length + kv_sequence_length`). Zero-fill SWA slots
+    // in RAM without persisting them on disk (only the 6 global layers are stored in ember_kv_memory.bin).
+    if bank.past_seq_len > 0 && !meta.swa_kv_slots.is_empty() {
+        let zero_bits = vec![0u16; ref_heads * bank.past_seq_len * ref_dim];
+        for &(_, k_slot, v_slot) in &meta.swa_kv_slots {
+            let k_f16 = meta.cache_slot_is_f16.get(k_slot).copied().unwrap_or(false);
+            let v_f16 = meta.cache_slot_is_f16.get(v_slot).copied().unwrap_or(false);
+            slots[k_slot] = Some(kv_bits_to_dyn_value(
+                &zero_bits,
+                ref_heads,
+                bank.past_seq_len,
+                ref_dim,
+                k_f16,
+            )?);
+            slots[v_slot] = Some(kv_bits_to_dyn_value(
+                &zero_bits,
+                ref_heads,
+                bank.past_seq_len,
+                ref_dim,
+                v_f16,
+            )?);
+        }
+    }
+    Ok(slots)
+}
+
+fn save_kv_bank_atomic(bank: &GlobalKvMemoryBank, path: &Path) -> Result<(), Lfm3AudioError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Lfm3AudioError::Onnx(format!("create kv memory dir: {e}")))?;
+    }
+    let tmp = path.with_extension("bin.tmp");
+    bank.save_to_path(&tmp)
+        .map_err(|e| Lfm3AudioError::Onnx(format!("save kv memory tmp: {e}")))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|e| Lfm3AudioError::Onnx(format!("rename kv memory file: {e}")))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2954,5 +3489,133 @@ mod tests {
         assert!(prefix.ends_with("<|im_end|>\n"));
         assert!(!prefix.contains("<|audio|>"));
         assert!(suffix.starts_with("<|im_start|>user\n<|audio|><|im_end|>\n<|im_start|>assistant\n<think></think>"));
+    }
+
+    #[test]
+    fn trim_kv_heads_preserves_bos_sink_and_most_recent_tokens() {
+        // 2 heads, 5 tokens, dim 2 -> trim to max 3 tokens => [tok0, tok3, tok4] per head
+        let mut bits = Vec::new();
+        for h in 0..2u16 {
+            for t in 0..5u16 {
+                bits.push(h * 100 + t * 10 + 1);
+                bits.push(h * 100 + t * 10 + 2);
+            }
+        }
+        let (new_len, trimmed) = trim_kv_heads_f16(&bits, 2, 5, 2, 3);
+        assert_eq!(new_len, 3);
+        assert_eq!(
+            trimmed,
+            vec![
+                1, 2, 31, 32, 41, 42, // head 0: tok 0, 3, 4
+                101, 102, 131, 132, 141, 142, // head 1: tok 0, 3, 4
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local installed lfm3-omni-2b-onnx bundle"]
+    fn live_global_kv_memory_persists_and_recalls_unseen_facts_across_restart() {
+        let models = ModelManager::from_env();
+        let (_, _, installed) = models.preferred_lfm3_bundle();
+        assert!(installed, "local LFM3 ONNX bundle must be installed to run live test");
+
+        let kv_path = std::env::temp_dir().join(format!("ember-kv-live-{}.bin", uuid::Uuid::new_v4()));
+
+        // Session 1: Remember 3 strictly unseen facts in LFM3's 6 global KV layers and save to disk!
+        {
+            let rt1 = Lfm3AudioRuntime::with_kv_memory_path(kv_path.clone());
+            let st1 = rt1
+                .remember_kv_memory(&models, "Project Zylar is hosted in Prague.")
+                .expect("remember fact 1");
+            let st2 = rt1
+                .remember_kv_memory(&models, "Project Tavor stores data in ScyllaDB.")
+                .expect("remember fact 2");
+            let st3 = rt1
+                .remember_kv_memory(&models, "Project Brevik is written in Zig.")
+                .expect("remember fact 3");
+            eprintln!(
+                "[Session 1] KV bank: {} tokens, {:.1} KB across {} global layers (entries: {}, {}, {})",
+                st3.tokens,
+                st3.bytes as f64 / 1024.0,
+                st3.layers,
+                st1.entries,
+                st2.entries,
+                st3.entries
+            );
+            assert!(st3.tokens > 20);
+            assert_eq!(st3.layers, 6);
+            assert!(kv_path.is_file());
+        } // rt1 dropped — simulates full engine restart!
+
+        // Session 2: Brand-new runtime loads ember_kv_memory.bin from disk and answers with ZERO prompt memory_context!
+        let rt2 = Lfm3AudioRuntime::with_kv_memory_path(kv_path.clone());
+        let loaded_status = rt2.kv_memory_status();
+        assert!(loaded_status.tokens > 20);
+        assert_eq!(loaded_status.layers, 6);
+
+        let a1 = rt2
+            .route_and_answer(
+                &models,
+                None,
+                None,
+                Some("Which city is Project Zylar hosted in? Reply with just the city name."),
+                None, // ZERO text memory_context! 100% in-transformer Global-KV recall!
+                &[],
+                &[],
+                false,
+                "female",
+                false,
+            )
+            .expect("query 1");
+        let a2 = rt2
+            .route_and_answer(
+                &models,
+                None,
+                None,
+                Some("What database does Project Tavor store data in? Reply with just the database name."),
+                None,
+                &[],
+                &[],
+                false,
+                "female",
+                false,
+            )
+            .expect("query 2");
+        let a3 = rt2
+            .route_and_answer(
+                &models,
+                None,
+                None,
+                Some("What programming language is Project Brevik written in? Reply with just the language."),
+                None,
+                &[],
+                &[],
+                false,
+                "female",
+                false,
+            )
+            .expect("query 3");
+
+        eprintln!("[Session 2 — ZERO prompt context, AFTER restart!]");
+        eprintln!("  Q1 (Zylar city):  {:?} ({} ms)", a1.text, a1.latency_ms);
+        eprintln!("  Q2 (Tavor db):    {:?} ({} ms)", a2.text, a2.latency_ms);
+        eprintln!("  Q3 (Brevik lang): {:?} ({} ms)", a3.text, a3.latency_ms);
+
+        let _ = std::fs::remove_file(&kv_path);
+        assert!(
+            a1.text.to_ascii_lowercase().contains("prague"),
+            "expected Prague, got {:?}",
+            a1.text
+        );
+        assert!(
+            a2.text.to_ascii_lowercase().contains("scylla"),
+            "expected ScyllaDB, got {:?}",
+            a2.text
+        );
+        assert!(
+            a3.text.to_ascii_lowercase().contains("zig"),
+            "expected Zig, got {:?}",
+            a3.text
+        );
     }
 }

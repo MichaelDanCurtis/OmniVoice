@@ -20,8 +20,8 @@ use omnivoice_core::grammar::{
     GrammarCheckResponse, GrammarRuleInfo,
 };
 use omnivoice_core::lfm3_audio::{
-    base64_decode, base64_encode, Lfm3AudioError, Lfm3AudioRuntime, OmniDictateRequest,
-    OmniRuntimeStatus,
+    base64_decode, base64_encode, KvMemoryStatus, Lfm3AudioError, Lfm3AudioRuntime,
+    OmniDictateRequest, OmniRuntimeStatus,
 };
 use omnivoice_core::llm::{complete_chat, list_models, llm_config_is_ready};
 use omnivoice_core::local_llm::LocalLlmRuntime;
@@ -69,11 +69,26 @@ impl AppState {
         auth_token: Option<String>,
         model_root: Option<PathBuf>,
     ) -> Self {
+        Self::with_paths(store, auth_token, model_root, None)
+    }
+
+    pub fn with_paths(
+        store: RuntimeStore,
+        auth_token: Option<String>,
+        model_root: Option<PathBuf>,
+        kv_memory_path: Option<PathBuf>,
+    ) -> Self {
         let models = Arc::new(match model_root {
             Some(root) => ModelManager::new(root),
             None => ModelManager::from_env(),
         });
-        Self::with_custom(store, auth_token, models, Arc::new(LocalLlmRuntime::new()))
+        Self::with_custom_and_kv(
+            store,
+            auth_token,
+            models,
+            Arc::new(LocalLlmRuntime::new()),
+            kv_memory_path,
+        )
     }
 
     pub fn with_custom(
@@ -81,6 +96,16 @@ impl AppState {
         auth_token: Option<String>,
         models: Arc<ModelManager>,
         local_llm: Arc<LocalLlmRuntime>,
+    ) -> Self {
+        Self::with_custom_and_kv(store, auth_token, models, local_llm, None)
+    }
+
+    pub fn with_custom_and_kv(
+        store: RuntimeStore,
+        auth_token: Option<String>,
+        models: Arc<ModelManager>,
+        local_llm: Arc<LocalLlmRuntime>,
+        kv_memory_path: Option<PathBuf>,
     ) -> Self {
         let env_bridge = match (
             std::env::var("OMNIVOICE_SWIFT_BRIDGE_URL").ok(),
@@ -98,11 +123,15 @@ impl AppState {
             .or_else(|| std::env::var("OMNIVOICE_ENGINE_TOKEN").ok())
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let lfm3_audio = match kv_memory_path {
+            Some(path) => Arc::new(Lfm3AudioRuntime::with_kv_memory_path(path)),
+            None => Arc::new(Lfm3AudioRuntime::new()),
+        };
         Self {
             store,
             models,
             local_llm,
-            lfm3_audio: Arc::new(Lfm3AudioRuntime::new()),
+            lfm3_audio,
             http_client: reqwest::Client::new(),
             started_at: Instant::now(),
             auth_token: resolved_auth_token,
@@ -168,6 +197,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(clear_omni_memories),
         )
         .route("/api/omni/memories/recall", post(recall_omni_memories))
+        .route(
+            "/api/omni/memories/kv",
+            get(get_omni_kv_memory)
+                .post(upsert_omni_kv_memory)
+                .delete(clear_omni_kv_memory),
+        )
         .route(
             "/api/omni/memories/:id",
             axum::routing::delete(delete_omni_memory),
@@ -1829,6 +1864,7 @@ async fn omni_route(
                 let saved = state
                     .store
                     .save_memory("fact", &fact, Vec::new(), "voice", 4)?;
+                spawn_kv_memory_append(&state, fact.clone());
                 let reply = format!("Remembered: {fact}");
                 let wav_base64 = if body.speak && state.models.is_lfm3_audio_installed() {
                     let state_bg = state.clone();
@@ -1930,6 +1966,7 @@ async fn omni_route(
                     })
                     .unwrap_or_default();
                 if let Ok(rec) = state.store.save_memory(category, content, tags, "lfm3", 4) {
+                    spawn_kv_memory_append(&state, content.to_string());
                     saved_memory = Some(rec);
                     if let Some(obj) = response_value.as_object_mut() {
                         obj.insert("decision".to_string(), json!("answered_locally"));
@@ -2060,7 +2097,115 @@ async fn save_omni_memory(
         &body.source,
         body.importance,
     )?;
+    spawn_kv_memory_append(&state, body.content);
     Ok(Json(json!({ "memory": rec })))
+}
+
+fn spawn_kv_memory_append(state: &Arc<AppState>, fact: String) {
+    if state.lfm3_audio.kv_memory_status().persisted_path.is_none() {
+        return;
+    }
+    let (_, _, installed) = state.models.preferred_lfm3_bundle();
+    if !installed {
+        return;
+    }
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = state_bg
+                .lfm3_audio
+                .remember_kv_memory(&state_bg.models, &fact);
+        })
+        .await;
+    });
+}
+
+fn spawn_kv_memory_rebuild_from_store(state: &Arc<AppState>) {
+    if state.lfm3_audio.kv_memory_status().persisted_path.is_none() {
+        return;
+    }
+    let (_, _, installed) = state.models.preferred_lfm3_bundle();
+    if !installed {
+        return;
+    }
+    let facts: Vec<String> = state
+        .store
+        .list_memories(100)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = state_bg
+                .lfm3_audio
+                .rebuild_kv_memory(&state_bg.models, &facts);
+        })
+        .await;
+    });
+}
+
+#[derive(Deserialize)]
+struct KvMemoryUpsertBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    sync_from_store: bool,
+}
+
+async fn get_omni_kv_memory(State(state): State<Arc<AppState>>) -> Json<KvMemoryStatus> {
+    Json(state.lfm3_audio.kv_memory_status())
+}
+
+async fn upsert_omni_kv_memory(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<KvMemoryUpsertBody>,
+) -> Result<Json<KvMemoryStatus>, ApiError> {
+    let state_bg = state.clone();
+    let status = if body.sync_from_store {
+        let facts: Vec<String> = state
+            .store
+            .list_memories(100)?
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            state_bg
+                .lfm3_audio
+                .rebuild_kv_memory(&state_bg.models, &facts)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("kv memory rebuild panicked: {e}")))?
+        .map_err(map_lfm3_error)?
+    } else {
+        let text = body
+            .text
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::BadRequest("text or sync_from_store=true is required".to_string())
+            })?;
+        tokio::task::spawn_blocking(move || {
+            state_bg
+                .lfm3_audio
+                .remember_kv_memory(&state_bg.models, &text)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("kv memory remember panicked: {e}")))?
+        .map_err(map_lfm3_error)?
+    };
+    Ok(Json(status))
+}
+
+async fn clear_omni_kv_memory(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<KvMemoryStatus>, ApiError> {
+    let status = state
+        .lfm3_audio
+        .clear_kv_memory()
+        .map_err(map_lfm3_error)?;
+    Ok(Json(status))
 }
 
 async fn recall_omni_memories(
@@ -2076,6 +2221,9 @@ async fn delete_omni_memory(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let deleted = state.store.delete_memory(&id)?;
+    if deleted {
+        spawn_kv_memory_rebuild_from_store(&state);
+    }
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -2083,6 +2231,7 @@ async fn clear_omni_memories(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let cleared = state.store.clear_memories()?;
+    let _ = state.lfm3_audio.clear_kv_memory();
     Ok(Json(json!({ "cleared": cleared })))
 }
 
@@ -2866,5 +3015,56 @@ mod tests {
         assert_eq!(route_json["decision"], "escalate");
         assert_eq!(route_json["tool_name"], "claude");
         assert_eq!(route_json["recalled_memories"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn omni_kv_memory_endpoints_report_and_clear_status() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let kv_path = std::env::temp_dir().join(format!(
+            "omnivoice-engine-kv-{}-{nanos}.bin",
+            std::process::id()
+        ));
+        let state = Arc::new(AppState::with_paths(
+            RuntimeStore::in_memory().unwrap(),
+            Some("engine-secret".to_string()),
+            None,
+            Some(kv_path.clone()),
+        ));
+        let app = build_router(state);
+
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/omni/memories/kv")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let kv_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(get_resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(kv_json["tokens"], 0);
+        assert_eq!(kv_json["bytes"], 0);
+        assert_eq!(kv_json["persisted_path"], kv_path.to_string_lossy().as_ref());
+
+        let del_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/omni/memories/kv")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let _ = std::fs::remove_file(&kv_path);
     }
 }
