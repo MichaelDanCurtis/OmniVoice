@@ -24,6 +24,22 @@ public struct TranscribeResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct OmniKvMemoryStatus: Codable, Equatable, Sendable {
+    public let tokens: Int
+    public let bytes: Int
+    public let layers: Int
+    public let entries: Int
+    public let persistedPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tokens
+        case bytes
+        case layers
+        case entries
+        case persistedPath = "persisted_path"
+    }
+}
+
 public struct OmniRuntimeStatus: Codable, Equatable, Sendable {
     public let providerID: String
     public let installed: Bool
@@ -35,6 +51,9 @@ public struct OmniRuntimeStatus: Codable, Equatable, Sendable {
     public let missingFiles: [String]
     public let loadTimeMs: Int?
     public let lastUsedSecondsAgo: Int?
+    public let kvMemoryTokens: Int?
+    public let kvMemoryBytes: Int?
+    public let kvMemoryEntries: Int?
 
     enum CodingKeys: String, CodingKey {
         case providerID = "provider_id"
@@ -47,6 +66,9 @@ public struct OmniRuntimeStatus: Codable, Equatable, Sendable {
         case missingFiles = "missing_files"
         case loadTimeMs = "load_time_ms"
         case lastUsedSecondsAgo = "last_used_seconds_ago"
+        case kvMemoryTokens = "kv_memory_tokens"
+        case kvMemoryBytes = "kv_memory_bytes"
+        case kvMemoryEntries = "kv_memory_entries"
     }
 }
 
@@ -1359,6 +1381,71 @@ public struct EngineClient: Sendable {
         let (data, response) = try await perform(urlRequest)
         try validate(response, data: data)
         return try JSONDecoder().decode(ClearEnvelope.self, from: data).cleared
+    }
+
+    public func omniKvMemoryStatus() async throws -> OmniKvMemoryStatus {
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        let (data, response) = try await performGET(endpoint)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func rememberOmniKvMemory(text: String, timeoutSeconds: Double = 60.0) async throws -> OmniKvMemoryStatus {
+        struct UpsertBody: Encodable {
+            let text: String
+        }
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(UpsertBody(text: text))
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func syncOmniKvMemoryFromStore(timeoutSeconds: Double = 60.0) async throws -> OmniKvMemoryStatus {
+        struct SyncBody: Encodable {
+            let sync_from_store: Bool
+        }
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(SyncBody(sync_from_store: true))
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func clearOmniKvMemory() async throws -> OmniKvMemoryStatus {
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "DELETE"
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
     }
 
     private func performGET(_ url: URL) async throws -> (Data, URLResponse) {
