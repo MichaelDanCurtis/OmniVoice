@@ -10,3 +10,4 @@ pub mod omni_router;
 pub mod security;
 pub mod self_correction;
 pub mod store;
+pub mod titans_lmm;
