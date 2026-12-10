@@ -74,8 +74,35 @@ final class MeetingCalendarService {
         )
     }
 
-    /// Returns a non-all-day calendar meeting starting within the next `withinMinutes` minutes
-    /// so Co-Pilot can pop a Pre-Meeting Brief right before the call begins.
+    private static let conferencingURLHints: [String] = [
+        "zoom.us",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "meet.google.com",
+        "webex.com",
+        "chime.aws",
+        "whereby.com",
+        "meet.jit.si",
+        "facetime.apple.com",
+        "ringcentral.com",
+        "dialpad.com",
+        "slack.com/huddle",
+    ]
+
+    private static func looksLikeScheduledCall(_ event: EKEvent) -> Bool {
+        if (event.attendees?.count ?? 0) >= 2 {
+            return true
+        }
+        let searchable = [
+            event.url?.absoluteString ?? "",
+            event.location ?? "",
+            event.notes ?? "",
+        ].joined(separator: " ").lowercased()
+        return conferencingURLHints.contains { searchable.contains($0) }
+    }
+
+    /// Returns a non-all-day calendar meeting (with >=2 attendees or a conferencing link)
+    /// starting within the next `withinMinutes` minutes so solo reminders/focus blocks never pop false banners.
     func upcomingMeetingSoon(withinMinutes: Double = 3.0, at now: Date = Date()) -> MeetingCalendarContext? {
         guard isAuthorized else { return nil }
 
@@ -83,6 +110,7 @@ final class MeetingCalendarService {
         let predicate = eventStore.predicateForEvents(withStart: now, end: windowEnd, calendars: nil)
         let upcoming = eventStore.events(matching: predicate)
             .filter { !$0.isAllDay }
+            .filter { Self.looksLikeScheduledCall($0) }
             .filter { event in
                 guard let start = event.startDate else { return false }
                 let delta = start.timeIntervalSince(now)

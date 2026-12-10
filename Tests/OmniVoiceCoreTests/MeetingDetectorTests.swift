@@ -66,7 +66,7 @@ final class MeetingDetectorTests: XCTestCase {
         XCTAssertEqual(detected?.app, .googleMeet)
     }
 
-    func testDetectsTeamsPreJoinLobbyBeforeMicActivates() {
+    func testDetectsTeamsPreJoinLobbyBeforeMicActivatesAndIgnoresPoppedOutChats() {
         let lobby = MeetingAppMatcher.detect(
             runningBundleIDs: ["com.microsoft.teams2"],
             windows: [
@@ -86,8 +86,8 @@ final class MeetingDetectorTests: XCTestCase {
         XCTAssertEqual(lobby?.app, .teams)
         XCTAssertEqual(lobby?.isPreJoin, true)
 
-        // Popped-out second Teams window with a custom meeting title (no "meeting" keyword)
-        let popped = MeetingAppMatcher.detect(
+        // Popped-out Teams Chat or non-call window with mic OFF must NOT falsely trigger a meeting.
+        let poppedChat = MeetingAppMatcher.detect(
             runningBundleIDs: ["com.microsoft.teams2"],
             windows: [
                 RunningWindowSnapshot(
@@ -98,14 +98,12 @@ final class MeetingDetectorTests: XCTestCase {
                 RunningWindowSnapshot(
                     bundleIdentifier: "com.microsoft.teams2",
                     localizedName: "Microsoft Teams",
-                    windowTitle: "Q4 Architecture Review"
+                    windowTitle: "Weekly Standup Notes"
                 ),
             ],
             microphoneActive: false
         )
-        XCTAssertEqual(popped?.app, .teams)
-        XCTAssertEqual(popped?.isPreJoin, true)
-        XCTAssertEqual(popped?.windowTitle, "Q4 Architecture Review")
+        XCTAssertNil(poppedChat)
     }
 
     func testDetectsTeamsWebPreJoinAndActiveTabInBrowser() {
@@ -137,8 +135,9 @@ final class MeetingDetectorTests: XCTestCase {
         XCTAssertEqual(active?.app, .teams)
     }
 
-    func testDetectsGenericTwoWayCallWhenMicAndSystemAudioBothActive() {
-        let detected = MeetingAppMatcher.detect(
+    func testGenericTwoWayCallRequiresPerProcessDuplexAndExplicitCallTitle() {
+        // Without per-process attribution, generic fallback must NOT fire (eliminates false positives).
+        let noAttribution = MeetingAppMatcher.detect(
             runningBundleIDs: ["com.example.CustomDialer"],
             windows: [
                 RunningWindowSnapshot(
@@ -151,24 +150,86 @@ final class MeetingDetectorTests: XCTestCase {
             systemAudioActive: true,
             frontmostBundleID: "com.example.CustomDialer"
         )
-        XCTAssertEqual(detected?.app, .twoWayCall)
-        XCTAssertEqual(detected?.windowTitle, "Call with Jamie")
+        XCTAssertNil(noAttribution)
 
-        // Must NOT fire for OmniCadence itself
-        let selfIgnored = MeetingAppMatcher.detect(
-            runningBundleIDs: ["com.omnicadence.app"],
+        // Ableton Live / DAWs doing duplex audio must NEVER trigger a meeting.
+        let ableton = MeetingAppMatcher.detect(
+            runningBundleIDs: ["com.ableton.live"],
             windows: [
                 RunningWindowSnapshot(
-                    bundleIdentifier: "com.omnicadence.app",
-                    localizedName: "OmniCadence",
-                    windowTitle: "Control Panel"
+                    bundleIdentifier: "com.ableton.live",
+                    localizedName: "Live",
+                    windowTitle: "Untitled"
                 ),
             ],
             microphoneActive: true,
             systemAudioActive: true,
-            frontmostBundleID: "com.omnicadence.app"
+            frontmostBundleID: "com.ableton.live",
+            activeInputBundleIDs: ["com.ableton.live"],
+            activeOutputBundleIDs: ["com.ableton.live"]
         )
-        XCTAssertNil(selfIgnored)
+        XCTAssertNil(ableton)
+
+        // Chrome duplex audio across unrelated tabs (YouTube + voice widget) must NEVER trigger a meeting.
+        let chromeTabs = MeetingAppMatcher.detect(
+            runningBundleIDs: ["com.google.Chrome"],
+            windows: [
+                RunningWindowSnapshot(
+                    bundleIdentifier: "com.google.Chrome",
+                    localizedName: "Google Chrome",
+                    windowTitle: "YouTube — Music Mix"
+                ),
+            ],
+            microphoneActive: true,
+            systemAudioActive: true,
+            frontmostBundleID: "com.google.Chrome",
+            activeInputBundleIDs: ["com.google.Chrome.helper"],
+            activeOutputBundleIDs: ["com.google.Chrome.helper"]
+        )
+        XCTAssertNil(chromeTabs)
+
+        // WebKit GPU helpers (Ember / NeroNook / OmniFlow) and empty-PID daemons must NEVER trigger.
+        let webkitAndPid = MeetingAppMatcher.detect(
+            runningBundleIDs: ["local.neronook", "org.omniflow.edge-mac"],
+            windows: [
+                RunningWindowSnapshot(
+                    bundleIdentifier: "local.neronook",
+                    localizedName: "NeroNook",
+                    windowTitle: "NeroNook"
+                ),
+            ],
+            microphoneActive: true,
+            systemAudioActive: true,
+            frontmostBundleID: "local.neronook",
+            activeInputBundleIDs: ["com.apple.WebKit.GPU", "pid.29511"],
+            activeOutputBundleIDs: ["com.apple.WebKit.GPU", "pid.29511"]
+        )
+        XCTAssertNil(webkitAndPid)
+
+        // Idle FaceTime window with mic OFF must NOT trigger.
+        let idleFaceTime = MeetingAppMatcher.detect(
+            runningBundleIDs: ["com.apple.FaceTime"],
+            windows: [
+                RunningWindowSnapshot(
+                    bundleIdentifier: "com.apple.FaceTime",
+                    localizedName: "FaceTime",
+                    windowTitle: "Alex Rivera"
+                ),
+            ],
+            microphoneActive: false
+        )
+        XCTAssertNil(idleFaceTime)
+
+        // Continuity Phone call via TelephonyUtilities active mic DOES trigger.
+        let continuityCall = MeetingAppMatcher.detect(
+            runningBundleIDs: ["com.apple.TelephonyUtilities"],
+            windows: [],
+            microphoneActive: true,
+            systemAudioActive: true,
+            activeInputBundleIDs: ["com.apple.TelephonyUtilities"],
+            activeOutputBundleIDs: ["com.apple.TelephonyUtilities"]
+        )
+        XCTAssertEqual(continuityCall?.app, .phoneCall)
     }
 
     func testDoesNotTriggerTwoWayCallForDisjointProcessesOrNonCallAIHelpers() {

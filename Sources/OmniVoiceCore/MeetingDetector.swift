@@ -119,6 +119,8 @@ public enum MeetingAppMatcher {
         "com.apple.garageband10",
         "com.apple.quicktimeplayerx",
         "com.apple.voicememos",
+        "com.ableton.live",
+        "com.cockos.reaper",
         "com.obsproject.obs-studio",
         "com.loom.desktop",
         "com.spotify.client",
@@ -132,11 +134,16 @@ public enum MeetingAppMatcher {
         "com.googlecode.iterm2",
         "com.mitchellh.ghostty",
         "com.todesktop.230313mzl4w4u92",
+        "local.neronook",
+        "com.mirabox.streamdock",
+        "pro.betterdisplay.betterdisplay",
+        "systemsoundserverd",
     ]
 
     private static let nonCallAudioBundlePrefixes: [String] = [
         "com.omnicadence.",
         "com.omnispeak.",
+        "org.omniflow.",
         "com.openai.",
         "com.anthropic.",
         "com.google.antigravity",
@@ -146,16 +153,38 @@ public enum MeetingAppMatcher {
         "com.electron.wispr",
         "com.goodsnooze.macwhisper",
         "com.superwhisper",
+        "com.ableton.",
+        "com.native-instruments.",
+        "com.steinberg.",
+        "com.avid.",
+        "com.image-line.",
+        "com.presonus.",
+        "org.audacityteam.",
+        "com.rogueamoeba.",
+        "com.elgato.",
+        "com.blackmagic-design.",
         "com.apple.speech",
+        "com.apple.corespeech",
         "com.apple.siri",
+        "com.apple.assistant",
         "com.apple.accessibility",
+        "com.apple.universalaccess",
         "com.apple.coreaudio",
         "com.apple.audio",
+        "com.apple.audiomxd",
+        "com.apple.mediaremoted",
+        "com.apple.mediaanalysisd",
+        "com.apple.controlcenter",
+        "com.apple.cmio.",
+        "com.apple.cloudpaird",
+        "com.apple.powerchime",
+        "com.apple.webkit.",
+        "pid.",
     ]
 
     public static func isNonCallAudioBundle(_ bundleID: String) -> Bool {
         let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
+        guard !lower.isEmpty else { return true }
         if nonCallAudioBundleIDs.contains(lower) { return true }
         return nonCallAudioBundlePrefixes.contains { lower.hasPrefix($0) }
     }
@@ -196,6 +225,7 @@ public enum MeetingAppMatcher {
             || lower == "com.apple.phone"
             || lower == "com.apple.mobilephone"
             || lower == "com.apple.callservicesd"
+            || lower == "com.apple.telephonyutilities"
             || lower == "com.apple.avconferenced" {
             return "com.apple.facetime"
         }
@@ -238,16 +268,17 @@ public enum MeetingAppMatcher {
             "com.apple.phone",
             "com.apple.mobilephone",
             "com.apple.callservicesd",
+            "com.apple.telephonyutilities",
             "com.apple.avconferenced",
         ])
         if lowerBundles.contains("com.apple.facetime") {
             let ftWindow = windows.first { $0.bundleIdentifier.lowercased() == "com.apple.facetime" }
             let title = ftWindow?.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             let lowerTitle = title?.lowercased() ?? ""
-            let looksLikeCallWindow = !lowerTitle.isEmpty && lowerTitle != "facetime"
-            if facetimeMicActive || looksLikeCallWindow {
+            let explicitIncoming = lowerTitle.contains("incoming") || lowerTitle.contains("ringing")
+            if facetimeMicActive || explicitIncoming {
                 let isPhone = lowerTitle.contains("phone") || lowerTitle.contains("call")
-                let isPreJoin = !facetimeMicActive && (lowerTitle.contains("incoming") || lowerTitle.contains("ringing") || lowerTitle.contains("join"))
+                let isPreJoin = !facetimeMicActive && explicitIncoming
                 return DetectedMeetingEvent(
                     app: isPhone ? .phoneCall : .facetime,
                     bundleIdentifier: "com.apple.FaceTime",
@@ -256,11 +287,14 @@ public enum MeetingAppMatcher {
                 )
             }
         }
-        // Continuity / macOS Phone call via CallServices / Phone app when mic is active
+        // Continuity / macOS Phone call via CallServices / TelephonyUtilities / Phone app when mic is active
         if facetimeMicActive && (
             lowerBundles.contains("com.apple.phone")
                 || lowerBundles.contains("com.apple.mobilephone")
                 || lowerBundles.contains("com.apple.callservicesd")
+                || lowerBundles.contains("com.apple.telephonyutilities")
+                || (filteredInputBundles?.contains("com.apple.telephonyutilities") == true)
+                || (filteredInputBundles?.contains("com.apple.avconferenced") == true)
         ) {
             return DetectedMeetingEvent(
                 app: .phoneCall,
@@ -279,48 +313,29 @@ public enum MeetingAppMatcher {
         )
 
         if hasTeamsApp {
-            // 2a. Explicit Teams pre-join lobby or meeting/call window title (works even before mic turns on!)
-            if let meetingWindow = teamsWindows.first(where: { isTeamsMeetingOrPreJoinTitle($0.windowTitle) }) {
+            // 2a. Explicit Teams pre-join lobby (strict pre-join title only — never ordinary chat threads!)
+            if let preJoinWindow = teamsWindows.first(where: { isStrictTeamsPreJoinTitle($0.windowTitle) }) {
                 return DetectedMeetingEvent(
                     app: .teams,
-                    bundleIdentifier: meetingWindow.bundleIdentifier,
-                    windowTitle: meetingWindow.windowTitle,
-                    isPreJoin: !teamsMicActive && isPreJoinTitle(meetingWindow.windowTitle)
-                )
-            }
-
-            // 2b. Popped-out native Teams meeting/pre-join window heuristic:
-            // New Teams opens a second window for pre-join lobbies and active calls even when the
-            // meeting title doesn't literally contain the word "meeting" or "call".
-            let nativeTeamsWindows = windows.filter {
-                let id = $0.bundleIdentifier.lowercased()
-                return id == "com.microsoft.teams2" || id == "com.microsoft.teams"
-            }
-            let titledNativeTeams = nativeTeamsWindows.filter {
-                !$0.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            if titledNativeTeams.count >= 2,
-               let poppedWindow = titledNativeTeams.first(where: { !isGenericTeamsNavigationTitle($0.windowTitle) }) {
-                return DetectedMeetingEvent(
-                    app: .teams,
-                    bundleIdentifier: poppedWindow.bundleIdentifier,
-                    windowTitle: poppedWindow.windowTitle,
+                    bundleIdentifier: preJoinWindow.bundleIdentifier,
+                    windowTitle: preJoinWindow.windowTitle,
                     isPreJoin: !teamsMicActive
                 )
             }
 
-            // 2c. Active mic while Teams native/PWA is running
+            // 2b. Active mic attributed to Teams native/PWA
             if teamsMicActive {
+                let meetingTitle = teamsWindows.first(where: { isTeamsMeetingOrPreJoinTitle($0.windowTitle) })?.windowTitle
+                    ?? teamsWindows.first?.windowTitle
                 let primaryTeamsBundle = lowerBundles.contains("com.microsoft.teams2")
                     ? "com.microsoft.teams2"
                     : (lowerBundles.contains("com.microsoft.teams")
                         ? "com.microsoft.teams"
                         : (teamsWindows.first?.bundleIdentifier ?? "com.microsoft.teams2"))
-                let anyTitle = teamsWindows.first?.windowTitle
                 return DetectedMeetingEvent(
                     app: .teams,
                     bundleIdentifier: primaryTeamsBundle,
-                    windowTitle: anyTitle
+                    windowTitle: meetingTitle
                 )
             }
         }
@@ -391,12 +406,12 @@ public enum MeetingAppMatcher {
             let lowerTitle = window.windowTitle.lowercased()
             let browserMicActive = micActive(forBundleIDs: [window.bundleIdentifier])
 
-            // Teams Web: detect pre-join lobby EVEN BEFORE mic activates, and any Teams tab when mic is active
+            // Teams Web: strict pre-join lobby or active mic on a Teams tab
             let isTeamsTab = lowerTitle.contains("microsoft teams")
                 || lowerTitle.contains("teams.microsoft.com")
                 || lowerTitle.contains("teams.live.com")
             if isTeamsTab {
-                if isTeamsMeetingOrPreJoinTitle(window.windowTitle) {
+                if isStrictTeamsPreJoinTitle(window.windowTitle) {
                     return DetectedMeetingEvent(
                         app: .teams,
                         bundleIdentifier: window.bundleIdentifier,
@@ -483,70 +498,37 @@ public enum MeetingAppMatcher {
             }
         }
 
-        // 8. Generic Two-Way Call Fallback
-        // When per-process CoreAudio attribution is available (macOS 14.2+), require true
-        // same-app / same-family duplex audio (BOTH input AND output on the same non-ignored app)
-        // so unrelated pairs like ChatGPT mic + Safari video never falsely trigger a call.
+        // 8. Generic Two-Way Call Fallback (Strict Allowlist-Safe Mode)
+        // Never fire on browsers (two unrelated tabs like YouTube + voice AI share one helper process),
+        // never fire on empty-PID/daemon processes or DAWs/audio tools, and never fire without an
+        // explicit call/meeting cue in the duplex app's window title.
         if let inputFamilies, let outputFamilies {
             let duplexFamilies = inputFamilies.intersection(outputFamilies)
+                .filter { !isBrowserOrWebApp($0) && !isNonCallAudioBundle($0) }
             guard !duplexFamilies.isEmpty else { return nil }
+
+            let candidateWindows = windows.filter { window in
+                let bid = window.bundleIdentifier.lowercased()
+                return !isBrowserOrWebApp(bid)
+                    && !isNonCallAudioBundle(bid)
+                    && duplexFamilies.contains(audioFamilyKey(for: bid))
+                    && isExplicitTwoWayCallTitle(window.windowTitle)
+            }
 
             let chosenWindow: RunningWindowSnapshot? = {
                 if let front = frontmostBundleID?.lowercased(),
-                   !isNonCallAudioBundle(front),
-                   duplexFamilies.contains(audioFamilyKey(for: front)),
-                   let frontWin = windows.first(where: { $0.bundleIdentifier.lowercased() == front }) {
+                   let frontWin = candidateWindows.first(where: { $0.bundleIdentifier.lowercased() == front }) {
                     return frontWin
                 }
-                return windows.first(where: {
-                    let bid = $0.bundleIdentifier.lowercased()
-                    return !isNonCallAudioBundle(bid) && duplexFamilies.contains(audioFamilyKey(for: bid))
-                })
+                return candidateWindows.first
             }()
 
-            let bundle = chosenWindow?.bundleIdentifier
-                ?? filteredInputBundles?.first(where: { duplexFamilies.contains(audioFamilyKey(for: $0)) })
-                ?? "system.two-way-call"
-            guard !isNonCallAudioBundle(bundle) else { return nil }
-
-            let appLabel = chosenWindow?.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let title: String?
-            if let winTitle = chosenWindow?.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines), !winTitle.isEmpty {
-                title = winTitle
-            } else if let appLabel, !appLabel.isEmpty {
-                title = "Active call in \(appLabel)"
-            } else {
-                title = "Two-Way Audio Active"
-            }
+            guard let chosenWindow else { return nil }
+            let title = chosenWindow.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             return DetectedMeetingEvent(
                 app: .twoWayCall,
-                bundleIdentifier: bundle,
-                windowTitle: title
-            )
-        } else if microphoneActive && systemAudioActive {
-            let candidateBundle = frontmostBundleID?.lowercased()
-            let chosenWindow: RunningWindowSnapshot? = {
-                if let candidateBundle, !isNonCallAudioBundle(candidateBundle),
-                   let frontWin = windows.first(where: { $0.bundleIdentifier.lowercased() == candidateBundle }) {
-                    return frontWin
-                }
-                return windows.first(where: { !isNonCallAudioBundle($0.bundleIdentifier) })
-            }()
-            let bundle = chosenWindow?.bundleIdentifier ?? frontmostBundleID ?? "system.two-way-call"
-            guard !isNonCallAudioBundle(bundle) else { return nil }
-            let appLabel = chosenWindow?.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let title: String?
-            if let winTitle = chosenWindow?.windowTitle.trimmingCharacters(in: .whitespacesAndNewlines), !winTitle.isEmpty {
-                title = winTitle
-            } else if let appLabel, !appLabel.isEmpty {
-                title = "Active call in \(appLabel)"
-            } else {
-                title = "Two-Way Audio Active"
-            }
-            return DetectedMeetingEvent(
-                app: .twoWayCall,
-                bundleIdentifier: bundle,
-                windowTitle: title
+                bundleIdentifier: chosenWindow.bundleIdentifier,
+                windowTitle: title.isEmpty ? "Active call in \(chosenWindow.localizedName)" : title
             )
         }
 
@@ -580,6 +562,15 @@ public enum MeetingAppMatcher {
         return false
     }
 
+    private static func isStrictTeamsPreJoinTitle(_ title: String) -> Bool {
+        let lower = title.lowercased()
+        let cues = [
+            "choose your audio", "choose your video", "pre-join", "prejoin",
+            "waiting in lobby", "ready to join", "join conversation", "incoming call",
+        ]
+        return cues.contains { lower.contains($0) }
+    }
+
     private static func isTeamsMeetingOrPreJoinTitle(_ title: String) -> Bool {
         let lower = title.lowercased()
         let cues = [
@@ -590,18 +581,18 @@ public enum MeetingAppMatcher {
         return cues.contains { lower.contains($0) }
     }
 
-    private static func isGenericTeamsNavigationTitle(_ title: String) -> Bool {
-        let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.isEmpty || lower == "microsoft teams" || lower == "teams" {
-            return true
-        }
-        let navPrefixes = ["chat |", "activity |", "calendar |", "teams |", "calls |", "files |", "apps |", "planner |"]
-        return navPrefixes.contains { lower.hasPrefix($0) }
+    private static func isExplicitTwoWayCallTitle(_ title: String) -> Bool {
+        let lower = title.lowercased()
+        let cues = [
+            "call with", "voice call", "video call", "incoming call",
+            "in a call", "huddle", "meeting", "conference", "webinar", "phone call",
+        ]
+        return cues.contains { lower.contains($0) }
     }
 
     private static func isPreJoinTitle(_ title: String) -> Bool {
         let lower = title.lowercased()
-        let cues = ["join", "lobby", "waiting", "choose your audio", "pre-join", "prejoin", "ready to join", "incoming", "ringing"]
+        let cues = ["join a meeting", "lobby", "waiting room", "choose your audio", "pre-join", "prejoin", "ready to join", "incoming", "ringing"]
         return cues.contains { lower.contains($0) }
     }
 

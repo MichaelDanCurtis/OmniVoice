@@ -3,14 +3,16 @@ import CoreAudio
 import CoreGraphics
 import Foundation
 import OmniVoiceCore
+import OSLog
 
 /// Lightweight background monitor that detects active and about-to-join Teams,
 /// FaceTime, Phone, Zoom, Google Meet, Slack Huddle, Webex, Discord, WhatsApp,
 /// Signal, Telegram, RingCentral, Dialpad, Chime, upcoming Calendar meetings, and
-/// any generic two-way audio conversation using CoreAudio input+output activity and
+/// explicit two-way calls using per-process CoreAudio attribution and normal-layer
 /// on-screen window metadata.
 @MainActor
 final class MeetingDetectionService {
+    private let logger = Logger(subsystem: "com.omnicadence.app", category: "MeetingDetection")
     var onMeetingDetected: ((DetectedMeetingEvent) -> Void)?
     var onMeetingEnded: ((DetectedMeetingEvent) -> Void)?
     var isEnabled: () -> Bool = { true }
@@ -20,10 +22,10 @@ final class MeetingDetectionService {
 
     private var timer: Timer?
     private var activeCall: DetectedMeetingEvent?
-    private var dismissedCallKey: String?
-    private var dismissedGenericTwoWayUntil: Date?
+    private var dismissedUntilByKey: [String: Date] = [:]
     private var consecutiveIdleChecks = 0
-    private var consecutiveGenericTwoWayChecks = 0
+    private var pendingDetectionKey: String?
+    private var consecutiveDetectionChecks = 0
     private var promptedCalendarKeys: Set<String> = []
     private var cachedUpcomingMeeting: MeetingCalendarContext?
     private var lastCalendarCheckAt: Date = .distantPast
@@ -48,10 +50,10 @@ final class MeetingDetectionService {
         timer?.invalidate()
         timer = nil
         activeCall = nil
-        dismissedCallKey = nil
-        dismissedGenericTwoWayUntil = nil
+        dismissedUntilByKey.removeAll()
         consecutiveIdleChecks = 0
-        consecutiveGenericTwoWayChecks = 0
+        pendingDetectionKey = nil
+        consecutiveDetectionChecks = 0
         promptedCalendarKeys.removeAll()
         cachedUpcomingMeeting = nil
         lastCalendarCheckAt = .distantPast
@@ -59,11 +61,21 @@ final class MeetingDetectionService {
 
     func dismissCurrentPrompt() {
         if let activeCall {
-            dismissedCallKey = callKey(for: activeCall)
-            if activeCall.app == .twoWayCall {
-                dismissedGenericTwoWayUntil = Date().addingTimeInterval(600)
-            }
+            let key = callKey(for: activeCall)
+            let appKey = "app|\(activeCall.app.rawValue)|\(activeCall.bundleIdentifier.lowercased())"
+            let suppressUntil = Date().addingTimeInterval(15 * 60)
+            dismissedUntilByKey[key] = suppressUntil
+            dismissedUntilByKey[appKey] = suppressUntil
+            logger.info("User dismissed meeting prompt (\(activeCall.app.displayName, privacy: .public) / \(activeCall.bundleIdentifier, privacy: .public)); suppressing for 15m")
         }
+    }
+
+    private func isDismissed(_ event: DetectedMeetingEvent, now: Date) -> Bool {
+        let key = callKey(for: event)
+        let appKey = "app|\(event.app.rawValue)|\(event.bundleIdentifier.lowercased())"
+        if let until = dismissedUntilByKey[key], now < until { return true }
+        if let until = dismissedUntilByKey[appKey], now < until { return true }
+        return false
     }
 
     private static let passiveWindowCallBundleIDs: Set<String> = [
@@ -99,22 +111,22 @@ final class MeetingDetectionService {
         guard isEnabled() else {
             if let ended = activeCall {
                 activeCall = nil
-                dismissedCallKey = nil
                 consecutiveIdleChecks = 0
-                consecutiveGenericTwoWayChecks = 0
+                pendingDetectionKey = nil
+                consecutiveDetectionChecks = 0
                 onMeetingEnded?(ended)
             }
             return
         }
 
+        let now = Date()
         let runningApps = NSWorkspace.shared.runningApplications
         let runningBundleIDs = Set(runningApps.compactMap(\.bundleIdentifier))
         let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let frontLower = frontmostBundleID?.lowercased() ?? ""
 
         // Single-pass per-process CoreAudio inspection (macOS 14.2+) so OmniCadence's own mic usage
-        // and non-call AI/audio tools (e.g. ChatGPT/Codex audio helpers, DAWs, recorders) NEVER
-        // trigger Two-Way Call Detection — and unrelated mic + speaker apps can't combine into a false call.
+        // and non-call AI/audio/DAW tools NEVER trigger meeting detection.
         let audioSnapshot = Self.captureExternalAudioProcessSnapshot()
         let effectiveMicActive: Bool
         let systemAudioActive: Bool
@@ -127,9 +139,7 @@ final class MeetingDetectionService {
             systemAudioActive = Self.isDefaultAudioDeviceRunning(selector: kAudioHardwarePropertyDefaultOutputDevice)
         }
 
-        // Check if an upcoming Calendar meeting starts within the next 2 minutes
-        // (cached 30 s so EventKit isn't queried synchronously every 3 s on @MainActor).
-        let now = Date()
+        // Check if an upcoming Calendar meeting (with >=2 attendees or conferencing URL) starts within 2 minutes.
         if now.timeIntervalSince(lastCalendarCheckAt) >= 30.0 {
             lastCalendarCheckAt = now
             cachedUpcomingMeeting = upcomingMeetingSoon()
@@ -138,7 +148,7 @@ final class MeetingDetectionService {
             }
         }
         if activeCall == nil, !isRecordingConversation(), let upcoming = cachedUpcomingMeeting {
-            let stamp = Int((upcoming.startDate ?? Date()).timeIntervalSince1970 / 60)
+            let stamp = Int((upcoming.startDate ?? now).timeIntervalSince1970 / 60)
             let calKey = "cal|\(upcoming.title.lowercased())|\(stamp)"
             if promptedCalendarKeys.insert(calKey).inserted {
                 let isTeams = upcoming.title.lowercased().contains("teams")
@@ -151,15 +161,14 @@ final class MeetingDetectionService {
                     isPreJoin: true
                 )
                 activeCall = event
-                if dismissedCallKey != callKey(for: event) {
+                if !isDismissed(event, now: now) {
+                    logger.info("Calendar meeting detected: title=\(upcoming.title, privacy: .public) attendees=\(upcoming.attendees.count)")
                     onMeetingDetected?(event)
                 }
                 return
             }
         }
 
-        // Inspect windows when in a call, mic is active, a comms app is running, or a browser/PWA is frontmost
-        // (so we catch Teams Web / Meet / Zoom pre-join lobbies immediately while staying idle otherwise).
         let hasPassiveCallApp = runningBundleIDs.contains { Self.passiveWindowCallBundleIDs.contains($0.lowercased()) }
         let frontIsBrowserOrPWA = Self.browserBundleIDs.contains(frontLower)
             || frontLower.hasPrefix("com.google.chrome.app.")
@@ -167,7 +176,8 @@ final class MeetingDetectionService {
             || frontLower.hasPrefix("com.brave.browser.app.")
 
         guard activeCall != nil || effectiveMicActive || hasPassiveCallApp || frontIsBrowserOrPWA else {
-            consecutiveGenericTwoWayChecks = 0
+            pendingDetectionKey = nil
+            consecutiveDetectionChecks = 0
             return
         }
 
@@ -189,42 +199,52 @@ final class MeetingDetectionService {
             activeInputBundleIDs: audioSnapshot?.inputBundleIDs,
             activeOutputBundleIDs: audioSnapshot?.outputBundleIDs
         ) {
-            // Require 2 consecutive polls (~6s) for generic unknown two-way calls so brief
-            // mic taps never spam; known calling apps and pre-join lobbies prompt immediately.
-            if detected.app == .twoWayCall && activeCall == nil {
-                if let cooldownUntil = dismissedGenericTwoWayUntil, Date() < cooldownUntil {
-                    consecutiveGenericTwoWayChecks = 0
-                    return
-                }
-                consecutiveGenericTwoWayChecks += 1
-                guard consecutiveGenericTwoWayChecks >= 2 else { return }
-            } else {
-                consecutiveGenericTwoWayChecks = 0
-            }
-
-            consecutiveIdleChecks = 0
             let key = callKey(for: detected)
             if activeCall == nil {
+                if isDismissed(detected, now: now) {
+                    pendingDetectionKey = nil
+                    consecutiveDetectionChecks = 0
+                    return
+                }
+                // Require 2 consecutive polls (~6 s) before prompting so brief audio blips or
+                // transient window flashes never pop false meeting banners.
+                if pendingDetectionKey == key {
+                    consecutiveDetectionChecks += 1
+                } else {
+                    pendingDetectionKey = key
+                    consecutiveDetectionChecks = 1
+                }
+                guard consecutiveDetectionChecks >= 2 else { return }
+
                 activeCall = detected
-                if !isRecordingConversation(), dismissedCallKey != key {
+                pendingDetectionKey = nil
+                consecutiveDetectionChecks = 0
+                consecutiveIdleChecks = 0
+                if !isRecordingConversation() {
+                    let inList = audioSnapshot?.inputBundleIDs.sorted().joined(separator: ",") ?? "fallback"
+                    let outList = audioSnapshot?.outputBundleIDs.sorted().joined(separator: ",") ?? "fallback"
+                    logger.info("Meeting confirmed: app=\(detected.app.displayName, privacy: .public) bundle=\(detected.bundleIdentifier, privacy: .public) title=\(detected.windowTitle ?? "", privacy: .public) preJoin=\(detected.isPreJoin) in=[\(inList, privacy: .public)] out=[\(outList, privacy: .public)]")
                     onMeetingDetected?(detected)
                 }
+            } else {
+                consecutiveIdleChecks = 0
             }
         } else if let previous = activeCall {
-            consecutiveGenericTwoWayChecks = 0
+            pendingDetectionKey = nil
+            consecutiveDetectionChecks = 0
             // Don't prematurely end an upcoming calendar pre-join prompt before 15 polls (~45s)
             let idleThreshold = previous.app == .upcomingMeeting ? 15 : 3
             consecutiveIdleChecks += 1
             if consecutiveIdleChecks >= idleThreshold {
                 activeCall = nil
-                dismissedCallKey = nil
                 consecutiveIdleChecks = 0
                 if previous.app != .upcomingMeeting {
                     onMeetingEnded?(previous)
                 }
             }
         } else {
-            consecutiveGenericTwoWayChecks = 0
+            pendingDetectionKey = nil
+            consecutiveDetectionChecks = 0
         }
     }
 
@@ -240,6 +260,8 @@ final class MeetingDetectionService {
         var snapshots: [RunningWindowSnapshot] = []
         snapshots.reserveCapacity(infoList.count)
         for info in infoList {
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0 else { continue }
             guard let pidNumber = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
             let pid = pid_t(pidNumber.int32Value)
             guard let app = pidToApp[pid], let bundleID = app.bundleIdentifier else { continue }
