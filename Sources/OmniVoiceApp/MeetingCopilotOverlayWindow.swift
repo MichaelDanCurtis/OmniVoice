@@ -39,7 +39,7 @@ private final class MeetingDetectedBannerState {
 
 @MainActor
 final class MeetingDetectedBannerWindow {
-    private static let bannerSize = CGSize(width: 408, height: 174)
+    private static let bannerSize = CGSize(width: 296, height: 92)
 
     private var panel: NSPanel?
     private let state = MeetingDetectedBannerState()
@@ -97,18 +97,20 @@ final class MeetingDetectedBannerWindow {
         }
 
         panel?.sharingType = stealthMode ? .none : .readOnly
-        let origin = Self.bannerOrigin(corner: corner)
-        panel?.setFrame(CGRect(origin: origin, size: Self.bannerSize), display: true)
+        let targetOrigin = Self.bannerOrigin(corner: corner)
+        let startOrigin = CGPoint(x: targetOrigin.x, y: targetOrigin.y - 8)
+        panel?.setFrame(CGRect(origin: startOrigin, size: Self.bannerSize), display: true)
         panel?.alphaValue = 0
         panel?.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.24
+            ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel?.animator().alphaValue = 1
+            panel?.animator().setFrame(CGRect(origin: targetOrigin, size: Self.bannerSize), display: true)
         }
 
         autoDismissTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(25))
+            try? await Task.sleep(for: .seconds(18))
             guard !Task.isCancelled else { return }
             self?.hide()
         }
@@ -122,11 +124,11 @@ final class MeetingDetectedBannerWindow {
 
     private static func bannerOrigin(corner: MeetingCopilotCorner) -> CGPoint {
         let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let inset: CGFloat = 18
+        let inset: CGFloat = 16
         let x: CGFloat = corner == .topRight
             ? screen.maxX - bannerSize.width - inset
             : screen.minX + inset
-        let y: CGFloat = screen.maxY - bannerSize.height - inset
+        let y: CGFloat = screen.minY + inset
         return CGPoint(x: x, y: y)
     }
 }
@@ -152,86 +154,101 @@ private struct MeetingDetectedBannerView: View {
                    title.caseInsensitiveCompare(event.app.displayName) != .orderedSame {
                     return title
                 }
-                return "Record live two-way audio with speaker diarization & Co-Pilot?"
+                return "Record audio & Co-Pilot?"
             }()
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     ZStack {
                         Circle()
                             .fill(Color.green.opacity(0.18))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 24, height: 24)
                         Image(systemName: event.app.systemImage)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.green)
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(headline)
-                            .font(.headline)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
                         Text(detailLine)
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
 
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
+
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .background(
+                                Circle()
+                                    .fill(Color.primary.opacity(0.08))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Ignore this call for 15 minutes")
+                    .accessibilityLabel("Ignore")
                 }
 
-                // Interactive 2-Way Audio & Speaker Diarization options right in the popup
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         state.captureTwoWayAudio.toggle()
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Image(systemName: state.captureTwoWayAudio ? "waveform.and.mic" : "mic.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(state.captureTwoWayAudio ? "2-Way (Me+Them)" : "Mic Only")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(state.captureTwoWayAudio ? "2-Way" : "Mic")
                                 .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(state.captureTwoWayAudio ? Color.accentColor.opacity(0.20) : Color.primary.opacity(0.08))
                         )
                         .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .stroke(state.captureTwoWayAudio ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.14), lineWidth: 0.8)
                         }
                     }
                     .buttonStyle(.plain)
+                    .help(state.captureTwoWayAudio ? "2-Way Audio (Me + Them)" : "Microphone Only")
 
                     Button {
                         state.diarizationEnabled.toggle()
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Image(systemName: state.diarizationEnabled ? "person.2.wave.2.fill" : "person.2.slash")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(state.diarizationEnabled ? "Diarize: \(state.diarizationEngineLabel)" : "Diarization Off")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Diarize")
                                 .font(.caption2.weight(.semibold))
                                 .lineLimit(1)
-                                .truncationMode(.tail)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(state.diarizationEnabled ? Color.green.opacity(0.20) : Color.primary.opacity(0.08))
                         )
                         .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .stroke(state.diarizationEnabled ? Color.green.opacity(0.45) : Color.primary.opacity(0.14), lineWidth: 0.8)
                         }
                     }
                     .buttonStyle(.plain)
-                }
+                    .help(state.diarizationEnabled ? "Speaker Diarization: \(state.diarizationEngineLabel)" : "Speaker Diarization Off")
 
-                HStack(spacing: 8) {
+                    Spacer(minLength: 4)
+
                     Button {
                         onStart(
                             event,
@@ -241,22 +258,17 @@ private struct MeetingDetectedBannerView: View {
                             )
                         )
                     } label: {
-                        Label("Start Recording", systemImage: "record.circle")
-                            .frame(maxWidth: .infinity)
+                        Label("Record", systemImage: "record.circle")
+                            .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-
-                    Button("Ignore") {
-                        onDismiss()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
-            .padding(14)
-            .frame(width: 408, height: 174, alignment: .topLeading)
-            .themeSurface(state.theme, cornerRadius: 16, strong: true, interactive: false)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(width: 296, height: 92, alignment: .topLeading)
+            .themeSurface(state.theme, cornerRadius: 13, strong: true, interactive: false)
             .preferredColorScheme(state.appearanceMode.colorScheme)
         }
     }
