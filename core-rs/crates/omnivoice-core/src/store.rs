@@ -209,8 +209,23 @@ impl RuntimeStore {
                 tags,
                 category
             );
+            CREATE INDEX IF NOT EXISTS idx_transcripts_created_at
+                ON transcripts(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_conv_segments_session_start
+                ON conversation_segments(session_id, start_ms);
+            CREATE INDEX IF NOT EXISTS idx_conv_assist_cards_session
+                ON conversation_assist_cards(session_id);
+            CREATE INDEX IF NOT EXISTS idx_memories_rank
+                ON memories(importance DESC, updated_at DESC);
             "#,
         )?;
+        Ok(())
+    }
+
+    /// Lightweight SQLite + filesystem-FD health probe used by `GET /health`.
+    pub fn ping(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _: i64 = conn.query_row("SELECT 1", [], |row| row.get(0))?;
         Ok(())
     }
 
@@ -237,7 +252,7 @@ impl RuntimeStore {
             sample_rate,
             duration_ms,
         };
-        let conn = self.conn.lock().expect("store mutex poisoned");
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO transcripts (id, created_at, source, raw_text, cleaned_text, provider, style, audio_bytes, sample_rate, duration_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -254,6 +269,18 @@ impl RuntimeStore {
                 record.duration_ms,
             ],
         )?;
+        // Amortized retention cap (5,000 transcripts) so SQLite never grows unboundedly.
+        static TRANSCRIPT_INSERT_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if TRANSCRIPT_INSERT_COUNT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(100)
+        {
+            let _ = conn.execute(
+                "DELETE FROM transcripts WHERE id NOT IN (SELECT id FROM transcripts ORDER BY created_at DESC, rowid DESC LIMIT 5000)",
+                [],
+            );
+        }
         Ok(record)
     }
 
@@ -681,14 +708,19 @@ impl RuntimeStore {
         profile_id: &str,
         patch: &serde_json::Value,
     ) -> Result<(serde_json::Value, String), StoreError> {
-        let existing = self
-            .get_settings_profile(profile_id)?
-            .map(|(v, _)| v)
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let existing: serde_json::Value = conn
+            .query_row(
+                "SELECT settings_json FROM voice_settings_profiles WHERE profile_id = ?1",
+                params![profile_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         let merged = merge_json_objects(&existing, patch);
         let updated_at = Utc::now().to_rfc3339();
         let serialized = serde_json::to_string(&merged).unwrap_or_else(|_| "{}".to_string());
-        let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
             r#"
             INSERT INTO voice_settings_profiles (profile_id, settings_json, updated_at)

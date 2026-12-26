@@ -224,6 +224,7 @@ final class AppModel {
     @ObservationIgnored let llmSecretStore = LLMSecretStore()
     private static let legacyOpenAIProviderID = "openai_compatible_legacy"
     static let deepgramSecretProviderID = "deepgram"
+    static let openAITranscriptionSecretProviderID = "openai_transcription"
     static let emberSecretProviderID = "ember"
     private static let logger = Logger(subsystem: "com.omnicadence.app", category: "AppModel")
     /// True when saved preferences couldn't be decoded at launch and defaults were used.
@@ -242,6 +243,7 @@ final class AppModel {
     @ObservationIgnored var onMouseShortcutsChanged: ((OmniVoicePreferences) -> Void)?
     @ObservationIgnored var onThemeChanged: ((OmniVoiceTheme, AppAppearanceMode) -> Void)?
     @ObservationIgnored var onCaptionGlassOpacityChanged: ((Double) -> Void)?
+    @ObservationIgnored var onShowLiveCaptionWordsChanged: ((Bool) -> Void)?
     @ObservationIgnored var onCustomAgentsChanged: (([AgentConfiguration]) -> Void)?
     @ObservationIgnored var onMeetingCopilotModal: ((MeetingCopilotModalItem) -> Void)?
     @ObservationIgnored var onMeetingCopilotSessionChanged: ((String?, String?, Bool) -> Void)?
@@ -280,10 +282,18 @@ final class AppModel {
     var deepgramAPIKey: String = ""
     var deepgramConnectionStatus: String?
     var isTestingDeepgramConnection = false
+    var openAITranscriptionAPIKey: String = ""
+    var openAITranscriptionConnectionStatus: String?
+    var isTestingOpenAITranscriptionConnection = false
+    @ObservationIgnored private var lastEngineRefreshAt: Date = .distantPast
     var emberAPIToken: String = ""
     var emberConnectionStatus: String?
     var isTestingEmberConnection = false
     var emberInfernoEnvironment = EmberInfernoEnvironmentStatus()
+    var emberVoicePersona: EmberVoicePersona = .defaults
+    var emberVoiceSyncedWithEmber = false
+    var emberVoiceSyncStatus: String = "Cached locally"
+    var isSyncingEmberVoicePersona = false
     var isCommandModeActive = false
     @ObservationIgnored var onToggleCommandMode: (() -> Void)?
     var isEmberWalkieTalkieActive = false
@@ -3068,7 +3078,7 @@ final class AppModel {
     }
 
     func loadHuggingFaceTokenFromKeychain() {
-        huggingFaceTokenDraft = huggingFaceTokenStore.load() ?? ""
+        huggingFaceTokenDraft = huggingFaceTokenStore.load(allowUI: true) ?? ""
         statusText = huggingFaceTokenDraft.isEmpty ? "No Hugging Face token in Keychain" : "Hugging Face token loaded"
     }
 
@@ -3818,7 +3828,16 @@ final class AppModel {
         statusText = enabled ? "Auto-learn on" : "Auto-learn off"
     }
 
+    func refreshEngineStatusIfStale(minInterval: TimeInterval = 15.0) async {
+        let now = Date()
+        if case .online = engineState, now.timeIntervalSince(lastEngineRefreshAt) < minInterval {
+            return
+        }
+        await refreshEngineStatus()
+    }
+
     func refreshEngineStatus() async {
+        lastEngineRefreshAt = Date()
         engineState = .checking
         await loadEngineStatus(startEngineIfOffline: true)
         await refreshStartupChecks()
@@ -3893,12 +3912,12 @@ final class AppModel {
             modelDetail = "Service Mode active: \(serviceModeStatusSummary)."
         } else if isServiceModeEnabled {
             modelState = .warning
-            modelDetail = "Service Mode enabled — add your Deepgram API key in Settings → Models."
+            modelDetail = "Service Mode enabled — add your \(preferences.serviceMode.transcriptionProvider.displayName) API key in Settings → Models."
         } else if preferences.asrProvider == .fake {
             modelState = .warning
             modelDetail = "Fake ASR is selected for testing."
         } else if preferences.asrProvider == .parakeetCoreMLANE {
-            if CoreMLParakeetTranscriber().isModelCached {
+            if CoreMLParakeetTranscriber.shared.isModelCached {
                 modelState = .passed
                 modelDetail = "Parakeet TDT v3 (CoreML ANE) is installed on-device."
             } else {
@@ -3924,7 +3943,7 @@ final class AppModel {
 
         let diarizationState: StartupCheckState
         let diarizationDetail: String
-        if isServiceModeReady && preferences.serviceMode.deepgramDiarize {
+        if isServiceModeReady && preferences.serviceMode.cloudDiarizationActive {
             diarizationState = .passed
             diarizationDetail = "Deepgram cloud diarization active (zero local models loaded)."
         } else if !conversationDiarizationEnabled {
@@ -3939,36 +3958,45 @@ final class AppModel {
         } else if preferences.conversationDiarizationProvider == "sortformer-coreml-ane"
             || preferences.conversationDiarizationProvider.hasPrefix("mlx-sortformer") {
             diarizationState = .passed
-            diarizationDetail = "Sortformer (CoreML ANE) is built-in and ready for meetings."
+            diarizationDetail = "Offline 2-track (Me / Them) meeting capture is ready."
         } else {
             diarizationState = .warning
             diarizationDetail = "Diarization provider status has not loaded yet."
         }
 
-        startupChecks = [
+        var checks: [StartupCheckItem] = []
+        #if DEBUG
+        checks.append(
             StartupCheckItem(
                 id: "app-path",
                 title: "Stable app path",
                 detail: appPathState == .passed ? currentAppPath : "Running from \(currentAppPath); expected \(expectedAppPath) or /Applications/OmniCadence.app.",
                 state: appPathState,
                 action: .refresh
-            ),
+            )
+        )
+        checks.append(
             StartupCheckItem(
                 id: "launch-services",
                 title: "Apple app registry",
                 detail: registrationCount == 1
                     ? "One OmniCadence registration is active."
-                    : "\(registrationCount) OmniCadence registrations are active. Relaunch through the OmniCadence launcher to repair this.",
+                    : "\(registrationCount) OmniCadence registrations are active.",
                 state: registrationState,
                 action: .refresh
-            ),
+            )
+        )
+        checks.append(
             StartupCheckItem(
                 id: "signing",
                 title: "Signing identity",
                 detail: signingDetail,
                 state: signingState,
                 action: .refresh
-            ),
+            )
+        )
+        #endif
+        checks.append(contentsOf: [
             StartupCheckItem(
                 id: "accessibility",
                 title: "Accessibility",
@@ -4006,7 +4034,8 @@ final class AppModel {
                 state: diarizationState,
                 action: diarizationState == .failed ? .diarizationModel : nil
             )
-        ]
+        ])
+        startupChecks = checks
     }
 
     private func loadEngineStatus(startEngineIfOffline: Bool) async {
@@ -4063,6 +4092,8 @@ final class AppModel {
             statusText = "Engine online"
         } catch {
             if startEngineIfOffline {
+                EngineSupervisor.shared.preferredBackendMode = preferences.engineBackendMode
+                EngineSupervisor.shared.selectedASRProvider = preferences.asrProvider
                 let errText = error.localizedDescription.lowercased()
                 let isAuthMismatch = errText.contains("401") || errText.contains("unauthorized")
                 let startResult: EngineStartResult
@@ -4137,7 +4168,7 @@ final class AppModel {
 
         let effectiveRaw = trimmedRaw.isEmpty ? trimmedCleaned : trimmedRaw
         let effectiveCleaned = trimmedCleaned.isEmpty ? effectiveRaw : trimmedCleaned
-        let effectiveProvider = provider ?? (isServiceModeReady ? "deepgram" : preferences.asrProvider.rawValue)
+        let effectiveProvider = provider ?? (isServiceModeReady ? preferences.serviceMode.transcriptionProvider.rawValue : preferences.asrProvider.rawValue)
         let effectiveStyle = style ?? preferences.style.rawValue
 
         let formatter = ISO8601DateFormatter()
@@ -4613,21 +4644,17 @@ final class AppModel {
             streamingClient: EngineStreamingClient()
         )
         systemConversationRecorder = recorder
-        let deepgramSystemConfig: ConversationRecorderService.DeepgramStreamConfig? = isServiceModeReady
-            ? ConversationRecorderService.DeepgramStreamConfig(
-                config: preferences.serviceMode,
-                apiKey: effectiveDeepgramAPIKey,
-                diarize: preferences.serviceMode.deepgramDiarize
-            )
-            : nil
+        let cloudSystemConfig: ConversationRecorderService.CloudStreamConfig? = isServiceModeReady
+            ? cloudConversationStreamConfig(diarize: preferences.serviceMode.cloudDiarizationActive)
+            : localParakeetConversationStreamConfig()
         do {
             try await recorder.start(
                 sessionID: sessionID,
                 provider: provider,
                 microphoneID: nil,
                 liveDiarizationEnabled: false,
-                speakerOverride: (deepgramSystemConfig?.diarize == true) ? nil : .them,
-                deepgram: deepgramSystemConfig,
+                speakerOverride: (cloudSystemConfig?.diarize == true) ? nil : .them,
+                cloud: cloudSystemConfig,
                 referenceDate: referenceDate,
                 onSegment: { [weak self] request in
                     await self?.appendConversationSegment(request)
@@ -4818,13 +4845,9 @@ final class AppModel {
         // One clock origin for both lanes: their segment timestamps interleave
         // chronologically with no cross-track offset arithmetic.
         let referenceDate = Date()
-        let deepgramMicConfig: ConversationRecorderService.DeepgramStreamConfig? = isServiceModeReady
-            ? ConversationRecorderService.DeepgramStreamConfig(
-                config: preferences.serviceMode,
-                apiKey: effectiveDeepgramAPIKey,
-                diarize: !twoTrack && preferences.serviceMode.deepgramDiarize
-            )
-            : nil
+        let cloudMicConfig: ConversationRecorderService.CloudStreamConfig? = isServiceModeReady
+            ? cloudConversationStreamConfig(diarize: !twoTrack && preferences.serviceMode.cloudDiarizationActive)
+            : localParakeetConversationStreamConfig()
         do {
             try await conversationRecorder.start(
                 sessionID: session.id,
@@ -4832,7 +4855,7 @@ final class AppModel {
                 microphoneID: preferences.microphoneID,
                 liveDiarizationEnabled: usesLiveConversationDiarizationStream && !twoTrack,
                 speakerOverride: twoTrack ? .me : nil,
-                deepgram: deepgramMicConfig,
+                cloud: cloudMicConfig,
                 referenceDate: referenceDate,
                 onBeforeAudioStart: { [recordingCuePlayer, preferences] in
                     recordingCuePlayer.playStartCue(preferences: preferences)
@@ -5228,6 +5251,11 @@ final class AppModel {
     }
 
     func refreshTranslationCapabilities() async {
+        // The Rust engine routes translation via LFM3 Omni / configured AI providers rather
+        // than the legacy Python `/translation/capabilities` endpoint.
+        guard !EngineSupervisor.shared.isUsingRustBackend else {
+            return
+        }
         do {
             let capabilities = try await engineClient.translationCapabilities(
                 providerID: preferences.translationProvider.rawValue,
@@ -5239,7 +5267,6 @@ final class AppModel {
             reconcileTranslationLanguages(with: capabilities)
         } catch {
             translationCapabilities = nil
-            statusText = "Translation languages unavailable"
         }
     }
 
@@ -5347,7 +5374,7 @@ final class AppModel {
             localDownloadMessages[providerID] = "Downloading & preparing CoreML Neural Engine model..."
             statusText = "Preparing CoreML Neural Engine model..."
             do {
-                try await CoreMLParakeetTranscriber().prepareIfNeeded()
+                try await CoreMLParakeetTranscriber.shared.prepareIfNeeded()
                 localDownloadProgress[providerID] = 1.0
                 localDownloadMessages[providerID] = "CoreML Neural Engine model ready on-device."
                 statusText = "Parakeet TDT CoreML (Neural Engine) ready"
@@ -5794,41 +5821,90 @@ final class AppModel {
         _ = persistPreferences()
     }
 
-    /// Loads LLM secrets from the Keychain into in-memory preferences, migrating any
-    /// plaintext secrets still present in the loaded plist into the Keychain (and then
-    /// stripping them from disk). Call once at startup, before any AI request.
+    /// Loads LLM secrets from the Keychain into in-memory preferences off the main thread,
+    /// migrating any plaintext secrets still present in the loaded plist into the Keychain
+    /// (and then stripping them from disk). Non-interactive (`allowUI: false`) so startup
+    /// can never stall the main thread or pop surprise Keychain prompts after an app update.
     func hydrateAndMigrateLLMSecrets() {
-        var migrated = false
-        for index in preferences.textLLMProviders.indices {
-            let providerID = preferences.textLLMProviders[index].provider.rawValue
-            migrateSecret(&preferences.textLLMProviders[index].apiKey, provider: providerID, field: .apiKey, migrated: &migrated)
-            migrateSecret(&preferences.textLLMProviders[index].oauthAccessToken, provider: providerID, field: .oauthAccessToken, migrated: &migrated)
-            migrateSecret(&preferences.textLLMProviders[index].oauthRefreshToken, provider: providerID, field: .oauthRefreshToken, migrated: &migrated)
-        }
-        migrateSecret(&preferences.openAICompatibleAPIKey, provider: Self.legacyOpenAIProviderID, field: .apiKey, migrated: &migrated)
-        if let storedDeepgram = llmSecretStore.value(provider: Self.deepgramSecretProviderID, field: .apiKey), !storedDeepgram.isEmpty {
-            deepgramAPIKey = storedDeepgram
-        }
-        if let storedEmber = llmSecretStore.value(provider: Self.emberSecretProviderID, field: .apiKey), !storedEmber.isEmpty {
-            emberAPIToken = storedEmber
-        }
+        let store = llmSecretStore
+        let providersSnapshot: [(id: String, apiKey: String, oauthAccess: String, oauthRefresh: String)] =
+            preferences.textLLMProviders.map {
+                ($0.provider.rawValue, $0.apiKey, $0.oauthAccessToken, $0.oauthRefreshToken)
+            }
+        let legacyOpenAI = preferences.openAICompatibleAPIKey
+        let legacyOpenAIID = Self.legacyOpenAIProviderID
+        let deepgramID = Self.deepgramSecretProviderID
+        let openAISTTID = Self.openAITranscriptionSecretProviderID
+        let emberID = Self.emberSecretProviderID
         let cooldownMinutes = preferences.idleMLXAutoUnloadMinutes
+
         Task {
             await MLXLocalCleanupService.shared.setIdleAutoUnload(minutes: cooldownMinutes)
         }
-        if migrated {
-            _ = persistPreferences()
-        } else {
-            lastSyncedSecretFingerprint = secretFingerprint(for: preferences)
-        }
-    }
 
-    private func migrateSecret(_ value: inout String, provider: String, field: LLMSecretStore.Field, migrated: inout Bool) {
-        if let stored = llmSecretStore.value(provider: provider, field: field), !stored.isEmpty {
-            value = stored   // Keychain is the source of truth
-        } else if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            _ = llmSecretStore.setValue(value, provider: provider, field: field)   // migrate plaintext → Keychain
-            migrated = true
+        Task.detached(priority: .utility) { [weak self] in
+            var providerSecrets: [String: (apiKey: String?, oauthAccess: String?, oauthRefresh: String?)] = [:]
+            var migrated = false
+
+            func resolveSecret(_ plaintext: String, provider: String, field: LLMSecretStore.Field) -> String? {
+                if let stored = store.value(provider: provider, field: field, allowUI: false), !stored.isEmpty {
+                    return stored
+                }
+                if !plaintext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    _ = store.setValue(plaintext, provider: provider, field: field)
+                    migrated = true
+                }
+                return nil
+            }
+
+            for item in providersSnapshot {
+                let api = resolveSecret(item.apiKey, provider: item.id, field: .apiKey)
+                let acc = resolveSecret(item.oauthAccess, provider: item.id, field: .oauthAccessToken)
+                let ref = resolveSecret(item.oauthRefresh, provider: item.id, field: .oauthRefreshToken)
+                if api != nil || acc != nil || ref != nil {
+                    providerSecrets[item.id] = (api, acc, ref)
+                }
+            }
+            let resolvedLegacy = resolveSecret(legacyOpenAI, provider: legacyOpenAIID, field: .apiKey)
+            let storedDeepgram = store.value(provider: deepgramID, field: .apiKey, allowUI: false)
+            let storedOpenAISTT = store.value(provider: openAISTTID, field: .apiKey, allowUI: false)
+            let storedEmber = store.value(provider: emberID, field: .apiKey, allowUI: false)
+
+            let finalProviderSecrets = providerSecrets
+            let finalMigrated = migrated
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for index in self.preferences.textLLMProviders.indices {
+                    let providerID = self.preferences.textLLMProviders[index].provider.rawValue
+                    guard let hydrated = finalProviderSecrets[providerID] else { continue }
+                    if let api = hydrated.apiKey, self.preferences.textLLMProviders[index].apiKey.isEmpty {
+                        self.preferences.textLLMProviders[index].apiKey = api
+                    }
+                    if let acc = hydrated.oauthAccess, self.preferences.textLLMProviders[index].oauthAccessToken.isEmpty {
+                        self.preferences.textLLMProviders[index].oauthAccessToken = acc
+                    }
+                    if let ref = hydrated.oauthRefresh, self.preferences.textLLMProviders[index].oauthRefreshToken.isEmpty {
+                        self.preferences.textLLMProviders[index].oauthRefreshToken = ref
+                    }
+                }
+                if let resolvedLegacy, self.preferences.openAICompatibleAPIKey.isEmpty {
+                    self.preferences.openAICompatibleAPIKey = resolvedLegacy
+                }
+                if let storedDeepgram, !storedDeepgram.isEmpty, self.deepgramAPIKey.isEmpty {
+                    self.deepgramAPIKey = storedDeepgram
+                }
+                if let storedOpenAISTT, !storedOpenAISTT.isEmpty, self.openAITranscriptionAPIKey.isEmpty {
+                    self.openAITranscriptionAPIKey = storedOpenAISTT
+                }
+                if let storedEmber, !storedEmber.isEmpty, self.emberAPIToken.isEmpty {
+                    self.emberAPIToken = storedEmber
+                }
+                if finalMigrated {
+                    _ = self.persistPreferences()
+                } else {
+                    self.lastSyncedSecretFingerprint = self.secretFingerprint(for: self.preferences)
+                }
+            }
         }
     }
 
@@ -6037,8 +6113,10 @@ final class OmniVoiceSpeaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesiz
         _ text: String,
         engineClient: EngineClient?,
         preferLfm3: Bool,
-        language: String = "en-US",
-        voice: String = "female",
+        language: String? = nil,
+        voice: String? = nil,
+        audioTemperature: Double? = nil,
+        audioRepetitionPenalty: Double? = nil,
         onFinish: (@MainActor () -> Void)? = nil
     ) {
         let cleaned = sanitizeForSpeech(text)
@@ -6056,7 +6134,9 @@ final class OmniVoiceSpeaker: NSObject, AVAudioPlayerDelegate, AVSpeechSynthesiz
                 if let wavData = try? await engineClient.omniTTS(
                     text: String(cleaned.prefix(420)),
                     language: language,
-                    voice: voice
+                    voice: voice,
+                    audioTemperature: audioTemperature,
+                    audioRepetitionPenalty: audioRepetitionPenalty
                 ),
                 !wavData.isEmpty,
                 self.generation == myGen {

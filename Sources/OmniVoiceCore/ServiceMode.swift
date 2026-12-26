@@ -105,26 +105,35 @@ public enum ServiceModeLLMRoute: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Configuration for **Service Mode** (Cloud / Outbound): uses Deepgram for low-latency
-/// cloud voice input and the user's existing AI subscriptions for LLM cleanup and actions.
+/// Configuration for **Service Mode** (Cloud / Outbound): uses a cloud speech-to-text vendor
+/// (Deepgram or OpenAI) for voice input and the user's existing AI subscriptions for LLM
+/// cleanup and actions.
 public struct ServiceModeConfiguration: Codable, Equatable, Sendable {
     public var enabled: Bool
+    public var transcriptionProvider: CloudTranscriptionProvider
     public var deepgramModel: DeepgramModel
+    /// Shared cloud voice language (`multi` = auto-detect). Named for its Deepgram origin.
     public var deepgramLanguage: String
     public var deepgramSmartFormat: Bool
     public var deepgramDiarize: Bool
+    public var openAIModel: OpenAITranscriptionModel
+    public var openAIRealtimeModel: String
+    /// Stream live partials over the OpenAI Realtime API; when off, transcribe once on release.
+    public var openAILiveStreaming: Bool
     public var llmRoute: ServiceModeLLMRoute
     public var unloadLocalModelsWhenEnabled: Bool
 
-    public static let defaults = ServiceModeConfiguration(
-        enabled: false,
-        deepgramModel: .nova3,
-        deepgramLanguage: "multi",
-        deepgramSmartFormat: true,
-        deepgramDiarize: true,
-        llmRoute: .auto,
-        unloadLocalModelsWhenEnabled: true
-    )
+    public static let defaults = ServiceModeConfiguration()
+
+    public var resolvedOpenAIRealtimeModel: String {
+        let trimmed = openAIRealtimeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? OpenAITranscriptionAPIHelper.defaultRealtimeModel : trimmed
+    }
+
+    /// Cloud speaker labels in one mixed stream (Deepgram only; OpenAI uses 2-track Me/Them).
+    public var cloudDiarizationActive: Bool {
+        transcriptionProvider.supportsCloudDiarization && deepgramDiarize
+    }
 
     public static let languageOptions: [(code: String, label: String)] = [
         ("multi", "Auto (Multilingual)"),
@@ -147,24 +156,37 @@ public struct ServiceModeConfiguration: Codable, Equatable, Sendable {
         deepgramSmartFormat: Bool = true,
         deepgramDiarize: Bool = true,
         llmRoute: ServiceModeLLMRoute = .auto,
-        unloadLocalModelsWhenEnabled: Bool = true
+        unloadLocalModelsWhenEnabled: Bool = true,
+        transcriptionProvider: CloudTranscriptionProvider = .deepgram,
+        openAIModel: OpenAITranscriptionModel = .gptTranscribe,
+        openAIRealtimeModel: String = OpenAITranscriptionAPIHelper.defaultRealtimeModel,
+        openAILiveStreaming: Bool = true
     ) {
         self.enabled = enabled
+        self.transcriptionProvider = transcriptionProvider
         self.deepgramModel = deepgramModel
         let cleanLang = deepgramLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
         self.deepgramLanguage = cleanLang.isEmpty ? "multi" : cleanLang
         self.deepgramSmartFormat = deepgramSmartFormat
         self.deepgramDiarize = deepgramDiarize
+        self.openAIModel = openAIModel
+        let cleanRealtime = openAIRealtimeModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.openAIRealtimeModel = cleanRealtime.isEmpty ? OpenAITranscriptionAPIHelper.defaultRealtimeModel : cleanRealtime
+        self.openAILiveStreaming = openAILiveStreaming
         self.llmRoute = llmRoute
         self.unloadLocalModelsWhenEnabled = unloadLocalModelsWhenEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled
+        case transcriptionProvider
         case deepgramModel
         case deepgramLanguage
         case deepgramSmartFormat
         case deepgramDiarize
+        case openAIModel
+        case openAIRealtimeModel
+        case openAILiveStreaming
         case llmRoute
         case unloadLocalModelsWhenEnabled
     }
@@ -173,12 +195,16 @@ public struct ServiceModeConfiguration: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             enabled: try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false,
-            deepgramModel: try c.decodeIfPresent(DeepgramModel.self, forKey: .deepgramModel) ?? .nova3,
+            deepgramModel: (try? c.decodeIfPresent(DeepgramModel.self, forKey: .deepgramModel)) ?? .nova3,
             deepgramLanguage: try c.decodeIfPresent(String.self, forKey: .deepgramLanguage) ?? "multi",
             deepgramSmartFormat: try c.decodeIfPresent(Bool.self, forKey: .deepgramSmartFormat) ?? true,
             deepgramDiarize: try c.decodeIfPresent(Bool.self, forKey: .deepgramDiarize) ?? true,
             llmRoute: try c.decodeIfPresent(ServiceModeLLMRoute.self, forKey: .llmRoute) ?? .auto,
-            unloadLocalModelsWhenEnabled: try c.decodeIfPresent(Bool.self, forKey: .unloadLocalModelsWhenEnabled) ?? true
+            unloadLocalModelsWhenEnabled: try c.decodeIfPresent(Bool.self, forKey: .unloadLocalModelsWhenEnabled) ?? true,
+            transcriptionProvider: (try? c.decodeIfPresent(CloudTranscriptionProvider.self, forKey: .transcriptionProvider)) ?? .deepgram,
+            openAIModel: (try? c.decodeIfPresent(OpenAITranscriptionModel.self, forKey: .openAIModel)) ?? .gptTranscribe,
+            openAIRealtimeModel: (try? c.decodeIfPresent(String.self, forKey: .openAIRealtimeModel)) ?? OpenAITranscriptionAPIHelper.defaultRealtimeModel,
+            openAILiveStreaming: (try? c.decodeIfPresent(Bool.self, forKey: .openAILiveStreaming)) ?? true
         )
     }
 }

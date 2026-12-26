@@ -54,6 +54,19 @@ extension SettingsView {
                         .foregroundStyle(.secondary)
                 }
 
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle(
+                        "Show live words in Listening HUD (Closed Captions)",
+                        isOn: Binding(
+                            get: { model.preferences.showLiveCaptionWords },
+                            set: { model.setShowLiveCaptionWords($0) }
+                        )
+                    )
+                    Text("Turn off to hide live closed-caption words and keep only the compact waveform indicator. When on, caps at 150% of one line and rolls like a teleprompter.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Divider().opacity(0.35)
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -354,16 +367,18 @@ extension SettingsView {
     @ViewBuilder
     var nextGenVoiceIntelligenceCard: some View {
         let nextGen = model.preferences.nextGenVoice
-        let activeCount = [
+        let features = [
             nextGen.instantPasteSilentUpgradeEnabled,
             nextGen.omniSmartRouterEnabled,
             nextGen.prosodyPunctuationEnabled,
+            nextGen.speechPhrasing != .off,
             nextGen.retroCaptureEnabled,
             nextGen.codeSpeakEnabled,
             nextGen.voiceActionMacrosEnabled,
             nextGen.emberWalkieTalkieAutoSpeakEnabled,
             nextGen.speakerVoiceprintsEnabled,
-        ].filter { $0 }.count
+        ]
+        let activeCount = features.filter { $0 }.count
         overviewCard("Next-Gen Voice Intelligence", systemImage: "wand.and.stars") {
             DisclosureGroup(
                 isExpanded: Binding(
@@ -381,7 +396,7 @@ extension SettingsView {
                         .lineLimit(1)
                     Spacer()
                     OmniStatusPill(
-                        title: "\(activeCount)/8 active",
+                        title: "\(activeCount)/\(features.count) active",
                         tint: activeCount > 0 ? Color(themeColor: model.activeTheme.accentColor) : .secondary,
                         systemImage: "lock.shield.fill",
                         theme: model.activeTheme
@@ -451,6 +466,17 @@ extension SettingsView {
                 .font(.caption)
                 .padding(.leading, 18)
                 .disabled(!nextGen.omniSmartRouterEnabled)
+                HStack(spacing: 6) {
+                    Text("Ember Voice Persona: \(model.emberVoicePersona.presetKind.displayName) · \(model.emberVoicePersona.locale) (\(model.emberVoiceSyncStatus))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Button("Adjust in AI & Ember") {
+                        selectedTab = .integrations
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                }
+                .padding(.leading, 18)
                 Text("Answers simple spoken/visual \"Ask AI\" queries directly on-device with LFM3 (and speaks replies via 24 kHz neural TTS), while escalating complex reasoning or coding tasks to Claude/Codex with recalled memories.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -506,6 +532,29 @@ extension SettingsView {
                 Text("Analyzes acoustic pitch rise, emphasis, and trailing cadence directly from your 16 kHz mic buffer in <1 ms.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Picker("Preserve my phrasing", selection: Binding(
+                    get: { nextGen.speechPhrasing },
+                    set: { mode in
+                        model.preferences.nextGenVoice.speechPhrasing = mode
+                        _ = model.persistPreferences()
+                    }
+                )) {
+                    Text("Off").tag(SpeechPhrasing.Mode.off)
+                    Text("Local").tag(SpeechPhrasing.Mode.local)
+                    Text("Astra · Cloud").tag(SpeechPhrasing.Mode.astra)
+                }
+                .pickerStyle(.segmented)
+                Text("Standard dictation and Ember voice. Local needs on-device Parakeet. Astra sends eligible clips (up to 2 minutes) and text to OpenAI for punctuation. API charges apply.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if nextGen.speechPhrasing == .astra,
+                   !AudioPunctuation.available(model.preferences.textLLMConfiguration(for: TextLLMProviderKind.openAI)) {
+                    Text("Using local fallback. Configure an OpenAI API key in AI to enable Astra.")
+                        .font(.caption)
+                }
             }
 
             // #4 Live Repo / Git-Aware Code Speak

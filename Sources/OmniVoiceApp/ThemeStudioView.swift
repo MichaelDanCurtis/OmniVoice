@@ -385,6 +385,21 @@ struct ThemeStudioView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+
+                    Divider().opacity(0.28)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle(
+                            "Show live words in Listening HUD (Closed Captions)",
+                            isOn: Binding(
+                                get: { model.preferences.showLiveCaptionWords },
+                                set: { model.setShowLiveCaptionWords($0) }
+                            )
+                        )
+                        Text("When on, displays a 1-line teleprompter that grows to 150% and smoothly rolls older words off the top. Turn off for a compact waveform-only HUD.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

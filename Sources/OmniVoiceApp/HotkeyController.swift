@@ -500,7 +500,7 @@ final class HotkeyController {
     private func installModifierMonitors() {
         localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
             let modifiers = Self.carbonModifiers(from: event.modifierFlags)
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleModifierState(modifiers)
             }
             return event
@@ -508,7 +508,7 @@ final class HotkeyController {
 
         globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged]) { [weak self] event in
             let modifiers = Self.carbonModifiers(from: event.modifierFlags)
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleModifierState(modifiers)
             }
         }
@@ -575,15 +575,16 @@ final class HotkeyController {
             let isRepeat = event.isARepeat
             let keyCode = UInt32(event.keyCode)
             let modifiers = Self.carbonModifiers(from: event.modifierFlags)
-            let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
             let consumed = MainActor.assumeIsolated { [weak self] () -> Bool in
-                self?.handleExtendedKeyEvent(
+                guard let self, !self.extendedKeyBindings.isEmpty else { return false }
+                let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
+                return self.handleExtendedKeyEvent(
                     isDown: isDown,
                     isRepeat: isRepeat,
                     keyCode: keyCode,
                     modifiers: modifiers,
                     scalar: scalar
-                ) ?? false
+                )
             }
             return consumed ? nil : event
         }
@@ -593,9 +594,15 @@ final class HotkeyController {
             let isRepeat = event.isARepeat
             let keyCode = UInt32(event.keyCode)
             let modifiers = Self.carbonModifiers(from: event.modifierFlags)
-            let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
-            Task { @MainActor [weak self] in
-                _ = self?.handleExtendedKeyEvent(
+            MainActor.assumeIsolated {
+                guard let self, !self.extendedKeyBindings.isEmpty else { return }
+                let mightMatch = self.extendedKeyBindings.contains { item in
+                    item.binding.keyCode == keyCode
+                        || item.binding.functionKeyUnicodeScalar != nil
+                }
+                guard mightMatch else { return }
+                let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
+                _ = self.handleExtendedKeyEvent(
                     isDown: isDown,
                     isRepeat: isRepeat,
                     keyCode: keyCode,

@@ -97,7 +97,7 @@ enum DeepgramClient {
 }
 
 /// Real-time Deepgram WebSocket streaming session for sub-200ms live captions & live draft typing.
-final class DeepgramStreamingSession: @unchecked Sendable {
+final class DeepgramStreamingSession: CloudStreamingTranscriber, @unchecked Sendable {
     private let lock = NSLock()
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
@@ -105,9 +105,22 @@ final class DeepgramStreamingSession: @unchecked Sendable {
     private var latestInterim: String = ""
     private var isClosed = false
     private var finishContinuation: CheckedContinuation<String, Never>?
+    private let presetConfig: ServiceModeConfiguration?
+    private let presetAPIKey: String
 
     var onPartial: (@Sendable (String) -> Void)?
     var onDiarizedSegments: (@Sendable ([DeepgramAPIHelper.DiarizedSegment]) -> Void)?
+
+    init() {
+        presetConfig = nil
+        presetAPIKey = ""
+    }
+
+    /// Pre-binds config + key so the session can be started through `CloudStreamingTranscriber`.
+    init(config: ServiceModeConfiguration, apiKey: String) {
+        presetConfig = config
+        presetAPIKey = apiKey
+    }
 
     /// Converts mono Float32 PCM (-1...1) into Int16 little-endian linear16 PCM for Deepgram WebSocket.
     static func float32PCMToInt16PCM(_ float32Data: Data) -> Data {
@@ -163,6 +176,17 @@ final class DeepgramStreamingSession: @unchecked Sendable {
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(task: task)
         }
+    }
+
+    func start(sampleRate: Int, diarize: Bool, keyterms: [String]) throws {
+        guard let presetConfig else { throw DeepgramClientError.missingAPIKey }
+        try start(
+            config: presetConfig,
+            sampleRate: sampleRate,
+            apiKey: presetAPIKey,
+            diarize: diarize,
+            keyterms: keyterms
+        )
     }
 
     func sendPCM16(_ data: Data) {
@@ -258,6 +282,18 @@ final class DeepgramStreamingSession: @unchecked Sendable {
     }
 
     private func handleServerMessage(_ text: String) {
+        // Resolve `finish()` immediately upon Deepgram's final Metadata frame instead of
+        // waiting up to 900 ms for TCP/WebSocket teardown.
+        if text.contains("\"type\":\"Metadata\"") || text.contains("\"type\": \"Metadata\"") {
+            let cont: CheckedContinuation<String, Never>? = lock.withLock {
+                let c = finishContinuation
+                finishContinuation = nil
+                return c
+            }
+            cont?.resume(returning: combinedTranscript())
+            return
+        }
+
         let diarizedCallback: (@Sendable ([DeepgramAPIHelper.DiarizedSegment]) -> Void)? = lock.withLock {
             onDiarizedSegments
         }

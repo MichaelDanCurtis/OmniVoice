@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 public enum ProsodyTerminalHint: String, Equatable, Sendable {
@@ -115,8 +116,12 @@ public enum ProsodyAnalyzer {
             return .neutral
         }
 
-        let activeFrameRange = firstActiveIndex...lastActiveIndex
-        let activeSpanSamples = (lastActiveIndex - firstActiveIndex) * hopSize + frameSize
+        // Only analyze the trailing ~6 seconds of active speech for terminal punctuation
+        // (avoids 100M+ scalar ops on long 30-60s utterances while keeping terminal intonation exact).
+        let maxAnalyzedFrames = 600
+        let startIndex = max(firstActiveIndex, lastActiveIndex - maxAnalyzedFrames + 1)
+        let activeFrameRange = startIndex...lastActiveIndex
+        let activeSpanSamples = (lastActiveIndex - startIndex) * hopSize + frameSize
         let activeDurationSeconds = Double(activeSpanSamples) / sampleRate
         guard activeDurationSeconds >= minimumVoicedDurationSeconds else {
             return .neutral
@@ -349,16 +354,18 @@ public enum ProsodyAnalyzer {
             return nil
         }
 
-        // Copy window with DC removal.
-        var mean = 0.0
-        for i in 0..<actualCount {
-            mean += Double(samples[clampedStart + i])
-        }
-        mean /= Double(actualCount)
-
-        var window = [Double](repeating: 0.0, count: actualCount)
-        for i in 0..<actualCount {
-            window[i] = Double(samples[clampedStart + i]) - mean
+        // Copy window with DC removal into Float32 for vectorized vDSP_dotpr autocorrelation.
+        var window = [Float](repeating: 0.0, count: actualCount)
+        samples.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            let slicePtr = base.advanced(by: clampedStart)
+            var meanF: Float = 0
+            vDSP_meanv(slicePtr, 1, &meanF, vDSP_Length(actualCount))
+            var negMean = -meanF
+            window.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                vDSP_vsadd(slicePtr, 1, &negMean, dstBase, 1, vDSP_Length(actualCount))
+            }
         }
 
         // Compute normalized autocorrelation for [minLag - 1 ... effectiveMaxLag + 1].
@@ -369,20 +376,19 @@ public enum ProsodyAnalyzer {
         }
 
         var correlations = [Double](repeating: 0.0, count: lagEnd - lagStart + 1)
-        for lag in lagStart...lagEnd {
-            let overlap = actualCount - lag
-            var dot = 0.0
-            var energyA = 0.0
-            var energyB = 0.0
-            for i in 0..<overlap {
-                let a = window[i]
-                let b = window[i + lag]
-                dot += a * b
-                energyA += a * a
-                energyB += b * b
+        window.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for lag in lagStart...lagEnd {
+                let overlap = vDSP_Length(actualCount - lag)
+                var dot: Float = 0
+                var energyA: Float = 0
+                var energyB: Float = 0
+                vDSP_dotpr(ptr, 1, ptr.advanced(by: lag), 1, &dot, overlap)
+                vDSP_svesq(ptr, 1, &energyA, overlap)
+                vDSP_svesq(ptr.advanced(by: lag), 1, &energyB, overlap)
+                let denom = sqrt(Double(energyA) * Double(energyB))
+                correlations[lag - lagStart] = denom > 1e-12 ? (Double(dot) / denom) : 0.0
             }
-            let denom = sqrt(energyA * energyB)
-            correlations[lag - lagStart] = denom > 1e-12 ? (dot / denom) : 0.0
         }
 
         // Collect positive local maxima within [minLag ... effectiveMaxLag].

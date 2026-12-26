@@ -209,6 +209,11 @@ final class TextInsertionService {
             _ = setCaretLocation(selectedRange.location, in: element)
         case .syntheticDiff:
             guard !draft.currentText.isEmpty else { return }
+            if let targetPID = draft.application?.processIdentifier,
+               let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+               targetPID != frontPID {
+                return
+            }
             postBackspaces(count: draft.currentText.count)
         }
     }
@@ -341,12 +346,11 @@ final class TextInsertionService {
     private static func focusedElement() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else {
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success else {
             return nil
         }
 
-        return (focused as! AXUIElement)
+        return AXSafeCast.element(focusedRef)
     }
 
     private static func application(for element: AXUIElement) -> NSRunningApplication? {
@@ -367,12 +371,12 @@ final class TextInsertionService {
 
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeValue = rangeRef else {
+              let rangeValue = AXSafeCast.value(rangeRef) else {
             return (currentValue, "", nil)
         }
 
         var selectedRange = CFRange()
-        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &selectedRange) else {
+        guard AXValueGetValue(rangeValue, .cfRange, &selectedRange) else {
             return (currentValue, "", nil)
         }
 
@@ -399,12 +403,12 @@ final class TextInsertionService {
         guard AXUIElementCopyAttributeValue(focused, kAXValueAttribute as CFString, &valueRef) == .success,
               AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let currentValue = valueRef as? String,
-              let rangeValue = rangeRef else {
+              let rangeValue = AXSafeCast.value(rangeRef) else {
             return false
         }
 
         var selectedRange = CFRange()
-        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &selectedRange) else {
+        guard AXValueGetValue(rangeValue, .cfRange, &selectedRange) else {
             return false
         }
 
@@ -487,6 +491,12 @@ final class TextInsertionService {
             guard insertionText != draft.currentText else {
                 return true
             }
+            // Never fire synthetic backspaces/keystrokes if the user switched to another app.
+            if let targetPID = draft.application?.processIdentifier,
+               let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+               targetPID != frontPID {
+                return false
+            }
             let oldChars = Array(draft.currentText)
             let newChars = Array(insertionText)
             var prefixCount = 0
@@ -538,11 +548,14 @@ final class TextInsertionService {
         let immediateSuccess = Self.applyCaretLocation(location, to: element)
             && Self.caretLocation(in: element) == location
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            _ = Self.applyCaretLocation(location, to: element)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            _ = Self.applyCaretLocation(location, to: element)
+        if !immediateSuccess {
+            let expectedValue = Self.textState(for: element)?.currentValue
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPID else { return }
+                if let expectedValue, Self.textState(for: element)?.currentValue != expectedValue { return }
+                _ = Self.applyCaretLocation(location, to: element)
+            }
         }
 
         return immediateSuccess
@@ -559,12 +572,12 @@ final class TextInsertionService {
     private static func caretLocation(in element: AXUIElement) -> Int? {
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeValue = rangeRef else {
+              let rangeValue = AXSafeCast.value(rangeRef) else {
             return nil
         }
 
         var selectedRange = CFRange()
-        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &selectedRange) else {
+        guard AXValueGetValue(rangeValue, .cfRange, &selectedRange) else {
             return nil
         }
         return selectedRange.location
@@ -613,12 +626,12 @@ final class TextInsertionService {
             kAXBoundsForRangeParameterizedAttribute as CFString,
             rangeValue,
             &boundsRef
-        ) == .success, let boundsValue = boundsRef else {
+        ) == .success, let boundsValue = AXSafeCast.value(boundsRef) else {
             return nil
         }
 
         var bounds = CGRect.zero
-        guard AXValueGetValue(boundsValue as! AXValue, .cgRect, &bounds), !bounds.isEmpty else {
+        guard AXValueGetValue(boundsValue, .cgRect, &bounds), !bounds.isEmpty else {
             return nil
         }
         return appKitFrame(fromAccessibilityFrame: bounds)
@@ -629,15 +642,15 @@ final class TextInsertionService {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let positionValue = positionRef,
-              let sizeValue = sizeRef else {
+              let positionValue = AXSafeCast.value(positionRef),
+              let sizeValue = AXSafeCast.value(sizeRef) else {
             return nil
         }
 
         var position = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &position),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size),
+        guard AXValueGetValue(positionValue, .cgPoint, &position),
+              AXValueGetValue(sizeValue, .cgSize, &size),
               !size.equalTo(.zero) else {
             return nil
         }

@@ -19,7 +19,7 @@ extension AppModel {
 
     var activeDiarizationBannerLabel: String {
         if isServiceModeReady {
-            return "Deepgram"
+            return preferences.serviceMode.transcriptionProvider.supportsCloudDiarization ? "Deepgram" : "2-Track"
         }
         if let ready = diarizationProviderStatuses.first(where: { $0.id != "none" && $0.id != "off" && $0.available }) {
             return ready.id.lowercased().contains("sortformer") ? "Sortformer" : ready.label

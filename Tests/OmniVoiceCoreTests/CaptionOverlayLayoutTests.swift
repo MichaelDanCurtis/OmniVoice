@@ -2,9 +2,11 @@ import XCTest
 @testable import OmniVoiceCore
 
 final class CaptionOverlayLayoutTests: XCTestCase {
-    func testLiveOverlayUsesReadableWrappedCaptionLayout() {
-        XCTAssertEqual(CaptionOverlayLayout.captionWidth, 620)
-        XCTAssertEqual(CaptionOverlayLayout.captionLineLimit, 5)
+    func testLiveOverlayUsesCompactTeleprompterLayoutWithExpandedHeightCap() {
+        XCTAssertEqual(CaptionOverlayLayout.captionMinWidth, 210)
+        XCTAssertEqual(CaptionOverlayLayout.captionWidth, 500)
+        XCTAssertEqual(CaptionOverlayLayout.captionMaxLineRatio, 3.6, accuracy: 0.001)
+        XCTAssertEqual(CaptionOverlayLayout.captionMaxTextHeight, 68)
         XCTAssertLessThan(CaptionOverlayLayout.captionWidth, CaptionOverlayLayout.windowMaxWidth)
         XCTAssertGreaterThanOrEqual(CaptionOverlayLayout.haloBleedPaddingHorizontal, 40)
         XCTAssertGreaterThanOrEqual(CaptionOverlayLayout.haloBleedPaddingVertical, 24)

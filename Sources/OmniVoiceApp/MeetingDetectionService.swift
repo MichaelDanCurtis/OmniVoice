@@ -37,12 +37,12 @@ final class MeetingDetectionService {
 
     func start() {
         guard timer == nil else { return }
-        let poll = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+        let poll = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollOnce()
             }
         }
-        poll.tolerance = 0.5
+        poll.tolerance = 1.5
         timer = poll
     }
 
@@ -146,6 +146,7 @@ final class MeetingDetectionService {
             if promptedCalendarKeys.count > 64 {
                 promptedCalendarKeys.removeAll()
             }
+            dismissedUntilByKey = dismissedUntilByKey.filter { $0.value > now }
         }
         if activeCall == nil, !isRecordingConversation(), let upcoming = cachedUpcomingMeeting {
             let stamp = Int((upcoming.startDate ?? now).timeIntervalSince1970 / 60)

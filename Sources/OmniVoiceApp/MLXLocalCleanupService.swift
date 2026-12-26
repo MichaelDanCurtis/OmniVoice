@@ -19,6 +19,7 @@ actor MLXLocalCleanupService {
     private var didConfigureMetallib = false
     private var idleAutoUnloadMinutes: Int = 15
     private var idleCooldownTask: Task<Void, Never>?
+    private var activeGenerations = 0
 
     static func repoID(for providerID: String) -> String {
         switch providerID.trimmingCharacters(in: .whitespacesAndNewlines) {
@@ -72,7 +73,7 @@ actor MLXLocalCleanupService {
     }
 
     private func performIdleUnload(minutes: Int) {
-        guard loadedContainer != nil else { return }
+        guard loadedContainer != nil, activeGenerations == 0 else { return }
         logger.info("Idle MLX cooldown triggered after \(minutes)m — unloading local model to reclaim GPU RAM")
         loadedContainer = nil
         loadedRepoID = nil
@@ -112,6 +113,14 @@ actor MLXLocalCleanupService {
             appContext: appContext
         )
 
+        activeGenerations += 1
+        idleCooldownTask?.cancel()
+        defer {
+            activeGenerations = max(0, activeGenerations - 1)
+            if activeGenerations == 0 {
+                scheduleIdleCooldown()
+            }
+        }
         let session = ChatSession(
             container,
             instructions: instructions,
@@ -144,6 +153,14 @@ actor MLXLocalCleanupService {
         You are an accurate, natural translator. Translate the user's text into \(targetLanguage).
         Preserve tone, formatting, and technical terms. Output ONLY the translated text with no quotes or commentary.
         """
+        activeGenerations += 1
+        idleCooldownTask?.cancel()
+        defer {
+            activeGenerations = max(0, activeGenerations - 1)
+            if activeGenerations == 0 {
+                scheduleIdleCooldown()
+            }
+        }
         let session = ChatSession(
             container,
             instructions: instructions,
@@ -172,6 +189,14 @@ actor MLXLocalCleanupService {
         You are a crisp inline text editor. Apply the user's instruction to the selected text.
         Output ONLY the transformed text with no quotes, preamble, or commentary.
         """
+        activeGenerations += 1
+        idleCooldownTask?.cancel()
+        defer {
+            activeGenerations = max(0, activeGenerations - 1)
+            if activeGenerations == 0 {
+                scheduleIdleCooldown()
+            }
+        }
         let session = ChatSession(
             container,
             instructions: instructions,
@@ -192,6 +217,14 @@ actor MLXLocalCleanupService {
     ) async throws -> String {
         let repoID = Self.repoID(for: providerID)
         let container = try await ensureContainer(repoID: repoID, onProgress: nil)
+        activeGenerations += 1
+        idleCooldownTask?.cancel()
+        defer {
+            activeGenerations = max(0, activeGenerations - 1)
+            if activeGenerations == 0 {
+                scheduleIdleCooldown()
+            }
+        }
         let session = ChatSession(
             container,
             instructions: instructions,

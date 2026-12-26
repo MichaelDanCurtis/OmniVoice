@@ -1,12 +1,16 @@
 import Foundation
 import OmniVoiceCore
 
-/// Service Mode (Cloud / Outbound): streams voice through Deepgram and routes
-/// LLM cleanup, translation, Voice Edit, Command Mode, and Meeting Co-Pilot
-/// through the user's existing AI subscriptions.
+/// Service Mode (Cloud / Outbound): streams voice through a cloud speech-to-text vendor
+/// (Deepgram or OpenAI) and routes LLM cleanup, translation, Voice Edit, Command Mode,
+/// and Meeting Co-Pilot through the user's existing AI subscriptions.
 extension AppModel {
     var isServiceModeEnabled: Bool {
         preferences.serviceMode.enabled
+    }
+
+    var cloudTranscriptionProvider: CloudTranscriptionProvider {
+        preferences.serviceMode.transcriptionProvider
     }
 
     var effectiveDeepgramAPIKey: String {
@@ -16,8 +20,64 @@ extension AppModel {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Where the OpenAI transcription key came from, for the Settings hint.
+    enum OpenAITranscriptionKeySource {
+        case dedicated
+        case textLLMProvider
+        case environment
+        case none
+    }
+
+    /// Dedicated Service Mode key → the OpenAI (API key) AI provider → `OPENAI_API_KEY`.
+    /// ChatGPT / Codex subscription OAuth tokens are never used: they don't cover the audio API.
+    var openAITranscriptionKeySource: OpenAITranscriptionKeySource {
+        if !openAITranscriptionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .dedicated }
+        if !preferences.textLLMConfiguration(for: TextLLMProviderKind.openAI).trimmedAPIKey.isEmpty { return .textLLMProvider }
+        if !(ProcessInfo.processInfo.environment["OPENAI_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .environment
+        }
+        return .none
+    }
+
+    var effectiveOpenAITranscriptionAPIKey: String {
+        switch openAITranscriptionKeySource {
+        case .dedicated:
+            return openAITranscriptionAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .textLLMProvider:
+            return preferences.textLLMConfiguration(for: TextLLMProviderKind.openAI).trimmedAPIKey
+        case .environment:
+            return (ProcessInfo.processInfo.environment["OPENAI_API_KEY"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        case .none:
+            return ""
+        }
+    }
+
+    var effectiveCloudTranscriptionAPIKey: String {
+        switch cloudTranscriptionProvider {
+        case .deepgram: effectiveDeepgramAPIKey
+        case .openAI: effectiveOpenAITranscriptionAPIKey
+        }
+    }
+
     var isServiceModeReady: Bool {
-        preferences.serviceMode.enabled && !effectiveDeepgramAPIKey.isEmpty
+        preferences.serviceMode.enabled && !effectiveCloudTranscriptionAPIKey.isEmpty
+    }
+
+    /// Short label for overlays / history, e.g. "Deepgram" or "OpenAI".
+    var cloudTranscriptionShortLabel: String {
+        cloudTranscriptionProvider.displayName
+    }
+
+    var cloudTranscriptionModelLabel: String {
+        let cfg = preferences.serviceMode
+        switch cfg.transcriptionProvider {
+        case .deepgram:
+            return "Deepgram \(cfg.deepgramModel.displayName)"
+        case .openAI:
+            return cfg.openAILiveStreaming
+                ? "OpenAI \(cfg.resolvedOpenAIRealtimeModel) (live)"
+                : "OpenAI \(cfg.openAIModel.rawValue)"
+        }
     }
 
     var serviceModeLLMLabel: String {
@@ -32,7 +92,132 @@ extension AppModel {
     }
 
     var serviceModeStatusSummary: String {
-        "Deepgram \(preferences.serviceMode.deepgramModel.displayName) · \(serviceModeLLMLabel)"
+        "\(cloudTranscriptionModelLabel) · \(serviceModeLLMLabel)"
+    }
+
+    // MARK: Vendor-neutral transcription entry points
+
+    /// One-shot cloud transcription of a finished clip (dictation fallback, retro-capture,
+    /// Command Mode, walkie-talkie). Only call when `isServiceModeReady`.
+    func cloudTranscribe(wavData: Data, keyterms: [String] = []) async throws -> String {
+        let cfg = preferences.serviceMode
+        switch cfg.transcriptionProvider {
+        case .deepgram:
+            return try await DeepgramClient.transcribe(
+                wavData: wavData,
+                config: cfg,
+                apiKey: effectiveDeepgramAPIKey,
+                keyterms: keyterms
+            )
+        case .openAI:
+            return try await OpenAITranscriptionClient.transcribe(
+                wavData: wavData,
+                config: cfg,
+                apiKey: effectiveOpenAITranscriptionAPIKey,
+                keyterms: keyterms
+            )
+        }
+    }
+
+    /// A not-yet-started live stream for the selected vendor, or `nil` when the vendor is set
+    /// to transcribe once on release (OpenAI with Live Streaming off).
+    func makeCloudStreamingSession() -> (any CloudStreamingTranscriber)? {
+        let cfg = preferences.serviceMode
+        switch cfg.transcriptionProvider {
+        case .deepgram:
+            return DeepgramStreamingSession(config: cfg, apiKey: effectiveDeepgramAPIKey)
+        case .openAI:
+            guard cfg.openAILiveStreaming else { return nil }
+            return OpenAIRealtimeTranscriptionSession(config: cfg, apiKey: effectiveOpenAITranscriptionAPIKey)
+        }
+    }
+
+    /// Conversations always stream; OpenAI with Live Streaming off still uses Realtime here
+    /// because a meeting can't wait until the end for its transcript.
+    func cloudConversationStreamConfig(diarize: Bool) -> ConversationRecorderService.CloudStreamConfig {
+        let cfg = preferences.serviceMode
+        let deepgramKey = effectiveDeepgramAPIKey
+        let openAIKey = effectiveOpenAITranscriptionAPIKey
+        return ConversationRecorderService.CloudStreamConfig(
+            makeSession: { () -> any CloudStreamingTranscriber in
+                switch cfg.transcriptionProvider {
+                case .deepgram:
+                    return DeepgramStreamingSession(config: cfg, apiKey: deepgramKey)
+                case .openAI:
+                    return OpenAIRealtimeTranscriptionSession(config: cfg, apiKey: openAIKey)
+                }
+            },
+            diarize: diarize && cfg.transcriptionProvider.supportsCloudDiarization
+        )
+    }
+
+    /// On-device CoreML ANE Parakeet conversation stream used whenever Service Mode is off,
+    /// enabling offline 2-track (Me / Them) meeting transcription with zero Python.
+    func localParakeetConversationStreamConfig() -> ConversationRecorderService.CloudStreamConfig? {
+        guard EngineSupervisor.shared.isUsingRustBackend || !preferences.asrProvider.requiresPythonLegacyRuntime else {
+            return nil
+        }
+        let terms = preferences.dictionaryTerms
+        return ConversationRecorderService.CloudStreamConfig(
+            makeSession: { LocalParakeetConversationSession(keyterms: terms) },
+            diarize: false
+        )
+    }
+
+    // MARK: Setters
+
+    func setServiceModeTranscriptionProvider(_ provider: CloudTranscriptionProvider) {
+        guard preferences.serviceMode.transcriptionProvider != provider else { return }
+        preferences.serviceMode.transcriptionProvider = provider
+        _ = persistPreferences()
+        if preferences.serviceMode.enabled {
+            statusText = isServiceModeReady
+                ? "Service Mode voice → \(cloudTranscriptionModelLabel)"
+                : "Service Mode on — add \(provider.displayName) API key in Models"
+        }
+        Task { await refreshStartupChecks() }
+    }
+
+    func setServiceModeOpenAIModel(_ model: OpenAITranscriptionModel) {
+        guard preferences.serviceMode.openAIModel != model else { return }
+        preferences.serviceMode.openAIModel = model
+        openAITranscriptionConnectionStatus = nil
+        _ = persistPreferences()
+    }
+
+    func setServiceModeOpenAILiveStreaming(_ enabled: Bool) {
+        guard preferences.serviceMode.openAILiveStreaming != enabled else { return }
+        preferences.serviceMode.openAILiveStreaming = enabled
+        openAITranscriptionConnectionStatus = nil
+        _ = persistPreferences()
+    }
+
+    func setOpenAITranscriptionAPIKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard openAITranscriptionAPIKey != trimmed else { return }
+        openAITranscriptionAPIKey = trimmed
+        openAITranscriptionConnectionStatus = nil
+        _ = llmSecretStore.setValue(trimmed, provider: Self.openAITranscriptionSecretProviderID, field: .apiKey)
+    }
+
+    func testOpenAITranscriptionConnection() async {
+        let key = effectiveOpenAITranscriptionAPIKey
+        guard !key.isEmpty else {
+            openAITranscriptionConnectionStatus = "Enter an OpenAI API key first."
+            return
+        }
+        isTestingOpenAITranscriptionConnection = true
+        openAITranscriptionConnectionStatus = "Testing OpenAI key…"
+        defer { isTestingOpenAITranscriptionConnection = false }
+
+        do {
+            openAITranscriptionConnectionStatus = try await OpenAITranscriptionClient.testConnection(
+                apiKey: key,
+                config: preferences.serviceMode
+            )
+        } catch {
+            openAITranscriptionConnectionStatus = error.localizedDescription
+        }
     }
 
     func setServiceModeEnabled(_ enabled: Bool) {
@@ -47,7 +232,7 @@ extension AppModel {
             }
             statusText = isServiceModeReady
                 ? "Service Mode on (\(serviceModeStatusSummary))"
-                : "Service Mode on — add Deepgram API key in Models"
+                : "Service Mode on — add \(cloudTranscriptionProvider.displayName) API key in Models"
         } else {
             statusText = "Local mode active (\(label(for: preferences.asrProvider)))"
         }

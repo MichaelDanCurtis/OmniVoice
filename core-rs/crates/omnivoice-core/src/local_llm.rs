@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -26,6 +26,7 @@ struct ManagedLlamaServer {
     child: Child,
     port: u16,
     model_path: PathBuf,
+    last_used: Instant,
 }
 
 impl Drop for ManagedLlamaServer {
@@ -39,6 +40,7 @@ pub struct LocalLlmRuntime {
     llama_server_bin: Option<PathBuf>,
     ollama_base_url: String,
     llama_server: Mutex<Option<ManagedLlamaServer>>,
+    start_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for LocalLlmRuntime {
@@ -67,7 +69,27 @@ impl LocalLlmRuntime {
                 trimmed
             },
             llama_server: Mutex::new(None),
+            start_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Unloads an idle `llama-server` child process (reclaiming 1–3 GB RAM).
+    pub fn maybe_unload_if_idle(&self, max_idle: Duration) -> bool {
+        let dropped = {
+            let Ok(mut guard) = self.llama_server.try_lock() else {
+                return false;
+            };
+            if let Some(running) = guard.as_ref() {
+                if running.last_used.elapsed() >= max_idle {
+                    guard.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        dropped.is_some()
     }
 
     pub fn resolve_llama_server_bin() -> Option<PathBuf> {
@@ -175,26 +197,25 @@ impl LocalLlmRuntime {
         bin: &Path,
         model_path: &Path,
     ) -> Result<u16, LocalLlmError> {
-        let port = {
-            let mut guard = self
-                .llama_server
-                .lock()
-                .expect("llama_server mutex poisoned");
+        let _start_guard = self.start_lock.lock().await;
+        let (existing_port, stale_process) = {
+            let mut guard = self.llama_server.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut running) = *guard {
                 let still_alive = matches!(running.child.try_wait(), Ok(None));
                 if still_alive && running.model_path == model_path {
-                    Some(running.port)
+                    running.last_used = Instant::now();
+                    (Some(running.port), None)
                 } else {
-                    *guard = None;
-                    None
+                    (None, guard.take())
                 }
             } else {
-                None
+                (None, None)
             }
         };
+        drop(stale_process);
 
-        if let Some(existing_port) = port {
-            return Ok(existing_port);
+        if let Some(port) = existing_port {
+            return Ok(port);
         }
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -222,14 +243,12 @@ impl LocalLlmRuntime {
             .map_err(|e| LocalLlmError::Runtime(format!("failed starting llama-server: {e}")))?;
 
         {
-            let mut guard = self
-                .llama_server
-                .lock()
-                .expect("llama_server mutex poisoned");
+            let mut guard = self.llama_server.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(ManagedLlamaServer {
                 child,
                 port: chosen_port,
                 model_path: model_path.to_path_buf(),
+                last_used: Instant::now(),
             });
         }
 
@@ -247,6 +266,13 @@ impl LocalLlmRuntime {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+
+        // Clean up the unhealthy child instead of leaking it in `self.llama_server`.
+        let failed = {
+            let mut guard = self.llama_server.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        drop(failed);
 
         Err(LocalLlmError::Runtime(
             "llama-server did not become healthy in time".to_string(),

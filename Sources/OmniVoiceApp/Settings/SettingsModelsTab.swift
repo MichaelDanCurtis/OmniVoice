@@ -713,164 +713,34 @@ extension SettingsView {
 
     @ViewBuilder
     var diarizationModelSection: some View {
-        let diarInstalled = selectedDiarizationModelStatus?.installed == true
-        overviewCard("Conversation Diarization", systemImage: "person.2.wave.2") {
-            VStack(alignment: .leading, spacing: 10) {
+        let usesCloudDiar = model.isServiceModeReady && model.preferences.serviceMode.cloudDiarizationActive
+        let usesTwoTrack = model.preferences.conversationCaptureMode == .microphoneAndSystemAudio
+        overviewCard("Conversation Speaker Separation", systemImage: "person.2.wave.2") {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Toggle("Speaker Diarization", isOn: conversationDiarizationEnabledBinding)
-                    OmniHelpPopoverButton(
-                        title: "Speaker Diarization",
-                        shortTip: "Separates who said what during meetings & calls",
-                        detail: "Speaker Diarization analyzes meeting audio locally to label turns as Speaker 1, Speaker 2, etc. Combined with Local Speaker Voiceprint Memory, OmniCadence can automatically recognize returning teammates.",
-                        bullets: [
-                            "FP16 uses less RAM and runs faster on Apple Silicon.",
-                            "FP32 offers maximum accuracy for noisy multi-speaker rooms."
-                        ]
-                    )
+                    Text(usesCloudDiar ? "Deepgram Cloud Diarization" : (usesTwoTrack ? "2-Track Capture (Me / Them)" : "Microphone Only"))
+                        .font(.callout.weight(.semibold))
                     Spacer()
-                    Text(!model.conversationDiarizationEnabled ? "Disabled" : (diarInstalled ? "Installed" : "Not Installed"))
+                    Text(usesCloudDiar || usesTwoTrack ? "Built-in · Ready" : "Single Track")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(!model.conversationDiarizationEnabled ? Color.secondary : (diarInstalled ? Color.green : Color.orange))
+                        .foregroundStyle(usesCloudDiar || usesTwoTrack ? Color.green : Color.secondary)
                 }
 
-                Picker("Precision", selection: conversationDiarizationPrecisionBinding) {
-                    ForEach(DiarizationPrecision.allCases, id: \.self) { precision in
-                        Text("\(precision.displayName) - \(precision.detail)").tag(precision)
-                    }
-                }
-                .disabled(!model.conversationDiarizationEnabled)
-
-                LabeledContent("Session Provider", value: conversationDiarizationRuntimeText)
-
-                if let info = selectedDiarizationProviderInfo {
-                    LabeledContent("Runtime", value: info.available ? "Available" : (info.reason ?? "Unavailable"))
-                }
-
-                if let modelStatus = selectedDiarizationModelStatus {
-                    LabeledContent("Hugging Face", value: modelStatus.repoID)
-                    LabeledContent("Local Path", value: modelStatus.localPath)
-                    LabeledContent("Installed", value: modelStatus.installed ? "Yes" : "No")
-                    LabeledContent("Revision", value: modelStatus.installedRevision?.prefix(12).description ?? "Not installed")
-                    LabeledContent("Update", value: modelUpdateText(forProviderID: model.conversationDiarizationPrecision.providerID))
-                } else {
-                    Text("On-device MLX Sortformer speaker diarization model — click Download below to install for local multi-speaker labeling.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if isDiarizationModelActionRunning {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(selectedDiarizationModelMessage ?? "Downloading diarization model…")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                } else if let message = selectedDiarizationModelMessage, !message.isEmpty {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-
-                HStack(spacing: 8) {
-                    Button("Check Update") {
-                        Task { await model.checkSelectedDiarizationModelUpdate() }
-                    }
-                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                    .disabled(isDiarizationModelActionRunning)
-
-                    Button(isDiarizationModelActionRunning ? "Downloading…" : (diarInstalled ? "Redownload" : "Download")) {
-                        Task {
-                            model.setConversationDiarizationEnabled(true)
-                            await model.downloadSelectedDiarizationModel()
-                        }
-                    }
-                    .buttonStyle(diarInstalled
-                        ? AnyButtonStyle(OmniSecondaryButtonStyle(size: .small))
-                        : AnyButtonStyle(OmniProminentButtonStyle(tint: Color(themeColor: activePalette.accentGraphic), size: .small)))
-                    .disabled(isDiarizationModelActionRunning)
-
-                    if diarInstalled {
-                        Button("Delete", role: .destructive) {
-                            Task { await model.deleteModel(providerID: model.conversationDiarizationPrecision.providerID) }
-                        }
-                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                        .disabled(isDiarizationModelActionRunning)
-                    }
-                }
-
-                if let issue = model.selectedDiarizationProviderIssue {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(issue.title)
-                            .font(.callout.weight(.semibold))
-                        Text(issue.detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    .padding(10)
-                    .themeSurface(model.activeTheme, cornerRadius: 8, strong: false)
-                }
+                Text(
+                    usesCloudDiar
+                        ? "Service Mode (Deepgram) separates multiple speakers in the cloud automatically."
+                        : "Offline meetings run natively on Apple Neural Engine (Parakeet) using separate Microphone (Me) and System Audio (Them) lanes—zero extra downloads or Python required. Enable Deepgram in Service Mode for cloud multi-speaker labels."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     @ViewBuilder
     var customModelSection: some View {
-        let hasOverride = !model.preferences.customSpeechModelPath.isEmpty || !model.preferences.customTranslationModelPath.isEmpty
-        overviewCard("External Local Models", systemImage: "folder") {
-            DisclosureGroup(
-                isExpanded: Binding(
-                    get: { customModelsExpanded || hasOverride },
-                    set: { customModelsExpanded = $0 }
-                )
-            ) {
-                VStack(alignment: .leading, spacing: 10) {
-                    TextField("Custom Speech Model", text: customSpeechModelPathBinding)
-                        .textFieldStyle(.roundedBorder)
-                    HStack {
-                        Button("Choose Speech Model") {
-                            chooseDirectory(title: "Choose Speech Model Folder", onSelect: model.setCustomSpeechModelPath)
-                        }
-                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                        Button("Clear Speech Model") {
-                            model.setCustomSpeechModelPath("")
-                        }
-                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                    }
-
-                    TextField("Custom Translation Model Folder", text: customTranslationModelPathBinding)
-                        .textFieldStyle(.roundedBorder)
-                    HStack {
-                        Button("Choose Local Translation Folder") {
-                            chooseDirectory(title: "Choose Translation Model Folder", onSelect: model.setCustomTranslationModelPath)
-                        }
-                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                        Button("Clear Translation Model") {
-                            model.setCustomTranslationModelPath("")
-                        }
-                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
-                    }
-                }
-                .padding(.top, 8)
-            } label: {
-                HStack(spacing: 6) {
-                    Text("Advanced: manual model folder overrides")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    OmniHelpPopoverButton(
-                        title: "External Local Model Folders",
-                        shortTip: "Optional manual folder overrides for power users",
-                        detail: "Leave these blank for normal use — OmniCadence manages its own model downloads automatically. Only set a custom folder if you want to test an external MLX/CoreML model checkpoint stored elsewhere on disk."
-                    )
-                    Spacer()
-                    Text(hasOverride ? "Override Active" : "Managed Defaults")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(hasOverride ? Color.cyan : Color.secondary)
-                }
-            }
-        }
+        EmptyView()
     }
 
     func speechModelHelpDetail(for recommendation: SpeechModelRecommendation) -> String {

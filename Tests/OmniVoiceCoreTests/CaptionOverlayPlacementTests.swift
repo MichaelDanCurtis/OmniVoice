@@ -73,4 +73,25 @@ final class CaptionOverlayPlacementTests: XCTestCase {
 
         XCTAssertEqual(origin, CGPoint(x: 431, y: 676))
     }
+
+    func testSessionAnchorPinsBottomEdgeInLowerHalfSoOverlayNeverWalksDown() {
+        let screen = CGRect(x: 0, y: 40, width: 1440, height: 860)
+        let initial = CGRect(x: 510, y: 112, width: 320, height: 80)
+        let anchor = CaptionOverlayPlacement.SessionAnchor(frame: initial, screenFrame: screen)
+
+        XCTAssertTrue(anchor.growsUp)
+        let grown = anchor.origin(for: CGSize(width: 500, height: 112), screenFrame: screen)
+        XCTAssertEqual(grown.y, initial.minY)
+        XCTAssertEqual(grown.x + 250, initial.midX)
+    }
+
+    func testSessionAnchorPinsTopEdgeInUpperHalf() {
+        let screen = CGRect(x: 0, y: 40, width: 1440, height: 860)
+        let initial = CGRect(x: 510, y: 740, width: 320, height: 80)
+        let anchor = CaptionOverlayPlacement.SessionAnchor(frame: initial, screenFrame: screen)
+
+        XCTAssertFalse(anchor.growsUp)
+        let grown = anchor.origin(for: CGSize(width: 500, height: 112), screenFrame: screen)
+        XCTAssertEqual(grown.y + 112, initial.maxY)
+    }
 }

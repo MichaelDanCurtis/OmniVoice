@@ -65,7 +65,6 @@ final class CodeSpeakContextService {
             "\(home)/Code",
             "\(home)/Workspace",
             "\(home)/src",
-            "/Volumes/Main External/Development",
         ]
         let cwd = FileManager.default.currentDirectoryPath
         if cwd != "/" && !roots.contains(cwd) {

@@ -36,6 +36,8 @@ enum ScrawlPasteService {
         }
 
         let pasteboard = NSPasteboard.general
+        let previousString = pasteboard.string(forType: .string)
+        let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
         // Step 1: If enabled & contact-sheet.png exists, paste the PNG image so rich composers attach it
         if includeContactSheet,
@@ -45,6 +47,7 @@ enum ScrawlPasteService {
             pasteboard.clearContents()
             let pbItem = NSPasteboardItem()
             pbItem.setData(pngData, forType: .png)
+            pbItem.setData(Data(), forType: transientType)
             pasteboard.writeObjects([pbItem])
             postCommandV()
             logger.info("Posted contact-sheet.png paste for \(item.id, privacy: .public)")
@@ -53,13 +56,26 @@ enum ScrawlPasteService {
 
         // Step 2: Paste the exact Scrawl summary.md text
         pasteboard.clearContents()
-        pasteboard.setString(item.summaryText, forType: .string)
+        let textItem = NSPasteboardItem()
+        textItem.setString(item.summaryText, forType: .string)
+        textItem.setData(Data(), forType: transientType)
+        pasteboard.writeObjects([textItem])
+        let changeCountAfterWrite = pasteboard.changeCount
         postCommandV()
         logger.info("Posted summary.md paste for \(item.id, privacy: .public)")
+
+        // Restore the user's previous text clipboard after the target app consumes Cmd+V.
+        if let previousString {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if pasteboard.changeCount == changeCountAfterWrite {
+                pasteboard.clearContents()
+                pasteboard.setString(previousString, forType: .string)
+            }
+        }
     }
 
     private static func postCommandV() {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         let vKey = CGKeyCode(kVK_ANSI_V)
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: vKey, keyDown: false) else {

@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import OmniVoiceCore
@@ -30,11 +31,17 @@ final class EngineSupervisor {
     private let engineClient = EngineClient()
     private var process: Process?
     private var didAttemptStart = false
+    private var intentionalStop = false
+    private var recentRestartTimestamps: [Date] = []
+    private var watchdogTask: Task<Void, Never>?
+    private var isSystemAsleep = false
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     var preferredBackendMode: EngineBackendMode = .auto
-    var selectedASRProvider: ASRProviderKind = .parakeetTDTMLX
+    var selectedASRProvider: ASRProviderKind = .parakeetCoreMLANE
     var voiceBridgeCredentials: (url: String, token: String)?
     var onEngineBecameOnline: (() -> Void)?
-    private(set) var activeBackendMode: EngineBackendMode = .pythonLegacy
+    private(set) var activeBackendMode: EngineBackendMode = .rustNative
 
     var isUsingRustBackend: Bool {
         activeBackendMode == .rustNative
@@ -68,22 +75,42 @@ final class EngineSupervisor {
         }
     }
 
-    func startIfNeeded(healthAttempts: Int = 120) async -> EngineStartResult {
+    func startIfNeeded(healthAttempts: Int = 60) async -> EngineStartResult {
+        ensureSleepObservers()
         if await isHealthy() {
+            // If an external listener is running from a removable /Volumes/ drive while we have
+            // an internal bundled binary, replace it so external-drive sleep can't hang :8765.
+            if process == nil,
+               let bundled = Bundle.main.resourceURL?.appending(path: "Engine/omnivoice-engine"),
+               FileManager.default.isExecutableFile(atPath: bundled.path),
+               !bundled.path.hasPrefix("/Volumes/"),
+               listeningEngineCommands().contains(where: { $0.contains("/Volumes/") }) {
+                return await restart(forceExternal: true, healthAttempts: healthAttempts)
+            }
+            startWatchdog()
             onEngineBecameOnline?()
             return .alreadyOnline
         }
 
         if process?.isRunning == true {
             let result = await waitForHealth(attempts: healthAttempts)
-            if case .started = result { onEngineBecameOnline?() }
+            if case .started = result {
+                startWatchdog()
+                onEngineBecameOnline?()
+            }
             return result
+        }
+
+        // If a deadlocked external listener is holding :8765 and failing /health, reap it before spawning.
+        if !listeningEnginePIDs().isEmpty {
+            await terminateExternalEngineListeners()
         }
 
         guard !didAttemptStart else {
             return .unavailable("Engine is offline. Use the dashboard or relaunch OmniCadence after checking the engine log.")
         }
         didAttemptStart = true
+        intentionalStop = false
 
         if shouldPreferRustEngine() {
             if let rustURL = rustEngineBinaryURL() {
@@ -91,18 +118,24 @@ final class EngineSupervisor {
                     try launchRustEngine(using: rustURL)
                     activeBackendMode = .rustNative
                     let result = await waitForHealth(attempts: healthAttempts)
-                    if case .started = result { onEngineBecameOnline?() }
+                    if case .started = result {
+                        startWatchdog()
+                        onEngineBecameOnline?()
+                    }
                     return result
                 } catch {
+                    didAttemptStart = false
                     return .failed("Rust engine launch failed: \(error.localizedDescription)")
                 }
             }
             if preferredBackendMode == .rustNative {
+                didAttemptStart = false
                 return .unavailable("Rust omnivoice-engine binary not found. Build core-rs or switch Engine Runtime to Auto.")
             }
         }
 
         guard let launcherURL = engineLauncherURL() else {
+            didAttemptStart = false
             return .unavailable("Bundled engine launcher was not found.")
         }
 
@@ -110,24 +143,46 @@ final class EngineSupervisor {
             try launchEngine(using: launcherURL)
             activeBackendMode = .pythonLegacy
         } catch {
+            didAttemptStart = false
             return .failed("Engine launch failed: \(error.localizedDescription)")
         }
 
-        return await waitForHealth(attempts: healthAttempts)
+        let result = await waitForHealth(attempts: healthAttempts)
+        if case .started = result {
+            startWatchdog()
+            onEngineBecameOnline?()
+        }
+        return result
     }
 
     func stopStartedProcess() {
+        intentionalStop = true
+        watchdogTask?.cancel()
+        watchdogTask = nil
         guard let process, process.isRunning else { return }
+        let pid = process.processIdentifier
         process.terminate()
+        // Escalate to SIGKILL on a short background delay if SIGTERM is ignored (e.g., stuck FDs).
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+            if kill(pid, 0) == 0 {
+                kill(pid, SIGKILL)
+            }
+        }
     }
 
-    func restart(forceExternal: Bool = false, healthAttempts: Int = 120) async -> EngineStartResult {
+    func restart(forceExternal: Bool = false, healthAttempts: Int = 60) async -> EngineStartResult {
+        intentionalStop = true
         didAttemptStart = false
 
         if let process, process.isRunning {
+            let pid = process.processIdentifier
             process.terminate()
             for _ in 0..<20 where process.isRunning {
                 try? await Task.sleep(for: .milliseconds(100))
+            }
+            if process.isRunning {
+                kill(pid, SIGKILL)
+                try? await Task.sleep(for: .milliseconds(150))
             }
         }
         if forceExternal {
@@ -162,6 +217,13 @@ final class EngineSupervisor {
 
         try FileManager.default.createDirectory(at: modelRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: dataURL, withIntermediateDirectories: true)
+        // Rotate engine.log when > 5 MB so it never balloons to tens of MB on disk.
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? UInt64, size > 5 * 1024 * 1024 {
+            let rotated = supportURL.appending(path: "engine.log.1")
+            try? FileManager.default.removeItem(at: rotated)
+            try? FileManager.default.moveItem(at: logURL, to: rotated)
+        }
         if !FileManager.default.fileExists(atPath: logURL.path) {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
         }
@@ -203,12 +265,14 @@ final class EngineSupervisor {
 
     private func launchRustEngine(using binaryURL: URL) throws {
         let (logHandle, environment) = try prepareLaunchContext(engineLabel: "Rust engine")
+        defer { try? logHandle.close() }
         let launched = Process()
         launched.executableURL = binaryURL
         launched.environment = environment
         launched.currentDirectoryURL = binaryURL.deletingLastPathComponent()
         launched.standardOutput = logHandle
         launched.standardError = logHandle
+        attachTerminationHandler(to: launched)
         try launched.run()
 
         process = launched
@@ -220,21 +284,91 @@ final class EngineSupervisor {
 
     private func launchEngine(using launcherURL: URL) throws {
         let (logHandle, environment) = try prepareLaunchContext(engineLabel: "Python engine")
+        defer { try? logHandle.close() }
         let launched = Process()
         launched.executableURL = launcherURL
         launched.environment = environment
         launched.currentDirectoryURL = launcherURL.deletingLastPathComponent()
         launched.standardOutput = logHandle
         launched.standardError = logHandle
+        attachTerminationHandler(to: launched)
         try launched.run()
 
         process = launched
     }
 
-    private func waitForHealth(attempts: Int = 120) async -> EngineStartResult {
+    private func attachTerminationHandler(to launched: Process) {
+        launched.terminationHandler = { [weak self] exited in
+            Task { @MainActor [weak self] in
+                guard let self, self.process === exited else { return }
+                self.process = nil
+                self.didAttemptStart = false
+                guard !self.intentionalStop, !self.isSystemAsleep else { return }
+                let now = Date()
+                self.recentRestartTimestamps.removeAll { now.timeIntervalSince($0) > 60 }
+                guard self.recentRestartTimestamps.count < 3 else { return }
+                self.recentRestartTimestamps.append(now)
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !self.intentionalStop, self.process == nil else { return }
+                _ = await self.startIfNeeded(healthAttempts: 30)
+            }
+        }
+    }
+
+    private func ensureSleepObservers() {
+        guard sleepObserver == nil else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        sleepObserver = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.isSystemAsleep = true }
+        }
+        wakeObserver = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSystemAsleep = false
+                if !(await self.isHealthy()) {
+                    _ = await self.restart(forceExternal: true, healthAttempts: 30)
+                }
+            }
+        }
+    }
+
+    private func startWatchdog() {
+        guard watchdogTask == nil else { return }
+        watchdogTask = Task { @MainActor [weak self] in
+            var consecutiveFailures = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30), tolerance: .seconds(5))
+                guard !Task.isCancelled, let self else { break }
+                if self.isSystemAsleep || self.intentionalStop {
+                    consecutiveFailures = 0
+                    continue
+                }
+                if await self.isHealthy() {
+                    consecutiveFailures = 0
+                } else {
+                    consecutiveFailures += 1
+                    if consecutiveFailures >= 2 {
+                        consecutiveFailures = 0
+                        let now = Date()
+                        self.recentRestartTimestamps.removeAll { now.timeIntervalSince($0) > 180 }
+                        if self.recentRestartTimestamps.count < 3 {
+                            self.recentRestartTimestamps.append(now)
+                            _ = await self.restart(forceExternal: true, healthAttempts: 30)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func waitForHealth(attempts: Int = 60) async -> EngineStartResult {
         for _ in 0..<attempts {
             if await isHealthy() {
                 return .started
+            }
+            if let process, !process.isRunning {
+                didAttemptStart = false
+                return .failed("Engine exited unexpectedly (status \(process.terminationStatus)).")
             }
             try? await Task.sleep(for: .milliseconds(500))
         }
@@ -262,21 +396,36 @@ final class EngineSupervisor {
 
     private func terminateExternalEngineListeners() async {
         let pids = listeningEnginePIDs()
+        var targeted: [pid_t] = []
         for pid in pids where pid != getpid() {
             let command = processCommand(pid: pid)
             guard isOmniVoiceEngineCommand(command) else {
                 continue
             }
+            targeted.append(pid)
             kill(pid, SIGTERM)
         }
+        guard !targeted.isEmpty else { return }
 
         for _ in 0..<20 {
-            let remaining = listeningEnginePIDs().filter { pids.contains($0) }
+            let remaining = listeningEnginePIDs().filter { targeted.contains($0) }
             if remaining.isEmpty {
                 return
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
+
+        // Escalate to SIGKILL for wedged/deadlocked processes ignoring SIGTERM.
+        for pid in targeted {
+            if kill(pid, 0) == 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(150))
+    }
+
+    private func listeningEngineCommands() -> [String] {
+        listeningEnginePIDs().map { processCommand(pid: $0) }
     }
 
     private func listeningEnginePIDs() -> [pid_t] {

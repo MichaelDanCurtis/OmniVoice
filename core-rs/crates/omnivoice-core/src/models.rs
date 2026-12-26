@@ -378,6 +378,22 @@ impl ModelManager {
             });
         }
 
+        // Prevent concurrent duplicate downloads from clobbering the same `.part` files.
+        {
+            let guard = self.download_states.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((state, msg)) = guard.get(spec.provider_id) {
+                if state == "downloading" {
+                    return Ok(ModelDownloadStatus {
+                        provider_id: spec.provider_id.to_string(),
+                        state: "downloading".to_string(),
+                        message: msg.clone(),
+                        local_path: target_dir.to_string_lossy().into_owned(),
+                        revision: None,
+                    });
+                }
+            }
+        }
+
         let msg = if !is_lfm3_provider_id(spec.provider_id)
             && (spec.category == "asr" || spec.category == "diarization")
         {
@@ -427,7 +443,7 @@ impl ModelManager {
             } else if spec.provider_id == "parakeet-tdt-coreml-ane" {
                 "Managed automatically on-device by CoreML / FluidAudio on first run".to_string()
             } else {
-                "Requires Python Legacy runtime to download & run (switch Engine Runtime on Overview, or use Parakeet TDT CoreML ANE)."
+                "Offline 2-track (Me / Them) speaker separation is built in; enable Deepgram in Service Mode for cloud multi-speaker diarization."
                     .to_string()
             };
             self.set_download_state(spec.provider_id, "completed", Some(msg.clone()));

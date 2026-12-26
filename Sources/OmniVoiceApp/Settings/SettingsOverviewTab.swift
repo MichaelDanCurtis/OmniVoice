@@ -343,16 +343,6 @@ extension SettingsView {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            if model.selectedProviderRuntimeInstallAvailable {
-                Button("Install Runtime") {
-                    selectedTab = .models
-                    Task {
-                        await model.installSelectedProviderRuntime()
-                    }
-                }
-                .disabled(isModelActionRunning)
-            }
         }
     }
 
@@ -397,29 +387,45 @@ struct AccountSettingsSection: View {
     @ObservedObject var entitlement: EntitlementService
 
     var body: some View {
+        let isAuthConfigured = WorkerConfig.baseURL != nil
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.accountEmail ?? "Not signed in")
-                        .font(.body)
-                    Text(statusLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            if isAuthConfigured {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.accountEmail ?? "Not signed in")
+                            .font(.body)
+                        Text(statusLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    if model.accountEmail == nil {
+                        Button("Sign In") { model.onRequestSignIn?() }
+                    } else {
+                        Button("Sign Out") { model.onRequestSignOut?() }
+                    }
                 }
-                Spacer()
-                if model.accountEmail == nil {
-                    Button("Sign In") { model.onRequestSignIn?() }
-                } else {
-                    Button("Sign Out") { model.onRequestSignOut?() }
-                }
-            }
 
-            HStack {
-                Button("Upgrade") { model.onUpgrade?() }
-                    .disabled(entitlement.status == .active)
-                Button("Manage Billing") { model.onManageBilling?() }
-                    .disabled(model.accountEmail == nil)
+                HStack {
+                    Button("Upgrade") { model.onUpgrade?() }
+                        .disabled(entitlement.status == .active)
+                    Button("Manage Billing") { model.onManageBilling?() }
+                        .disabled(model.accountEmail == nil)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("On-Device Edition")
+                            .font(.callout.weight(.semibold))
+                        Text("All local dictation, offline 2-track meetings, and BYOK cloud providers are unlocked with no account required.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
         .controlSize(.small)

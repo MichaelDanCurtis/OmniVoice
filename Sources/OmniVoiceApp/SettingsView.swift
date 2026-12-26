@@ -240,6 +240,10 @@ struct SettingsView: View {
                     .id(SettingsTourStep.unifiedAIAndCommandMode.targetAnchorID)
                     .tourSpotlight(active: activeTourStep == .unifiedAIAndCommandMode, accent: tourAccentColor)
             }
+        case .testModel:
+            cardScrollPage {
+                TestModelSandboxView(model: model)
+            }
         case .help:
             cardScrollPage {
                 quickReferenceSection
@@ -821,6 +825,7 @@ enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
     case models
     case translation
     case integrations
+    case testModel
     case help
 
     var id: String { rawValue }
@@ -839,6 +844,8 @@ enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
             "Translate"
         case .integrations:
             "AI"
+        case .testModel:
+            "Test Model"
         case .help:
             "Help"
         }
@@ -858,6 +865,8 @@ enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
             "globe"
         case .integrations:
             "sparkle.magnifyingglass"
+        case .testModel:
+            "flask"
         case .help:
             "questionmark.circle"
         }
@@ -866,19 +875,21 @@ enum SettingsTab: String, CaseIterable, Hashable, Identifiable {
     var minimumTabWidth: CGFloat {
         switch self {
         case .overview:
-            68
+            64
         case .dictation:
-            66
+            62
         case .appearance:
-            70
-        case .models:
-            58
-        case .translation:
             66
+        case .models:
+            56
+        case .translation:
+            62
         case .integrations:
-            52
+            48
+        case .testModel:
+            64
         case .help:
-            52
+            48
         }
     }
 }

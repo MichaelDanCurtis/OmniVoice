@@ -26,7 +26,7 @@ final class EmberWalkieTalkieController: NSObject {
     private var activeTurnTask: Task<Void, Never>?
 
     var isActive: Bool { session.isActive }
-    var onTranscribeAudio: ((Data) async throws -> String)?
+    var onTranscribeAudio: ((Data, [Float]) async throws -> TranscribeResult)?
     var onActiveStateChanged: ((Bool) -> Void)?
 
     override init() {
@@ -224,7 +224,9 @@ final class EmberWalkieTalkieController: NSObject {
                 let silenceDuration = now - lastVoice
                 let utteranceDuration = lastVoice - start
 
-                if silenceDuration >= 0.85 || (now - start) >= 15.0 {
+                let phrasing = model.preferences.nextGenVoice.speechPhrasing
+                let limit = phrasing == .off ? 15.0 : 60.0
+                if silenceDuration >= phrasing.endOfTurnSilence || (now - start) >= limit {
                     if utteranceDuration < 0.25 {
                         self.speechStartedAt = nil
                         self.lastVoiceAt = nil
@@ -252,10 +254,10 @@ final class EmberWalkieTalkieController: NSObject {
 
         guard isMicCapturing else { return }
         audioCapture.onLevel = nil
-        let wavData = (try? audioCapture.stopWAVData()) ?? Data()
+        let capture = try? audioCapture.stopCapturingAudio()
         isMicCapturing = false
 
-        guard !wavData.isEmpty, let transcribe = onTranscribeAudio else {
+        guard let capture, !capture.wavData.isEmpty, let transcribe = onTranscribeAudio else {
             if session.isActive && !isMicMuted { startListening(model: model) }
             return
         }
@@ -264,9 +266,9 @@ final class EmberWalkieTalkieController: NSObject {
         syncOverlay(level: 0)
 
         do {
-            let raw = try await transcribe(wavData)
+            let transcript = try await transcribe(capture.wavData, capture.samples16kHz)
             guard !Task.isCancelled, session.isActive else { return }
-            let cleaned = TextInsertionEdit.sanitizedInsertionText(raw)
+            let cleaned = TextInsertionEdit.sanitizedInsertionText(transcript.text)
             guard !cleaned.isEmpty else {
                 if session.isActive && !isMicMuted { startListening(model: model) }
                 return
@@ -291,7 +293,9 @@ final class EmberWalkieTalkieController: NSObject {
                 }
             }
 
-            await processUserTurn(cleaned, model: model)
+            let phrased = await model.preservePhrasing(cleaned, samples: capture.samples16kHz, transcript: transcript)
+            guard !Task.isCancelled, session.isActive, !isMicMuted else { return }
+            await processUserTurn(phrased, model: model)
         } catch is CancellationError {
             return
         } catch {

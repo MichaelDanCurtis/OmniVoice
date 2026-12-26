@@ -109,12 +109,11 @@ enum ActiveWindowContextReader {
     private static func systemFocusedElement() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success
         else {
             return nil
         }
-        return (focused as! AXUIElement)
+        return AXSafeCast.element(focusedRef)
     }
 
     private static func stringAttribute(_ attribute: String, on element: AXUIElement) -> String? {
@@ -142,9 +141,8 @@ enum ActiveWindowContextReader {
             let appElement = AXUIElementCreateApplication(pid)
             var windowRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
-               let window = windowRef
+               let windowElement = AXSafeCast.element(windowRef)
             {
-                let windowElement = window as! AXUIElement
                 if let title = stringAttribute(kAXTitleAttribute as String, on: windowElement)?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                    !title.isEmpty
@@ -157,9 +155,8 @@ enum ActiveWindowContextReader {
         if let focusedElement {
             var windowRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(focusedElement, kAXWindowAttribute as CFString, &windowRef) == .success,
-               let window = windowRef
+               let windowElement = AXSafeCast.element(windowRef)
             {
-                let windowElement = window as! AXUIElement
                 if let title = stringAttribute(kAXTitleAttribute as String, on: windowElement)?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                    !title.isEmpty
@@ -212,13 +209,13 @@ enum ActiveWindowContextReader {
     private static func visibleRangeString(from element: AXUIElement, maxChars: Int) -> String? {
         var visibleRangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXVisibleCharacterRangeAttribute as CFString, &visibleRangeRef) == .success,
-              let rangeValue = visibleRangeRef
+              let rangeValue = AXSafeCast.value(visibleRangeRef)
         else {
             return nil
         }
 
         var cfRange = CFRange()
-        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &cfRange),
+        guard AXValueGetValue(rangeValue, .cfRange, &cfRange),
               cfRange.location >= 0,
               cfRange.length > 0
         else {

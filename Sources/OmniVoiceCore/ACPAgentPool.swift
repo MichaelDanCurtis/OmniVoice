@@ -76,6 +76,7 @@ public actor ACPAgentPool {
         var activeModelID: String?
         var turnCount: Int = 0
         var warmupTask: Task<Void, Never>?
+        var idleShutdownTask: Task<Void, Never>?
         var lastFailureAt: Date?
         var isBusy: Bool = false
     }
@@ -108,6 +109,7 @@ public actor ACPAgentPool {
     }
 
     private static let failureCooldownSeconds: TimeInterval = 20
+    private static let idleWorkerTimeoutSeconds: TimeInterval = 15 * 60
     private static let maxCleanupTurnsBeforeRotate = 25
     private static let cleanupPrimePrompt =
         "You are a fast dictation text polisher. For every subsequent user message containing a raw transcript and instructions, return ONLY the cleaned final text with no commentary, quotes, or markdown fences. Reply OK now."
@@ -337,6 +339,7 @@ public actor ACPAgentPool {
             if var current = entries[key], current.sessionID == sessionID {
                 current.turnCount += 1
                 entries[key] = current
+                scheduleIdleShutdown(for: key)
                 if purpose == .cleanup, current.turnCount >= Self.maxCleanupTurnsBeforeRotate {
                     scheduleSessionRotation(descriptor: descriptor, key: key)
                 }
@@ -460,6 +463,7 @@ public actor ACPAgentPool {
                 updated.lastFailureAt = nil
                 updated.state = .ready(modelID: chosenModelID)
                 entries[key] = updated
+                scheduleIdleShutdown(for: key)
                 notifyState(key: key, state: .ready(modelID: chosenModelID))
 
             case .claudeStreamJSON:
@@ -506,6 +510,7 @@ public actor ACPAgentPool {
                 updated.lastFailureAt = nil
                 updated.state = .ready(modelID: chosenModelID)
                 entries[key] = updated
+                scheduleIdleShutdown(for: key)
                 notifyState(key: key, state: .ready(modelID: chosenModelID))
             }
         } catch is CancellationError {
@@ -651,7 +656,22 @@ public actor ACPAgentPool {
         }
     }
 
+    private func scheduleIdleShutdown(for key: WorkerKey) {
+        entries[key]?.idleShutdownTask?.cancel()
+        entries[key]?.idleShutdownTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.idleWorkerTimeoutSeconds))
+            guard !Task.isCancelled, let self else { return }
+            await self.shutdownIfIdle(key: key)
+        }
+    }
+
+    private func shutdownIfIdle(key: WorkerKey) {
+        guard let entry = entries[key], !entry.isBusy, entry.connection != nil else { return }
+        resetEntry(for: key, newState: .idle)
+    }
+
     private func markFailed(key: WorkerKey, reason: String) {
+        entries[key]?.idleShutdownTask?.cancel()
         if let conn = entries[key]?.connection {
             conn.terminate()
         }
@@ -659,6 +679,7 @@ public actor ACPAgentPool {
         entry.connection = nil
         entry.sessionID = nil
         entry.warmupTask = nil
+        entry.idleShutdownTask = nil
         entry.isBusy = false
         entry.lastFailureAt = Date()
         entry.state = .failed(reason)
@@ -668,6 +689,7 @@ public actor ACPAgentPool {
 
     private func resetEntry(for key: WorkerKey, newState: ACPWorkerState) {
         entries[key]?.warmupTask?.cancel()
+        entries[key]?.idleShutdownTask?.cancel()
         entries[key]?.connection?.terminate()
         var entry = Entry()
         entry.state = newState

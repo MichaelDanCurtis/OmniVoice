@@ -282,16 +282,14 @@ final class CorrectionWatcher {
     private static func focusedElement() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
         var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef else { return nil }
-        return (focused as! AXUIElement)
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success else { return nil }
+        return AXSafeCast.element(focusedRef)
     }
 
     private static func parentElement(of element: AXUIElement) -> AXUIElement? {
         var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &ref) == .success,
-              let parent = ref else { return nil }
-        return (parent as! AXUIElement)
+        guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &ref) == .success else { return nil }
+        return AXSafeCast.element(ref)
     }
 
     private static func readElementText(_ element: AXUIElement) -> String? {

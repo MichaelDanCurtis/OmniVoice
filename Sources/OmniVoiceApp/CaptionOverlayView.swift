@@ -43,10 +43,68 @@ struct CaptionOverlayLiveHost: View {
             theme: state.theme,
             appearanceMode: state.appearanceMode,
             glassOpacity: state.glassOpacity,
+            showCaptionWords: state.showCaptionWords,
+            minCaptionWidth: state.sessionMinTextWidth,
             phase: state.phase,
             appearanceToken: state.appearanceToken,
             isVisible: state.isVisible
         )
+    }
+}
+
+/// Teleprompter-style live caption: starts as 1 clean line, grows smoothly up to
+/// `CaptionOverlayLayout.captionMaxTextHeight` (~3.6 lines / 68 pt), latches its width
+/// high-water mark so it never shrinks back mid-session, and rolls older lines off the
+/// top under a soft fade.
+private struct TeleprompterCaptionText: View {
+    let text: String
+    let font: Font
+    let color: Color
+    let shadowColor: Color
+    let minWidth: CGFloat
+
+    @State private var fullHeight: CGFloat = 0
+
+    var body: some View {
+        let maxHeight = CaptionOverlayLayout.captionMaxTextHeight
+        let overflowing = fullHeight > maxHeight + 0.5
+        let clampedMinWidth = min(max(minWidth, CaptionOverlayLayout.captionMinWidth), CaptionOverlayLayout.captionWidth)
+
+        Text(text)
+            .font(font)
+            .lineSpacing(2)
+            .foregroundStyle(color)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: clampedMinWidth, maxWidth: CaptionOverlayLayout.captionWidth)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { fullHeight = proxy.size.height }
+                        .onChange(of: proxy.size.height) { _, newHeight in
+                            fullHeight = newHeight
+                        }
+                }
+            }
+            .frame(maxHeight: maxHeight, alignment: .bottom)
+            .clipped()
+            .mask {
+                if overflowing {
+                    VStack(spacing: 0) {
+                        LinearGradient(
+                            colors: [.clear, .black],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: CaptionOverlayLayout.captionTopFadeHeight)
+                        Color.black
+                    }
+                } else {
+                    Color.black
+                }
+            }
+            .shadow(color: shadowColor.opacity(0.95), radius: 5, x: 0, y: 1)
+            .shadow(color: shadowColor.opacity(0.65), radius: 12, x: 0, y: 2)
     }
 }
 
@@ -58,6 +116,8 @@ struct CaptionOverlayView: View {
     let theme: OmniVoiceTheme
     let appearanceMode: AppAppearanceMode
     let glassOpacity: Double
+    let showCaptionWords: Bool
+    let minCaptionWidth: CGFloat
     let phase: CaptionOverlayPhase
     let appearanceToken: Int
     var isVisible: Bool = true
@@ -76,6 +136,8 @@ struct CaptionOverlayView: View {
         theme: OmniVoiceTheme,
         appearanceMode: AppAppearanceMode = .system,
         glassOpacity: Double = 0.05,
+        showCaptionWords: Bool = true,
+        minCaptionWidth: CGFloat = CaptionOverlayLayout.captionMinWidth,
         phase: CaptionOverlayPhase = .live,
         appearanceToken: Int = 0,
         isVisible: Bool = true
@@ -87,6 +149,8 @@ struct CaptionOverlayView: View {
         self.theme = theme
         self.appearanceMode = appearanceMode
         self.glassOpacity = glassOpacity
+        self.showCaptionWords = showCaptionWords
+        self.minCaptionWidth = minCaptionWidth
         self.phase = phase
         self.appearanceToken = appearanceToken
         self.isVisible = isVisible
@@ -128,19 +192,18 @@ struct CaptionOverlayView: View {
                         .opacity(commitStarted ? 0 : (bloomReady ? 1 : 0))
                 }
 
-                // Unified smoked-glass capsule stage housing the live caption, sleek 60fps
-                // waveform visualizer, and style pill so the waveform pops crisply over any window.
-                VStack(spacing: 7) {
-                    Text(text.isEmpty ? "Listening..." : text)
-                        .font(.system(size: 14, weight: .medium, design: theme.look.bodyFontDesign))
-                        .foregroundStyle(textColor)
-                        .shadow(color: captionTextShadowColor.opacity(0.95), radius: 6, x: 0, y: 1)
-                        .shadow(color: captionTextShadowColor.opacity(0.70), radius: 14, x: 0, y: 2)
-                        .lineLimit(CaptionOverlayLayout.captionLineLimit)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.center)
-                        .frame(minWidth: 196, maxWidth: CaptionOverlayLayout.captionWidth)
-                        .fixedSize(horizontal: text.count < 48, vertical: false)
+                // Sleek unified frosted-glass pill housing optional teleprompter caption (1 line -> 150%),
+                // 60fps waveform visualizer, and style indicator — never expands into a bulky box.
+                VStack(spacing: 6) {
+                    if showCaptionWords {
+                        TeleprompterCaptionText(
+                            text: text.isEmpty ? "Listening..." : text,
+                            font: .system(size: 14, weight: .medium, design: theme.look.bodyFontDesign),
+                            color: textColor,
+                            shadowColor: captionTextShadowColor,
+                            minWidth: minCaptionWidth
+                        )
+                    }
 
                     WaveformPreview(
                         mode: theme.waveformMode,
@@ -161,15 +224,15 @@ struct CaptionOverlayView: View {
                             .scaleEffect(level > 0.15 ? 1.25 : 1.0)
                             .animation(.easeOut(duration: 0.14), value: level)
 
-                        Text(styleName)
+                        Text(showCaptionWords ? styleName : "Listening · \(styleName)")
                             .font(.caption2.weight(.semibold))
                             .fontDesign(theme.look.bodyFontDesign)
                             .foregroundStyle(mutedTextColor.opacity(commitStarted ? 0 : (bloomReady ? max(0.78, theme.mutedTextOpacity) : 0)))
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 13)
-                .padding(.bottom, 10)
+                .padding(.horizontal, showCaptionWords ? 22 : 18)
+                .padding(.top, showCaptionWords ? 11 : 10)
+                .padding(.bottom, 9)
                 .captionSurface(
                     theme: theme,
                     accent: accent,
@@ -603,50 +666,28 @@ private struct CaptionGlassSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         let clamped = min(max(glassOpacity, 0), 1)
-        // Full dramatic range from 0% (Crystal Clear light smoked mist) to 100% (Deep Frosted glass).
-        let materialOpacity = 0.10 + clamped * 0.86
-        let darkCoreOpacity = 0.16 + clamped * 0.72
-        let edgeFrostOpacity = 0.28 + clamped * 0.44
-        let specularOpacity = 0.07 + clamped * 0.13
+        // Clean single-surface frosted glass pill (no double-border halo artifacts).
+        let materialOpacity = 0.14 + clamped * 0.82
+        let darkCoreOpacity = 0.18 + clamped * 0.68
+        let specularOpacity = 0.06 + clamped * 0.12
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         content
             .background {
                 ZStack {
-                    // Tight, fast-falloff frosted outer rim (fades out within ~4pt so the edge feels
-                    // crisp and frosted without a wide foggy halo).
-                    shape
-                        .stroke(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(edgeFrostOpacity * 0.85),
-                                    accent.opacity(edgeFrostOpacity * 0.65),
-                                    secondary.opacity(edgeFrostOpacity * 0.50),
-                                    Color.white.opacity(edgeFrostOpacity * 0.35),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 2.2
-                        )
-                        .blur(radius: 2.8)
-
-                    // Real macOS frosted glass blur layer driven directly by HUD Glass Opacity
                     shape
                         .fill(.ultraThinMaterial)
                         .opacity(materialOpacity)
 
-                    // Smoked dark stage tint so glowing 60fps waveforms pop cleanly over any window
                     shape
                         .fill(Color.black.opacity(darkCoreOpacity))
 
-                    // Subtle top specular sheen & theme tint
                     shape
                         .fill(
                             LinearGradient(
                                 colors: [
                                     Color.white.opacity(specularOpacity),
-                                    tint.opacity(0.06 + clamped * 0.14),
+                                    tint.opacity(0.05 + clamped * 0.12),
                                     Color.clear,
                                 ],
                                 startPoint: .top,
@@ -654,23 +695,21 @@ private struct CaptionGlassSurface: ViewModifier {
                             )
                         )
 
-                    // Crisp 1pt inner frosted glass bevel edge
                     shape
                         .strokeBorder(
                             LinearGradient(
                                 colors: [
-                                    Color.white.opacity(0.38 + clamped * 0.20),
-                                    accent.opacity(0.28 + clamped * 0.16),
-                                    secondary.opacity(0.18 + clamped * 0.14),
-                                    Color.white.opacity(0.12 + clamped * 0.12),
+                                    Color.white.opacity(0.30 + clamped * 0.18),
+                                    accent.opacity(0.24 + clamped * 0.14),
+                                    secondary.opacity(0.14 + clamped * 0.10),
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
-                            lineWidth: 1.0
+                            lineWidth: 0.85
                         )
                 }
-                .shadow(color: Color.black.opacity(0.16 + clamped * 0.30), radius: 6, x: 0, y: 2)
+                .shadow(color: Color.black.opacity(0.18 + clamped * 0.26), radius: 10, x: 0, y: 4)
                 .allowsHitTesting(false)
             }
     }

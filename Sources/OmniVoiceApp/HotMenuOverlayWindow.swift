@@ -509,7 +509,7 @@ final class HotMenuOverlayWindow {
             HotMenuDrawerOption(
                 id: "service-on",
                 title: "Service Mode (Cloud)",
-                subtitle: "Deepgram + Subscriptions · 0 local RAM",
+                subtitle: "Cloud Voice + Subscriptions · 0 local RAM",
                 systemImage: "cloud.bolt.fill",
                 isActive: serviceModeEnabled,
                 isDestructiveOrOff: false,

@@ -162,4 +162,41 @@ final class EmberInfernoIntegrationTests: XCTestCase {
         let localErr = #"{"ok":false,"error":"Cloud Ember HTTP 502"}"#.data(using: .utf8)!
         XCTAssertEqual(EmberResponseParser.parseError(from: localErr), "Cloud Ember HTTP 502")
     }
+
+    func testEmberVoicePersonaPresetsAndLastWriteWinsReconcile() throws {
+        var persona = EmberVoicePersona.defaults
+        XCTAssertEqual(persona.personaId, "ember")
+        XCTAssertEqual(persona.presetKind, .warmTeammate)
+        XCTAssertEqual(persona.voice, "female")
+        XCTAssertEqual(persona.locale, "en-US")
+
+        persona.applyPreset(.britishConcise)
+        XCTAssertEqual(persona.presetKind, .britishConcise)
+        XCTAssertEqual(persona.locale, "en-GB")
+        XCTAssertEqual(persona.maxSpokenSentences, 1)
+
+        let data = try JSONEncoder().encode(persona)
+        let decoded = try JSONDecoder().decode(EmberVoicePersona.self, from: data)
+        XCTAssertEqual(decoded, persona)
+
+        var olderLocal = persona
+        olderLocal.updatedAt = "2026-12-10T04:00:00Z"
+        olderLocal.speakingStylePrompt = "Older local prompt"
+
+        var newerRemote = persona
+        newerRemote.updatedAt = "2026-12-10T05:30:00Z"
+        newerRemote.speakingStylePrompt = "Updated by Ember app"
+        newerRemote.syncSource = "ember"
+
+        let reconciledRemoteWins = EmberVoicePersona.reconcile(local: olderLocal, remote: newerRemote)
+        XCTAssertEqual(reconciledRemoteWins.source, "remote")
+        XCTAssertEqual(reconciledRemoteWins.winner.speakingStylePrompt, "Updated by Ember app")
+
+        var newerLocal = olderLocal
+        newerLocal.updatedAt = "2026-12-10T06:00:00Z"
+        newerLocal.speakingStylePrompt = "Edited in OmniCadence"
+        let reconciledLocalWins = EmberVoicePersona.reconcile(local: newerLocal, remote: newerRemote)
+        XCTAssertEqual(reconciledLocalWins.source, "local")
+        XCTAssertEqual(reconciledLocalWins.winner.speakingStylePrompt, "Edited in OmniCadence")
+    }
 }

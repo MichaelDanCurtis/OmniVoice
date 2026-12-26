@@ -73,6 +73,13 @@ extension AppModel {
         onCaptionGlassOpacityChanged?(clamped)
     }
 
+    func setShowLiveCaptionWords(_ enabled: Bool) {
+        guard preferences.showLiveCaptionWords != enabled else { return }
+        preferences.showLiveCaptionWords = enabled
+        _ = persistPreferences()
+        onShowLiveCaptionWordsChanged?(enabled)
+    }
+
     func persistPreferencesDebounced(delayMs: Int = 220) {
         debouncedPersistTask?.cancel()
         debouncedPersistTask = Task { @MainActor [weak self] in

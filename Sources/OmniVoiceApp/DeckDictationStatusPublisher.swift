@@ -28,12 +28,15 @@ final class DeckDictationStatusPublisher {
     func start() {
         guard heartbeat == nil, let launch = NSRunningApplication.current.launchDate else { return }
         launchDate = launch.timeIntervalSince1970
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+        // State transitions publish immediately; keep only a low-frequency coalesced
+        // liveness heartbeat (60s + 15s tolerance) instead of hammering the SSD every 2s.
+        let timer = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let phase = self.lastPhase else { return }
                 self.publish(phase, force: true)
             }
         }
+        timer.tolerance = 15
         heartbeat = timer
         RunLoop.main.add(timer, forMode: .common)
     }

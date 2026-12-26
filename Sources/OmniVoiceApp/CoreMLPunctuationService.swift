@@ -29,6 +29,24 @@ actor CoreMLPunctuationService {
     private var loadedModel: MLModel?
     private var loadedTokenizer: UnigramSentencePieceTokenizer?
     private var isDownloadingNow = false
+    private var idleUnloadTask: Task<Void, Never>?
+    private static let idleUnloadSeconds: TimeInterval = 20 * 60
+
+    func unload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        loadedModel = nil
+        loadedTokenizer = nil
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.idleUnloadSeconds))
+            guard !Task.isCancelled, let self else { return }
+            await self.unload()
+        }
+    }
 
     struct ManifestFile: Decodable, Sendable {
         let path: String
@@ -185,13 +203,16 @@ actor CoreMLPunctuationService {
     /// Returns `nil` if the model is not installed or unavailable so the caller can fall back to fast rules.
     func restorePunctuation(_ text: String, isFinal: Bool) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, Self.isInstalled else { return nil }
-
-        do {
-            try prepareIfNeeded()
-        } catch {
-            return nil
+        guard !trimmed.isEmpty else { return nil }
+        if loadedModel == nil || loadedTokenizer == nil {
+            guard Self.isInstalled else { return nil }
+            do {
+                try prepareIfNeeded()
+            } catch {
+                return nil
+            }
         }
+        scheduleIdleUnload()
 
         guard let model = loadedModel, let tokenizer = loadedTokenizer else { return nil }
 

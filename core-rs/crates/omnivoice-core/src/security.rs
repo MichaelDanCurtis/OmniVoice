@@ -4,7 +4,10 @@ pub const ENGINE_AUTH_HEADER: &str = "X-OmniCadence-Engine-Token";
 pub const LEGACY_ENGINE_AUTH_HEADER: &str = "X-OmniSpeak-Engine-Token";
 pub const ENGINE_AUTH_COOKIE: &str = "omnicadence_engine_token";
 pub const LEGACY_ENGINE_AUTH_COOKIE: &str = "omnispeak_engine_token";
+#[cfg(test)]
 const ALLOWED_LOCAL_HOSTS: [&str; 4] = ["127.0.0.1", "localhost", "::1", "testserver"];
+#[cfg(not(test))]
+const ALLOWED_LOCAL_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
 pub fn extract_hostname(host_header: Option<&str>) -> String {
     let raw = host_header.unwrap_or("").trim().to_ascii_lowercase();

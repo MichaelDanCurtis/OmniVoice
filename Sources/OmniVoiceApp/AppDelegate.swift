@@ -60,11 +60,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let coreMLParakeet = CoreMLParakeetTranscriber.shared
     private let localVoiceBridge = LocalVoiceBridgeServer()
     private let deckDictationStatus = DeckDictationStatusPublisher()
+    private let cadenceMqttBridge = OmniCadenceMqttBridge()
+    private var mqttPushToTalkActive = false
     private var activeDictationUsesCoreMLParakeet = false
     private var coreMLPartialTask: Task<Void, Never>?
-    private var lastCoreMLPartialRawText = ""
+    private var lastCoreMLPartial: TranscribeResult?
     private var lastCoreMLPartialSampleCount16kHz = 0
-    private var deepgramStreamingSession: DeepgramStreamingSession?
+    private var deepgramStreamingSession: (any CloudStreamingTranscriber)?
     private var activeDictationUsesDeepgram = false
     private var activeDictationUsesLfm3Omni = false
     private var activeDictationLfm3AlreadyPolished = false
@@ -81,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var permissionRefreshTimer: Timer?
     private var overlayAutoHideTask: Task<Void, Never>?
     private var dictationPressedAt: TimeInterval = 0
+    private var dictationStartedAt: TimeInterval = 0
     private var lastLoggedMicStatus: AVAuthorizationStatus?
     private var lastLoggedAccessibilityEnabled: Bool?
     private var hotMenuTriggerState = HotMenuTriggerState()
@@ -115,6 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         migrateLegacyApplicationSupportIfNeeded()
         deckDictationStatus.start()
+        cadenceMqttBridge.start { [weak self] cmd in
+            Task { @MainActor [weak self] in
+                self?.handleCadenceDeckCommand(cmd)
+            }
+        }
         refreshDeckDictationStatus()
         // Menu-bar-only by default: no Dock icon while OmniCadence is just listening
         // in the status bar. A Dock icon (and Cmd-Tab entry) appears only while a
@@ -199,6 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         deckDictationStatus.stop()
+        cadenceMqttBridge.stop()
         for token in windowObserverTokens {
             NotificationCenter.default.removeObserver(token)
         }
@@ -284,10 +293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let sharedHandsFreeTranscribe: (Data) async throws -> String = { [weak self, weak model] wavData in
             guard let self, let model else { return "" }
             if model.isServiceModeReady {
-                return try await DeepgramClient.transcribe(
+                return try await model.cloudTranscribe(
                     wavData: wavData,
-                    config: model.preferences.serviceMode,
-                    apiKey: model.effectiveDeepgramAPIKey
+                    keyterms: model.preferences.dictionaryTerms
                 )
             }
             if model.preferences.asrProvider == .parakeetCoreMLANE {
@@ -323,7 +331,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model?.isEmberWalkieTalkieActive = active
             self?.retroCaptureMonitor.setPaused(active, reason: .walkieTalkie)
         }
-        emberWalkieTalkieController.onTranscribeAudio = sharedHandsFreeTranscribe
+        emberWalkieTalkieController.onTranscribeAudio = { [weak self, weak model] data, samples in
+            guard let self, let model else { throw CancellationError() }
+            if !model.isServiceModeReady, model.preferences.asrProvider == .parakeetCoreMLANE,
+               model.preferences.nextGenVoice.speechPhrasing != .off {
+                return try await self.coreMLParakeet.transcribeTimed(samples16kHz: samples)
+            }
+            let text = try await sharedHandsFreeTranscribe(data)
+            return TranscribeResult(text: text, provider: model.preferences.asrProvider)
+        }
         model.onToggleEmberWalkieTalkie = { [weak self, weak model] in
             guard let self, let model else { return }
             if self.emberWalkieTalkieController.isActive {
@@ -504,6 +520,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if model.session.state == .idle {
                 self.showOverlay(
                     text: "Listening HUD · \(Int((opacity * 100).rounded()))% Glass",
+                    styleName: model.preferences.style.displayName,
+                    level: 0.42,
+                    theme: model.activeTheme
+                )
+                self.scheduleOverlayAutoHide(after: 2.2, resetSession: false)
+            }
+        }
+        model.onShowLiveCaptionWordsChanged = { [weak self, weak model] enabled in
+            guard let self, let model else { return }
+            self.overlay.updateShowCaptionWords(enabled)
+            if model.session.state == .idle {
+                self.showOverlay(
+                    text: "Live teleprompter preview: older words roll off smoothly at 150% height.",
                     styleName: model.preferences.style.displayName,
                     level: 0.42,
                     theme: model.activeTheme
@@ -796,6 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             theme: theme ?? model?.activeTheme ?? .defaultTheme,
             appearanceMode: model?.preferences.appearanceMode ?? .system,
             glassOpacity: model?.preferences.captionGlassOpacity ?? 0.05,
+            showCaptionWords: model?.preferences.showLiveCaptionWords ?? true,
             anchorFrame: anchorFrame
         )
     }
@@ -823,10 +853,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         target: TextInsertionService.Target? = nil,
         committedText: String = ""
     ) {
-        let cursorPoint = insertionService.resolveCursorPoint(for: target)
+        let mode = model?.activeTheme.commitAnimationMode ?? .magicPoof
+        let cursorPoint = mode == .none ? nil : insertionService.resolveCursorPoint(for: target)
         let nextGen = model?.preferences.nextGenVoice ?? .defaults
         overlay.commitAndHide(
-            mode: model?.activeTheme.commitAnimationMode ?? .magicPoof,
+            mode: mode,
             targetPoint: cursorPoint,
             sizeScale: nextGen.commitTrailSize,
             speedMultiplier: nextGen.commitTrailSpeed,
@@ -894,11 +925,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startPermissionRefreshTimer() {
         permissionRefreshTimer?.invalidate()
-        permissionRefreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        // Only poll at a gentle coalesced cadence while OmniCadence is active (when returning
+        // from System Settings, `applicationDidBecomeActive` triggers an immediate re-check).
+        let timer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                guard NSApp.isActive else { return }
                 self?.updatePermissionStatus(updateStatusText: false)
             }
         }
+        timer.tolerance = 3.0
+        permissionRefreshTimer = timer
     }
 
     private func updatePermissionStatus(updateStatusText: Bool = true) {
@@ -920,11 +956,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model?.statusText = "Ready"
         case (.notDetermined, _):
             model?.statusText = "Microphone permission required"
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-                Task { @MainActor in
-                    self?.updatePermissionStatus()
-                }
-            }
         case (_, false):
             model?.statusText = "Accessibility permission required"
         default:
@@ -1189,10 +1220,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             let rawText: String
             if model.isServiceModeReady {
-                rawText = try await DeepgramClient.transcribe(
+                rawText = try await model.cloudTranscribe(
                     wavData: snapshot.wavData,
-                    config: model.preferences.serviceMode,
-                    apiKey: model.effectiveDeepgramAPIKey,
                     keyterms: model.preferences.dictionaryTerms
                 )
             } else if model.preferences.asrProvider == .parakeetCoreMLANE {
@@ -1789,10 +1818,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !streamed.isEmpty {
                 return TranscribeResult(text: streamed, provider: model.preferences.asrProvider)
             }
-            let restText = try await DeepgramClient.transcribe(
+            let restText = try await model.cloudTranscribe(
                 wavData: audio,
-                config: model.preferences.serviceMode,
-                apiKey: model.effectiveDeepgramAPIKey,
                 keyterms: model.preferences.dictionaryTerms + activeSessionEphemeralVocabulary
             )
             return TranscribeResult(text: restText, provider: model.preferences.asrProvider)
@@ -1809,41 +1836,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if activeDictationUsesCoreMLParakeet {
             defer {
                 activeDictationUsesCoreMLParakeet = false
-                lastCoreMLPartialRawText = ""
+                lastCoreMLPartial = nil
                 lastCoreMLPartialSampleCount16kHz = 0
             }
-            // Fast 0 ms path: if the live partial loop already transcribed through the end of speech
-            // (trailing audio after the last partial is < 0.16s or pure silence), reuse it directly
-            // instead of queueing a redundant full-audio ANE pass.
-            let cachedPartial = lastCoreMLPartialRawText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cachedPartial.isEmpty, lastCoreMLPartialSampleCount16kHz > 0, samples16kHz.count >= lastCoreMLPartialSampleCount16kHz {
-                let trailingCount = samples16kHz.count - lastCoreMLPartialSampleCount16kHz
-                let trailingHasSpeech: Bool
-                if trailingCount < 2_560 { // < 0.16s
-                    trailingHasSpeech = false
-                } else {
-                    var trailingPeak: Float = 0
-                    samples16kHz.withUnsafeBufferPointer { buf in
-                        if let base = buf.baseAddress {
-                            vDSP_maxmgv(
-                                base.advanced(by: lastCoreMLPartialSampleCount16kHz),
-                                1,
-                                &trailingPeak,
-                                vDSP_Length(trailingCount)
-                            )
-                        }
-                    }
-                    trailingHasSpeech = trailingPeak >= 0.015
-                }
-                if !trailingHasSpeech {
-                    return TranscribeResult(text: cachedPartial, provider: .parakeetCoreMLANE)
-                }
-            }
-
+            // Always run a final full-utterance ANE pass (~40-70 ms) rather than reusing a
+            // mid-speech live partial, which lacks trailing silence context and can clip the
+            // last word or syllable.
             let text: String
             let biasTerms = activeSessionEphemeralVocabulary + model.preferences.dictionaryTerms
             if !samples16kHz.isEmpty {
-                text = try await coreMLParakeet.transcribe(
+                return try await coreMLParakeet.transcribeTimed(
                     samples16kHz: samples16kHz,
                     contextBiasTerms: biasTerms
                 )
@@ -1913,6 +1915,148 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             phase = .unavailable
         }
         deckDictationStatus.publish(phase)
+        publishCadenceMqttState(phase: phase)
+    }
+
+    private func cadenceShortLLMLabel(for route: UnifiedAIRoute) -> String {
+        switch route {
+        case .auto:
+            return "AUTO"
+        case .localMLX:
+            return "LOCAL MLX"
+        case .agent(let agentID):
+            let lower = agentID.lowercased()
+            if lower.contains("claude") { return "CLAUDE" }
+            if lower.contains("gemini") || lower.contains("antigravity") { return "GEMINI" }
+            if lower.contains("codex") { return "CODEX" }
+            if lower.contains("copilot") { return "COPILOT" }
+            if lower.contains("kimi") { return "KIMI" }
+            return agentID.uppercased()
+        case .textLLM(let provider):
+            switch provider {
+            case .claude: return "CLAUDE"
+            case .codex, .openAI: return "CODEX"
+            case .githubCopilot: return "COPILOT"
+            case .openRouter: return "OPENROUTER"
+            case .custom: return "CUSTOM"
+            }
+        }
+    }
+
+    private func resolveDeckLLMTarget(_ target: String, model: AppModel) -> UnifiedAIRoute {
+        switch target.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "AUTO":
+            return .auto
+        case "LOCAL MLX", "MLX", "LOCAL":
+            return .localMLX
+        case "CLAUDE":
+            return model.preferences.textLLMConfiguration(for: TextLLMProviderKind.claude).isConfigured
+                ? .textLLM(provider: .claude)
+                : .agent(agentID: "claude")
+        case "GEMINI":
+            return .agent(agentID: "gemini")
+        case "CODEX", "OPENAI":
+            return model.preferences.textLLMConfiguration(for: TextLLMProviderKind.codex).isConfigured
+                ? .textLLM(provider: .codex)
+                : .agent(agentID: "codex")
+        case "COPILOT":
+            return .textLLM(provider: .githubCopilot)
+        case "KIMI":
+            return .agent(agentID: "kimi")
+        default:
+            return .auto
+        }
+    }
+
+    private func publishCadenceMqttState(phase: DeckDictationStatusPublisher.Phase) {
+        guard let model else { return }
+        let llmLabel = cadenceShortLLMLabel(for: model.preferences.defaultAIRoute)
+        let listening = phase == .listening || phase == .starting
+        let status: String
+        switch phase {
+        case .starting: status = "STARTING..."
+        case .listening: status = "LISTENING"
+        case .transcribing: status = "TRANSCRIBING"
+        case .processing: status = "POLISHING"
+        case .ready: status = "VOICE + LLM"
+        case .unavailable: status = "CHECK PERMS"
+        }
+        cadenceMqttBridge.publishState(
+            llmTarget: llmLabel,
+            listening: listening,
+            status: status,
+            phase: phase.rawValue
+        )
+    }
+
+    private func handleCadenceDeckCommand(_ cmd: CadenceDeckCommand) {
+        guard let model else { return }
+        switch cmd.action.lowercased() {
+        case "ptt_start":
+            guard model.session.state == .idle else { return }
+            pendingDictationFinishTask?.cancel()
+            pendingDictationFinishTask = nil
+            dictationTriggerState.cancel()
+            mqttPushToTalkActive = true
+            startDictation(model: model)
+        case "ptt_stop":
+            guard mqttPushToTalkActive || model.session.state == .listening else { return }
+            mqttPushToTalkActive = false
+            guard model.session.state == .listening else { return }
+            finishDictationNow()
+        case "toggle_listen":
+            if model.session.state == .listening {
+                mqttPushToTalkActive = false
+                finishDictationNow()
+            } else if model.session.state == .idle {
+                pendingDictationFinishTask?.cancel()
+                pendingDictationFinishTask = nil
+                dictationTriggerState.cancel()
+                startDictation(model: model)
+            }
+        case "select_route":
+            let target = cmd.llmTarget ?? "AUTO"
+            let route = resolveDeckLLMTarget(target, model: model)
+            model.setDefaultAIRoute(route)
+            showOverlay(
+                text: "AI Route → \(model.unifiedAIRouteLabel(route))",
+                styleName: "LLM Router",
+                theme: model.activeTheme
+            )
+            scheduleOverlayAutoHide(after: 1.1, resetSession: false)
+            refreshDeckDictationStatus()
+        case "ask_ai":
+            if let target = cmd.llmTarget, !target.isEmpty {
+                let route = resolveDeckLLMTarget(target, model: model)
+                if model.preferences.defaultAIRoute != route {
+                    model.setDefaultAIRoute(route)
+                }
+            }
+            executeHotMenu(.askAI, model: model)
+            refreshDeckDictationStatus()
+        case "rewrite":
+            if let toggleCommand = model.onToggleCommandMode {
+                toggleCommand()
+            } else {
+                executeHotMenu(.askAI, model: model)
+            }
+        case "translate":
+            executeHotMenu(.toggleTranslation, model: model)
+        case "style":
+            executeHotMenu(.cycleStyle, model: model)
+        case "dashboard":
+            executeHotMenu(.openDashboard, model: model)
+        case "conversation":
+            executeHotMenu(.openConversation, model: model)
+        case "cancel":
+            mqttPushToTalkActive = false
+            abortDictationForBubbleAction(model: model)
+            voiceMacroExecutor.stopSpeaking()
+            hideOverlay()
+            refreshDeckDictationStatus()
+        default:
+            break
+        }
     }
 
     private func startDictation(model: AppModel) {
@@ -1923,6 +2067,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         silentUpgradeTask?.cancel()
         silentUpgradeTask = nil
         dictationSessionID &+= 1
+        let startedSessionID = dictationSessionID
+        dictationStartedAt = Date.timeIntervalSinceReferenceDate
         transcribingDictationSessionID = nil
 
         retroCaptureMonitor.setPaused(true, reason: .dictation)
@@ -1933,9 +2079,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             emberWalkieTalkieController.pauseForManualDictation()
         }
         insertionTarget = lockedInsertionTarget ?? insertionService.captureTarget()
-        activeSessionEphemeralVocabulary = model.preferences.localStreamPolish.activeWindowVocabularyEnabled
-            ? ActiveWindowContextReader.captureEphemeralVocabulary(for: insertionTarget)
-            : []
+        activeSessionEphemeralVocabulary = []
+        if model.preferences.localStreamPolish.activeWindowVocabularyEnabled {
+            let vocabTarget = insertionTarget
+            // Defer AX window vocabulary capture off the synchronous press critical path so
+            // mic capture starts immediately while vocabulary populates during speech.
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, self.dictationSessionID == startedSessionID else { return }
+                let terms = ActiveWindowContextReader.captureEphemeralVocabulary(for: vocabTarget)
+                guard !terms.isEmpty, self.dictationSessionID == startedSessionID else { return }
+                self.activeSessionEphemeralVocabulary = terms
+            }
+        }
         activeSessionCodeSnapshot = model.preferences.nextGenVoice.codeSpeakEnabled
             ? codeSpeakContext.prepareSnapshot(for: insertionTarget)
             : nil
@@ -1998,8 +2154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         do {
             let sampleRate = audioCapture.inputSampleRate(deviceUID: model.preferences.microphoneID)
-            if usesDeepgram {
-                let dgSession = DeepgramStreamingSession()
+            if usesDeepgram, let dgSession = model.makeCloudStreamingSession() {
+                let cloudLabel = model.cloudTranscriptionShortLabel
                 dgSession.onPartial = { [weak self] text in
                     Task { @MainActor [weak self] in
                         guard let self, let model = self.model else { return }
@@ -2017,22 +2173,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         model.captionText = displayText
                         self.showOverlay(
                             text: displayText,
-                            styleName: "Deepgram · \(model.preferences.style.displayName)",
+                            styleName: "\(cloudLabel) · \(model.preferences.style.displayName)",
                             level: self.lastInputLevel,
                             anchorFrame: self.activeOverlayAnchor
                         )
                     }
                 }
                 try dgSession.start(
-                    config: model.preferences.serviceMode,
                     sampleRate: Int(sampleRate.rounded()),
-                    apiKey: model.effectiveDeepgramAPIKey,
+                    diarize: false,
                     keyterms: model.preferences.dictionaryTerms + activeSessionEphemeralVocabulary
                 )
                 deepgramStreamingSession = dgSession
                 audioCapture.onPCM16Chunk = { [weak dgSession] pcm16Data in
                     dgSession?.sendPCM16(pcm16Data)
                 }
+            } else if usesDeepgram {
+                // Cloud vendor set to transcribe once on release (OpenAI, Live Streaming off).
+                streamingClient.cancel()
             } else if usesAppleSpeech {
                 try startAppleSpeechSession(model: model, sampleRate: Double(sampleRate))
             } else if usesCoreMLParakeet {
@@ -2222,7 +2380,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let samples16kHz: [Float]
         do {
             let needsWAVPayload = !activeDictationUsesCoreMLParakeet && !activeDictationUsesAppleSpeech
-            let captured = try audioCapture.stopCapturingAudio(encodeWAV: needsWAVPayload)
+            let needs16kHz = activeDictationUsesCoreMLParakeet
+                || model.preferences.nextGenVoice.prosodyPunctuationEnabled
+                || model.preferences.nextGenVoice.speechPhrasing != .off
+            let captured = try await audioCapture.stopCapturingAudioAsync(
+                encodeWAV: needsWAVPayload,
+                resample16kHz: needs16kHz
+            )
             audio = captured.wavData
             samples16kHz = captured.samples16kHz
             transcribingDictationSessionID = sessionID
@@ -2258,7 +2422,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             guard !Task.isCancelled, dictationSessionID == sessionID else { return }
             recordingCuePlayer.playEmptyCue(preferences: model.preferences)
-            await model.refreshProviderAndModelStatus()
             let message = model.transcriptionFailureMessage(for: error)
             model.session.fail("Transcription failed: \(message)")
             model.statusText = message
@@ -2269,6 +2432,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             showOverlay(text: message, styleName: "Transcription failed", level: 0, anchorFrame: activeOverlayAnchor)
             scheduleOverlayAutoHide(after: 2.2)
+            Task { @MainActor [weak model] in
+                await model?.refreshProviderAndModelStatus()
+            }
             return
         }
 
@@ -2432,7 +2598,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 3. Voice Snippets & Dynamic Macros
         if !model.preferences.voiceSnippets.isEmpty {
-            let clipboardString = NSPasteboard.general.string(forType: .string) ?? ""
+            let needsClipboard = model.preferences.voiceSnippets.contains { $0.expansion.contains("{{clipboard}}") }
+            let clipboardString = needsClipboard ? (NSPasteboard.general.string(forType: .string) ?? "") : ""
             if let expandedSnippet = VoiceSnippetExpander.expand(
                 rawTranscript,
                 snippets: model.preferences.voiceSnippets,
@@ -2758,12 +2925,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let alreadyTranslatedByLfm3 = activeDictationLfm3AlreadyTranslated
         activeDictationLfm3AlreadyTranslated = false
-        let insertionText = alreadyTranslatedByLfm3
-            ? finalText
-            : await translatedTextIfNeeded(finalText, model: model)
+        let insertionText: String
+        // Apply only to completed prose, after all commands and before insertion.
+        // Raw, literal, translation, code, and explicit rewrite styles keep their paths.
+        if model.preferences.nextGenVoice.speechPhrasing != .off,
+           effectiveCleanupStyle == .neutral, model.activeCustomStyle == nil,
+           !model.preferences.liveTranslationEnabled, !lfm3AlreadyPolished,
+           literalPayload(from: rawTranscript) == nil, instantUpgradeContext == nil {
+            insertionText = await model.preservePhrasing(finalText, samples: samples16kHz, transcript: transcript)
+        } else {
+            insertionText = alreadyTranslatedByLfm3
+                ? finalText
+                : await translatedTextIfNeeded(finalText, model: model)
+        }
         guard !Task.isCancelled, dictationSessionID == sessionID else { return }
         model.session.finishCleanup(insertionText)
-        let speakingSeconds = max(1.0, Date.timeIntervalSinceReferenceDate - dictationPressedAt)
+        let startedAt = dictationStartedAt > 0 ? dictationStartedAt : dictationPressedAt
+        let speakingSeconds = max(1.0, Date.timeIntervalSinceReferenceDate - startedAt)
         let targetAppName = capturedTarget?.application?.localizedName
         await insertFinalText(
             insertionText,
@@ -2795,12 +2973,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             latencyMs: Int((speakingSeconds * 1000).rounded())
         )
         model.recordDictationStats(text: insertionText, speakingSeconds: speakingSeconds, appName: targetAppName)
-        await model.recordDictationTranscript(
-            rawText: rawTranscript,
-            cleanedText: insertionText,
-            source: "dictation",
-            durationMs: Int((speakingSeconds * 1000).rounded())
-        )
+        let durationMs = Int((speakingSeconds * 1000).rounded())
+        Task { @MainActor [weak model] in
+            await model?.recordDictationTranscript(
+                rawText: rawTranscript,
+                cleanedText: insertionText,
+                source: "dictation",
+                durationMs: durationMs
+            )
+        }
     }
 
     /// Background second stage of #1 Zero-Latency "Instant Paste + Silent Upgrade".
@@ -3161,13 +3342,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// while active speech stays within ~260 ms of release (maximizing 0 ms final-reuse hits).
     private func startCoreMLParakeetLivePartials(model: AppModel) {
         coreMLPartialTask?.cancel()
-        lastCoreMLPartialRawText = ""
+        lastCoreMLPartial = nil
         lastCoreMLPartialSampleCount16kHz = 0
         coreMLPartialTask = Task { @MainActor [weak self, weak model] in
             var lastSampleCount = 0
             var lastDecodedSampleCount16kHz = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(260))
+                // Adaptively relax partial cadence on longer utterances to avoid ANE contention
+                // and thermal load while keeping short dictations ultra-responsive.
+                let partialIntervalMs: Int
+                if lastDecodedSampleCount16kHz < 80_000 {       // < 5s
+                    partialIntervalMs = 280
+                } else if lastDecodedSampleCount16kHz < 240_000 { // 5-15s
+                    partialIntervalMs = 520
+                } else {                                          // > 15s
+                    partialIntervalMs = 900
+                }
+                try? await Task.sleep(for: .milliseconds(partialIntervalMs))
                 guard !Task.isCancelled, let self, let model, model.session.state == .listening else {
                     break
                 }
@@ -3201,15 +3392,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 lastSampleCount = snapshot.rawSampleCount
                 do {
                     let biasTerms = self.activeSessionEphemeralVocabulary + model.preferences.dictionaryTerms
-                    let partial = try await self.coreMLParakeet.transcribe(
+                    let timedPartial = try await self.coreMLParakeet.transcribeTimed(
                         samples16kHz: snapshot.samples,
                         contextBiasTerms: biasTerms
                     )
                     guard !Task.isCancelled, model.session.state == .listening else { break }
                     lastDecodedSampleCount16kHz = snapshot.samples.count
-                    let cleanedRawPartial = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cleanedRawPartial.isEmpty {
-                        self.lastCoreMLPartialRawText = cleanedRawPartial
+                    let partial = timedPartial.text
+                    if !partial.isEmpty {
+                        self.lastCoreMLPartial = timedPartial
                         self.lastCoreMLPartialSampleCount16kHz = snapshot.samples.count
                     }
                     let displayText = await LocalDictationCleanupService.polishLivePartial(

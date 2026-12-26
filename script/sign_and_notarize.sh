@@ -154,7 +154,8 @@ xcrun stapler validate "$DMG"
 # --- 6. Update the Sparkle appcast (the update feed) -----------------------
 SIGN_UPDATE="$ROOT_DIR/.build/artifacts/sparkle/Sparkle/bin/sign_update"
 APPCAST="$ROOT_DIR/dist/appcast.xml"
-VERSION="${OMNIVOICE_APP_VERSION:-3.0.0}"
+VERSION="${OMNIVOICE_APP_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null || echo 3.0.0)}"
+BUILD_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist" 2>/dev/null || echo "$VERSION")"
 DOWNLOAD_BASE="${OMNIVOICE_DOWNLOAD_BASE:-https://github.com/MichaelDanCurtis/OmniCadence/releases/download/v$VERSION}"
 if [[ -x "$SIGN_UPDATE" ]]; then
   log "EdDSA-signing the DMG and writing $APPCAST..."
@@ -166,7 +167,7 @@ if [[ -x "$SIGN_UPDATE" ]]; then
     <title>OmniCadence</title>
     <item>
       <title>Version $VERSION</title>
-      <sparkle:version>$VERSION</sparkle:version>
+      <sparkle:version>$BUILD_VERSION</sparkle:version>
       <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
       <enclosure url="$DOWNLOAD_BASE/OmniCadence.dmg" type="application/octet-stream" $ED_ATTRS />

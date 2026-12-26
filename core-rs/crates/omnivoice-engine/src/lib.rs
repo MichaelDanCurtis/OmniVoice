@@ -20,8 +20,8 @@ use omnivoice_core::grammar::{
     GrammarCheckResponse, GrammarRuleInfo,
 };
 use omnivoice_core::lfm3_audio::{
-    base64_decode, base64_encode, Lfm3AudioError, Lfm3AudioRuntime, OmniDictateRequest,
-    OmniRuntimeStatus,
+    base64_decode, base64_encode, AudioSamplingConfig, KvMemoryStatus, Lfm3AudioError,
+    Lfm3AudioRuntime, OmniDictateRequest, OmniRuntimeStatus,
 };
 use omnivoice_core::llm::{complete_chat, list_models, llm_config_is_ready};
 use omnivoice_core::local_llm::LocalLlmRuntime;
@@ -54,6 +54,7 @@ pub struct AppState {
     pub local_llm: Arc<LocalLlmRuntime>,
     pub lfm3_audio: Arc<Lfm3AudioRuntime>,
     pub http_client: reqwest::Client,
+    pub download_http_client: reqwest::Client,
     pub started_at: Instant,
     pub auth_token: Option<String>,
     pub voice_bridge: RwLock<Option<VoiceBridgeConfig>>,
@@ -69,11 +70,26 @@ impl AppState {
         auth_token: Option<String>,
         model_root: Option<PathBuf>,
     ) -> Self {
+        Self::with_paths(store, auth_token, model_root, None)
+    }
+
+    pub fn with_paths(
+        store: RuntimeStore,
+        auth_token: Option<String>,
+        model_root: Option<PathBuf>,
+        kv_memory_path: Option<PathBuf>,
+    ) -> Self {
         let models = Arc::new(match model_root {
             Some(root) => ModelManager::new(root),
             None => ModelManager::from_env(),
         });
-        Self::with_custom(store, auth_token, models, Arc::new(LocalLlmRuntime::new()))
+        Self::with_custom_and_kv(
+            store,
+            auth_token,
+            models,
+            Arc::new(LocalLlmRuntime::new()),
+            kv_memory_path,
+        )
     }
 
     pub fn with_custom(
@@ -81,6 +97,16 @@ impl AppState {
         auth_token: Option<String>,
         models: Arc<ModelManager>,
         local_llm: Arc<LocalLlmRuntime>,
+    ) -> Self {
+        Self::with_custom_and_kv(store, auth_token, models, local_llm, None)
+    }
+
+    pub fn with_custom_and_kv(
+        store: RuntimeStore,
+        auth_token: Option<String>,
+        models: Arc<ModelManager>,
+        local_llm: Arc<LocalLlmRuntime>,
+        kv_memory_path: Option<PathBuf>,
     ) -> Self {
         let env_bridge = match (
             std::env::var("OMNIVOICE_SWIFT_BRIDGE_URL").ok(),
@@ -98,12 +124,29 @@ impl AppState {
             .or_else(|| std::env::var("OMNIVOICE_ENGINE_TOKEN").ok())
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let lfm3_audio = match kv_memory_path {
+            Some(path) => Arc::new(Lfm3AudioRuntime::with_kv_memory_path(path)),
+            None => Arc::new(Lfm3AudioRuntime::new()),
+        };
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        // Dedicated client for multi-GB Hugging Face model downloads: enforces connect + per-chunk
+        // read timeouts without imposing a hard 120s total transfer lifetime.
+        let download_http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             store,
             models,
             local_llm,
-            lfm3_audio: Arc::new(Lfm3AudioRuntime::new()),
-            http_client: reqwest::Client::new(),
+            lfm3_audio,
+            http_client,
+            download_http_client,
             started_at: Instant::now(),
             auth_token: resolved_auth_token,
             voice_bridge: RwLock::new(env_bridge),
@@ -147,6 +190,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/tts", post(synthesize_tts))
         .route("/api/omni/status", get(omni_status))
+        .route("/api/omni/warm", post(omni_warm))
         .route("/api/omni/unload", post(omni_unload))
         .route(
             "/api/omni/dictate",
@@ -162,12 +206,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/omni/tts", post(omni_tts))
         .route(
+            "/api/ember/voice-persona",
+            get(get_ember_voice_persona).put(put_ember_voice_persona),
+        )
+        .route(
             "/api/omni/memories",
             get(list_omni_memories)
                 .post(save_omni_memory)
                 .delete(clear_omni_memories),
         )
         .route("/api/omni/memories/recall", post(recall_omni_memories))
+        .route(
+            "/api/omni/memories/kv",
+            get(get_omni_kv_memory)
+                .post(upsert_omni_kv_memory)
+                .delete(clear_omni_kv_memory),
+        )
         .route(
             "/api/omni/memories/:id",
             axum::routing::delete(delete_omni_memory),
@@ -243,7 +297,7 @@ async fn security_middleware(
     let expected = state.effective_token();
     if let Some(expected_token) = expected {
         if path != "/health" && !path.starts_with("/assets/") {
-            let provided = extract_request_token(&request);
+            let provided = extract_request_token(&request, is_root);
             if !token_matches(provided.as_deref(), expected_token) {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -274,7 +328,7 @@ async fn security_middleware(
     response
 }
 
-fn extract_request_token(request: &Request) -> Option<String> {
+fn extract_request_token(request: &Request, allow_query_param: bool) -> Option<String> {
     if let Some(header) = request
         .headers()
         .get(ENGINE_AUTH_HEADER)
@@ -283,8 +337,10 @@ fn extract_request_token(request: &Request) -> Option<String> {
     {
         return Some(header.to_string());
     }
-    if let Some(token) = query_param(request.uri().query(), "token") {
-        return Some(token);
+    if allow_query_param {
+        if let Some(token) = query_param(request.uri().query(), "token") {
+            return Some(token);
+        }
     }
     if let Some(cookies) = request
         .headers()
@@ -316,8 +372,18 @@ fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(json!({ "status": "ok" }))
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let db_ok = tokio::task::spawn_blocking(move || state.store.ping().is_ok())
+        .await
+        .unwrap_or(false);
+    if db_ok {
+        (StatusCode::OK, Json(json!({ "status": "ok" })))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "unhealthy", "detail": "store unreachable" })),
+        )
+    }
 }
 
 async fn dashboard() -> Html<&'static str> {
@@ -579,8 +645,8 @@ async fn providers(State(state): State<Arc<AppState>>) -> Json<Vec<ProviderInfoR
 async fn diarization_providers() -> Json<Vec<ProviderInfoResponse>> {
     Json(vec![
         ProviderInfoResponse {
-            id: "sortformer-coreml-ane".to_string(),
-            label: "Sortformer Diarizer (CoreML ANE)".to_string(),
+            id: "two-track-native".to_string(),
+            label: "2-Track Capture (Me / Them · Built-in)".to_string(),
             available: cfg!(target_os = "macos"),
             reason: None,
         },
@@ -593,15 +659,20 @@ async fn diarization_providers() -> Json<Vec<ProviderInfoResponse>> {
     ])
 }
 
-async fn translation_providers() -> Json<Vec<ProviderInfoResponse>> {
+async fn translation_providers(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<ProviderInfoResponse>> {
+    let lfm3_installed = state.models.is_lfm3_installed(LFM3_OMNI_PROVIDER_ID)
+        || state.models.is_lfm3_installed(LFM3_AUDIO_PROVIDER_ID);
     Json(vec![ProviderInfoResponse {
-        id: "translategemma-mlx".to_string(),
-        label: "TranslateGemma MLX".to_string(),
-        available: false,
-        reason: Some(
-            "Requires Python Legacy runtime for MLX, or use LFM3 Omni live audio translation."
-                .to_string(),
-        ),
+        id: "lfm3-omni-2b".to_string(),
+        label: "LFM3 Omni (Local Audio & Text Translation)".to_string(),
+        available: lfm3_installed,
+        reason: if lfm3_installed {
+            None
+        } else {
+            Some("Download LFM3 Omni in Settings → Models or use an AI provider for translation.".to_string())
+        },
     }])
 }
 
@@ -726,7 +797,7 @@ async fn start_model_download(
         tokio::spawn(async move {
             match bg_state
                 .models
-                .run_download(&bg_state.http_client, &bg_provider, token.as_deref())
+                .run_download(&bg_state.download_http_client, &bg_provider, token.as_deref())
                 .await
             {
                 Ok(done) => {
@@ -773,10 +844,17 @@ async fn delete_model(
     State(state): State<Arc<AppState>>,
     Path(provider_id): Path<String>,
 ) -> Result<Json<ModelStatus>, ApiError> {
-    let status = state
-        .models
-        .delete(&provider_id)
-        .map_err(ApiError::NotFound)?;
+    let state_bg = state.clone();
+    let provider_bg = provider_id.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        if is_lfm3_provider_id(&provider_bg) {
+            state_bg.lfm3_audio.unload();
+        }
+        state_bg.models.delete(&provider_bg)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("delete task failed: {e}")))?
+    .map_err(ApiError::NotFound)?;
     let _ = state.store.record_event(
         "model.deleted",
         &format!("Deleted model files for {provider_id}"),
@@ -962,9 +1040,14 @@ async fn register_voice_bridge(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let base_url = config.base_url.trim().trim_end_matches('/').to_string();
     let token = config.token.trim().to_string();
-    if !(base_url.starts_with("http://127.0.0.1:") || base_url.starts_with("http://localhost:"))
-        || token.is_empty()
-    {
+    let parsed_ok = reqwest::Url::parse(&base_url).ok().is_some_and(|u| {
+        u.scheme() == "http"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_some()
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    });
+    if !parsed_ok || token.is_empty() {
         return Err(ApiError::BadRequest(
             "voice bridge must use a loopback 127.0.0.1/localhost URL and non-empty token"
                 .to_string(),
@@ -1025,10 +1108,11 @@ async fn transcribe_audio(
             )
         })?;
 
-    let target_url = format!("{}/internal/transcribe?provider={provider}", bridge.base_url);
+    let target_url = format!("{}/internal/transcribe", bridge.base_url);
     let mut req = state
         .http_client
         .post(&target_url)
+        .query(&[("provider", provider)])
         .timeout(Duration::from_secs(60))
         .header("X-OmniCadence-Bridge-Token", &bridge.token)
         .body(body);
@@ -1077,14 +1161,25 @@ async fn synthesize_tts(
     let bridge = state.voice_bridge.read().ok().and_then(|g| g.clone());
 
     if wants_lfm3 || (bridge.is_none() && state.models.is_lfm3_audio_installed()) {
+        let persona = load_ember_voice_persona(&state.store);
         let state_bg = state.clone();
         let text = body.text.clone();
-        let lang = body.language.clone().unwrap_or_else(|| "en-US".to_string());
-        let voice = body.voice.clone().unwrap_or_else(|| "female".to_string());
+        let lang = body.language.clone().unwrap_or_else(|| persona.locale.clone());
+        let voice = body
+            .voice
+            .as_deref()
+            .filter(|v| v.eq_ignore_ascii_case("male") || v.eq_ignore_ascii_case("female"))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| persona.voice.clone());
+        let sampling = persona.sampling_config();
         let wav_bytes = tokio::task::spawn_blocking(move || {
-            state_bg
-                .lfm3_audio
-                .synthesize_speech(&state_bg.models, &text, &lang, &voice)
+            state_bg.lfm3_audio.synthesize_speech_with_options(
+                &state_bg.models,
+                &text,
+                &lang,
+                &voice,
+                sampling,
+            )
         })
         .await
         .map_err(|e| ApiError::Internal(format!("lfm3 tts task panicked: {e}")))?
@@ -1154,6 +1249,7 @@ async fn synthesize_tts(
 async fn check_grammar_endpoint(
     Json(request): Json<GrammarCheckRequest>,
 ) -> Json<GrammarCheckResponse> {
+    let original_text = request.text.clone();
     let result = tokio::task::spawn_blocking(move || {
         check_and_correct_grammar_with_overrides(
             &request.text,
@@ -1163,7 +1259,7 @@ async fn check_grammar_endpoint(
     })
     .await
     .unwrap_or_else(|_| GrammarCheckResponse {
-        text: String::new(),
+        text: original_text,
         applied_count: 0,
         engine: "harper-core".to_string(),
         edits: Vec::new(),
@@ -1669,8 +1765,21 @@ async fn omni_status(State(state): State<Arc<AppState>>) -> Json<OmniRuntimeStat
     Json(status)
 }
 
+async fn omni_warm(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<OmniRuntimeStatus>, ApiError> {
+    let state_bg = state.clone();
+    let status = tokio::task::spawn_blocking(move || state_bg.lfm3_audio.warm_load(&state_bg.models))
+        .await
+        .map_err(|e| ApiError::Internal(format!("lfm3 warm panicked: {e}")))?
+        .map_err(map_lfm3_error)?;
+    Ok(Json(status))
+}
+
 async fn omni_unload(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let unloaded = state.lfm3_audio.unload();
+    let unloaded = tokio::task::spawn_blocking(move || state.lfm3_audio.unload())
+        .await
+        .unwrap_or(false);
     Json(json!({ "ok": true, "unloaded": unloaded }))
 }
 
@@ -1801,12 +1910,22 @@ struct OmniRouteBody {
     tools: Vec<serde_json::Value>,
     #[serde(default)]
     speak: bool,
-    #[serde(default = "default_female_voice")]
-    voice: String,
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    persona_prompt: Option<String>,
+    #[serde(default)]
+    audio_temperature: Option<f32>,
+    #[serde(default)]
+    audio_repetition_penalty: Option<f32>,
     #[serde(default)]
     has_active_context: bool,
     #[serde(default = "default_true_flag")]
     recall_memories: bool,
+    #[serde(default)]
+    use_kv_memory: Option<bool>,
 }
 
 fn default_true_flag() -> bool {
@@ -1829,15 +1948,30 @@ async fn omni_route(
                 let saved = state
                     .store
                     .save_memory("fact", &fact, Vec::new(), "voice", 4)?;
+                spawn_kv_memory_append(&state, fact.clone());
                 let reply = format!("Remembered: {fact}");
                 let wav_base64 = if body.speak && state.models.is_lfm3_audio_installed() {
+                    let persona = load_ember_voice_persona(&state.store);
                     let state_bg = state.clone();
                     let reply_for_tts = reply.clone();
-                    let voice = body.voice.clone();
+                    let voice = body.voice.clone().unwrap_or_else(|| persona.voice.clone());
+                    let lang = body.language.clone().unwrap_or_else(|| persona.locale.clone());
+                    let sampling = AudioSamplingConfig::clamped(
+                        body.audio_temperature.unwrap_or(persona.audio_temperature),
+                        body.audio_repetition_penalty
+                            .unwrap_or(persona.audio_repetition_penalty),
+                        128,
+                    );
                     tokio::task::spawn_blocking(move || {
                         state_bg
                             .lfm3_audio
-                            .synthesize_speech(&state_bg.models, &reply_for_tts, "en-US", &voice)
+                            .synthesize_speech_with_options(
+                                &state_bg.models,
+                                &reply_for_tts,
+                                &lang,
+                                &voice,
+                                sampling,
+                            )
                             .ok()
                             .map(|wav| base64_encode(&wav))
                     })
@@ -1864,6 +1998,21 @@ async fn omni_route(
             }
         }
     }
+
+    let persona = load_ember_voice_persona(&state.store);
+    let voice = body.voice.clone().unwrap_or_else(|| persona.voice.clone());
+    let language = body.language.clone().unwrap_or_else(|| persona.locale.clone());
+    let effective_prompt = body
+        .persona_prompt
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| persona.effective_style_instruction());
+    let sampling = AudioSamplingConfig::clamped(
+        body.audio_temperature.unwrap_or(persona.audio_temperature),
+        body.audio_repetition_penalty
+            .unwrap_or(persona.audio_repetition_penalty),
+        128,
+    );
 
     let state_bg = state.clone();
     let (recalled, res) = tokio::task::spawn_blocking(move || {
@@ -1901,8 +2050,12 @@ async fn omni_route(
             &body.vocabulary,
             &body.tools,
             body.speak,
-            &body.voice,
+            &voice,
+            Some(&language),
+            effective_prompt.as_deref(),
+            Some(sampling),
             body.has_active_context,
+            body.use_kv_memory,
         )?;
         Ok::<_, Lfm3AudioError>((recalled, res))
     })
@@ -1930,6 +2083,7 @@ async fn omni_route(
                     })
                     .unwrap_or_default();
                 if let Ok(rec) = state.store.save_memory(category, content, tags, "lfm3", 4) {
+                    spawn_kv_memory_append(&state, content.to_string());
                     saved_memory = Some(rec);
                     if let Some(obj) = response_value.as_object_mut() {
                         obj.insert("decision".to_string(), json!("answered_locally"));
@@ -1961,27 +2115,38 @@ async fn omni_route(
 #[derive(Deserialize)]
 struct OmniTtsBody {
     text: String,
-    #[serde(default = "default_tts_lang")]
-    language: String,
-    #[serde(default = "default_female_voice")]
-    voice: String,
-}
-
-fn default_tts_lang() -> String {
-    "en-US".to_string()
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    voice: Option<String>,
+    #[serde(default)]
+    audio_temperature: Option<f32>,
+    #[serde(default)]
+    audio_repetition_penalty: Option<f32>,
 }
 
 async fn omni_tts(
     State(state): State<Arc<AppState>>,
     Json(body): Json<OmniTtsBody>,
 ) -> Result<Response, ApiError> {
+    let persona = load_ember_voice_persona(&state.store);
+    let language = body.language.unwrap_or_else(|| persona.locale.clone());
+    let voice = body.voice.unwrap_or_else(|| persona.voice.clone());
+    let sampling = AudioSamplingConfig::clamped(
+        body.audio_temperature.unwrap_or(persona.audio_temperature),
+        body.audio_repetition_penalty
+            .unwrap_or(persona.audio_repetition_penalty),
+        128,
+    );
+
     let state_bg = state.clone();
     let wav_bytes = tokio::task::spawn_blocking(move || {
-        state_bg.lfm3_audio.synthesize_speech(
+        state_bg.lfm3_audio.synthesize_speech_with_options(
             &state_bg.models,
             &body.text,
-            &body.language,
-            &body.voice,
+            &language,
+            &voice,
+            sampling,
         )
     })
     .await
@@ -1997,6 +2162,187 @@ async fn omni_tts(
         HeaderValue::from_static("lfm3-audio-2b"),
     );
     Ok(response)
+}
+
+const EMBER_VOICE_PERSONA_PROFILE_ID: &str = "ember";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct EmberVoicePersona {
+    #[serde(default = "default_ember_persona_id")]
+    persona_id: String,
+    #[serde(default = "default_ember_preset")]
+    preset: String,
+    #[serde(default = "default_ember_speaking_style_prompt")]
+    speaking_style_prompt: String,
+    #[serde(default = "default_female_voice")]
+    voice: String,
+    #[serde(default = "default_tts_lang")]
+    locale: String,
+    #[serde(default = "default_ember_audio_temperature")]
+    audio_temperature: f32,
+    #[serde(default = "default_ember_audio_rep_penalty")]
+    audio_repetition_penalty: f32,
+    #[serde(default = "default_ember_max_sentences")]
+    max_spoken_sentences: u8,
+    #[serde(default = "default_ember_sync_source")]
+    sync_source: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn default_ember_persona_id() -> String {
+    "ember".to_string()
+}
+
+fn default_ember_preset() -> String {
+    "warm_teammate".to_string()
+}
+
+fn default_ember_speaking_style_prompt() -> String {
+    "Warm, direct, natural conversational teammate. Use contractions, crisp phrasing, and never read markdown or raw URLs aloud.".to_string()
+}
+
+fn default_tts_lang() -> String {
+    "en-US".to_string()
+}
+
+fn default_ember_audio_temperature() -> f32 {
+    0.65
+}
+
+fn default_ember_audio_rep_penalty() -> f32 {
+    1.15
+}
+
+fn default_ember_max_sentences() -> u8 {
+    2
+}
+
+fn default_ember_sync_source() -> String {
+    "omnivoice".to_string()
+}
+
+impl Default for EmberVoicePersona {
+    fn default() -> Self {
+        Self {
+            persona_id: default_ember_persona_id(),
+            preset: default_ember_preset(),
+            speaking_style_prompt: default_ember_speaking_style_prompt(),
+            voice: default_female_voice(),
+            locale: default_tts_lang(),
+            audio_temperature: default_ember_audio_temperature(),
+            audio_repetition_penalty: default_ember_audio_rep_penalty(),
+            max_spoken_sentences: default_ember_max_sentences(),
+            sync_source: default_ember_sync_source(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+impl EmberVoicePersona {
+    fn normalized(mut self) -> Self {
+        self.persona_id = "ember".to_string();
+        let clean_preset = self.preset.trim().to_ascii_lowercase();
+        self.preset = if matches!(
+            clean_preset.as_str(),
+            "warm_teammate" | "crisp_brief" | "playful_spark" | "british_concise" | "custom"
+        ) {
+            clean_preset
+        } else {
+            "custom".to_string()
+        };
+        self.speaking_style_prompt = self.speaking_style_prompt.trim().to_string();
+        self.voice = if self.voice.trim().eq_ignore_ascii_case("male") {
+            "male".to_string()
+        } else {
+            "female".to_string()
+        };
+        let clean_locale = self.locale.trim();
+        self.locale = if clean_locale.is_empty() {
+            default_tts_lang()
+        } else {
+            clean_locale.to_string()
+        };
+        self.audio_temperature = if self.audio_temperature.is_finite() {
+            (self.audio_temperature.clamp(0.15, 1.2) * 100.0).round() / 100.0
+        } else {
+            default_ember_audio_temperature()
+        };
+        self.audio_repetition_penalty = if self.audio_repetition_penalty.is_finite() {
+            (self.audio_repetition_penalty.clamp(1.0, 1.5) * 100.0).round() / 100.0
+        } else {
+            default_ember_audio_rep_penalty()
+        };
+        self.max_spoken_sentences = self.max_spoken_sentences.clamp(1, 6);
+        self.sync_source = if self.sync_source.trim().eq_ignore_ascii_case("ember") {
+            "ember".to_string()
+        } else {
+            "omnivoice".to_string()
+        };
+        self.updated_at = self.updated_at.trim().to_string();
+        self
+    }
+
+    fn sampling_config(&self) -> AudioSamplingConfig {
+        AudioSamplingConfig::clamped(self.audio_temperature, self.audio_repetition_penalty, 128)
+    }
+
+    fn effective_style_instruction(&self) -> Option<String> {
+        let base = self.speaking_style_prompt.trim();
+        if base.is_empty() {
+            Some(format!(
+                "Keep spoken responses to at most {} crisp sentence(s).",
+                self.max_spoken_sentences
+            ))
+        } else {
+            Some(format!(
+                "{} Keep spoken responses to at most {} sentence(s).",
+                base, self.max_spoken_sentences
+            ))
+        }
+    }
+}
+
+fn load_ember_voice_persona(store: &RuntimeStore) -> EmberVoicePersona {
+    let Ok(Some((raw_value, stored_updated_at))) =
+        store.get_settings_profile(EMBER_VOICE_PERSONA_PROFILE_ID)
+    else {
+        return EmberVoicePersona::default().normalized();
+    };
+    let mut parsed =
+        serde_json::from_value::<EmberVoicePersona>(raw_value).unwrap_or_default();
+    if parsed.updated_at.trim().is_empty() {
+        parsed.updated_at = stored_updated_at;
+    }
+    parsed.normalized()
+}
+
+async fn get_ember_voice_persona(
+    State(state): State<Arc<AppState>>,
+) -> Json<EmberVoicePersona> {
+    Json(load_ember_voice_persona(&state.store))
+}
+
+async fn put_ember_voice_persona(
+    State(state): State<Arc<AppState>>,
+    Json(incoming): Json<EmberVoicePersona>,
+) -> Result<Json<EmberVoicePersona>, ApiError> {
+    let mut normalized = incoming.normalized();
+    let payload = serde_json::to_value(&normalized)
+        .map_err(|e| ApiError::Internal(format!("serialize persona: {e}")))?;
+    let (_, stored_updated_at) = state
+        .store
+        .upsert_settings_profile(EMBER_VOICE_PERSONA_PROFILE_ID, &payload)?;
+    if normalized.updated_at.is_empty() {
+        normalized.updated_at = stored_updated_at;
+        let final_payload = serde_json::to_value(&normalized)
+            .map_err(|e| ApiError::Internal(format!("serialize persona: {e}")))?;
+        let _ = state
+            .store
+            .upsert_settings_profile(EMBER_VOICE_PERSONA_PROFILE_ID, &final_payload)?;
+    }
+    Ok(Json(normalized))
 }
 
 #[derive(Deserialize)]
@@ -2060,7 +2406,134 @@ async fn save_omni_memory(
         &body.source,
         body.importance,
     )?;
+    spawn_kv_memory_append(&state, body.content);
     Ok(Json(json!({ "memory": rec })))
+}
+
+fn spawn_kv_memory_append(state: &Arc<AppState>, fact: String) {
+    let kv = state.lfm3_audio.kv_memory_status();
+    if kv.persisted_path.is_none() || !kv.auto_sync {
+        return;
+    }
+    let (_, _, installed) = state.models.preferred_lfm3_bundle();
+    if !installed {
+        return;
+    }
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = state_bg
+                .lfm3_audio
+                .remember_kv_memory(&state_bg.models, &fact);
+        })
+        .await;
+    });
+}
+
+fn spawn_kv_memory_rebuild_from_store(state: &Arc<AppState>) {
+    let kv = state.lfm3_audio.kv_memory_status();
+    if kv.persisted_path.is_none() || !kv.auto_sync {
+        return;
+    }
+    let (_, _, installed) = state.models.preferred_lfm3_bundle();
+    if !installed {
+        return;
+    }
+    let facts: Vec<String> = state
+        .store
+        .list_memories(100)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = state_bg
+                .lfm3_audio
+                .rebuild_kv_memory(&state_bg.models, &facts);
+        })
+        .await;
+    });
+}
+
+#[derive(Deserialize)]
+struct KvMemoryUpsertBody {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    sync_from_store: bool,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    auto_sync: Option<bool>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+}
+
+async fn get_omni_kv_memory(State(state): State<Arc<AppState>>) -> Json<KvMemoryStatus> {
+    Json(state.lfm3_audio.kv_memory_status())
+}
+
+async fn upsert_omni_kv_memory(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<KvMemoryUpsertBody>,
+) -> Result<Json<KvMemoryStatus>, ApiError> {
+    let has_config = body.enabled.is_some() || body.auto_sync.is_some() || body.max_tokens.is_some();
+    if has_config {
+        state
+            .lfm3_audio
+            .configure_kv_memory(body.enabled, body.auto_sync, body.max_tokens);
+    }
+
+    let state_bg = state.clone();
+    let status = if body.sync_from_store {
+        let facts: Vec<String> = state
+            .store
+            .list_memories(100)?
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            state_bg
+                .lfm3_audio
+                .rebuild_kv_memory(&state_bg.models, &facts)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("kv memory rebuild panicked: {e}")))?
+        .map_err(map_lfm3_error)?
+    } else if let Some(text) = body
+        .text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        tokio::task::spawn_blocking(move || {
+            state_bg
+                .lfm3_audio
+                .remember_kv_memory(&state_bg.models, &text)
+        })
+        .await
+        .map_err(|e| ApiError::Internal(format!("kv memory remember panicked: {e}")))?
+        .map_err(map_lfm3_error)?
+    } else if has_config {
+        state.lfm3_audio.kv_memory_status()
+    } else {
+        return Err(ApiError::BadRequest(
+            "text, sync_from_store=true, or a config field (enabled/auto_sync/max_tokens) is required"
+                .to_string(),
+        ));
+    };
+    Ok(Json(status))
+}
+
+async fn clear_omni_kv_memory(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<KvMemoryStatus>, ApiError> {
+    let status = state
+        .lfm3_audio
+        .clear_kv_memory()
+        .map_err(map_lfm3_error)?;
+    Ok(Json(status))
 }
 
 async fn recall_omni_memories(
@@ -2076,6 +2549,9 @@ async fn delete_omni_memory(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let deleted = state.store.delete_memory(&id)?;
+    if deleted {
+        spawn_kv_memory_rebuild_from_store(&state);
+    }
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -2083,6 +2559,7 @@ async fn clear_omni_memories(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let cleared = state.store.clear_memories()?;
+    let _ = state.lfm3_audio.clear_kv_memory();
     Ok(Json(json!({ "cleared": cleared })))
 }
 
@@ -2866,5 +3343,85 @@ mod tests {
         assert_eq!(route_json["decision"], "escalate");
         assert_eq!(route_json["tool_name"], "claude");
         assert_eq!(route_json["recalled_memories"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ember_voice_persona_round_trips_and_clamps_values() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_models = std::env::temp_dir().join(format!("omnivoice-engine-persona-{nanos}"));
+        let state = Arc::new(AppState::with_custom(
+            RuntimeStore::in_memory().unwrap(),
+            Some("engine-secret".to_string()),
+            Arc::new(ModelManager::new(&temp_models)),
+            Arc::new(LocalLlmRuntime::default()),
+        ));
+        let app = build_router(state);
+
+        let initial_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ember/voice-persona")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_resp.status(), StatusCode::OK);
+        let initial_json: serde_json::Value = serde_json::from_slice(
+            &to_bytes(initial_resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initial_json["personaId"], "ember");
+        assert_eq!(initial_json["preset"], "warm_teammate");
+        assert_eq!(initial_json["voice"], "female");
+
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/ember/voice-persona")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"personaId":"ember","preset":"british_concise","speakingStylePrompt":"Dry wit, concise answers.","voice":"male","locale":"en-GB","audioTemperature":9.9,"audioRepetitionPenalty":0.5,"maxSpokenSentences":99,"syncSource":"ember","updatedAt":"2026-12-10T05:00:00Z"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&to_bytes(put_resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(saved["preset"], "british_concise");
+        assert_eq!(saved["voice"], "male");
+        assert_eq!(saved["locale"], "en-GB");
+        assert_eq!(saved["audioTemperature"], 1.2);
+        assert_eq!(saved["audioRepetitionPenalty"], 1.0);
+        assert_eq!(saved["maxSpokenSentences"], 6);
+        assert_eq!(saved["syncSource"], "ember");
+
+        let reload_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ember/voice-persona")
+                    .header(ENGINE_AUTH_HEADER, "engine-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reload_resp.status(), StatusCode::OK);
+        let reloaded: serde_json::Value = serde_json::from_slice(
+            &to_bytes(reload_resp.into_body(), 65536).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reloaded["speakingStylePrompt"], "Dry wit, concise answers.");
+        assert_eq!(reloaded["updatedAt"], "2026-12-10T05:00:00Z");
     }
 }

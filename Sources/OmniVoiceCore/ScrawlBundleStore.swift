@@ -1,12 +1,9 @@
 import Foundation
 
 public enum ScrawlBundleStore {
-    public static let preferredExternalCapturesPath = "/Volumes/Main External/captures"
-
     /// Resolves the active captures directory:
     /// 1. Explicit user-configured path (if non-empty)
-    /// 2. `/Volumes/Main External/captures` if the volume/directory exists
-    /// 3. `~/Library/Application Support/OmniCadence/captures`
+    /// 2. `~/Library/Application Support/OmniCadence/captures`
     public static func resolvedCapturesDirectory(configuredPath: String? = nil, fileManager: FileManager = .default) -> URL {
         if let configuredPath {
             let trimmed = configuredPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14,12 +11,6 @@ public enum ScrawlBundleStore {
                 let expanded = NSString(string: trimmed).expandingTildeInPath
                 return URL(fileURLWithPath: expanded, isDirectory: true)
             }
-        }
-
-        let preferredURL = URL(fileURLWithPath: preferredExternalCapturesPath, isDirectory: true)
-        var isDirectory: ObjCBool = false
-        if fileManager.fileExists(atPath: preferredURL.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            return preferredURL
         }
 
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first

@@ -190,38 +190,32 @@ extension AppModel {
         return !acpState(for: descriptor.id, purpose: .cleanup).isReady
     }
 
-    /// Proactively warms ACP workers in the background for whichever ACP-capable agent(s)
-    /// are currently selected in AI Configuration, Cleanup, or Service Mode, and shuts down
-    /// unused ACP workers so idle background processes don't linger.
+    /// Proactively warms the `.cleanup` ACP worker only when LLM cleanup is actually enabled,
+    /// shutting down unused ACP workers. `.interactive` workers warm lazily on first Ask AI /
+    /// Command Mode use so idle CLI subprocesses don't sit resident in RAM from boot.
     func warmUpConfiguredACPAgents() {
         let registry = cachedAgentRegistry
         var cleanupDescriptor: AgentDescriptor?
-        var interactiveDescriptor: AgentDescriptor?
 
         if preferences.llmCleanupEnabled {
             if let desc = activeCleanupAgentDescriptor(), desc.supportsACP {
                 cleanupDescriptor = desc
             }
         }
-        if case .agent(let agentID) = resolvedUnifiedAIRoute(override: effectiveDefaultAskAIRoute),
-           let desc = registry.all.first(where: { $0.id == agentID }) ?? discoveredAgents.first?.descriptor,
-           desc.supportsACP {
-            interactiveDescriptor = desc
-        }
 
         var activeIDs: Set<String> = []
         if let d = cleanupDescriptor { activeIDs.insert(d.id) }
-        if let d = interactiveDescriptor { activeIDs.insert(d.id) }
+        if case .agent(let agentID) = resolvedUnifiedAIRoute(override: effectiveDefaultAskAIRoute),
+           let desc = registry.all.first(where: { $0.id == agentID }) ?? discoveredAgents.first?.descriptor,
+           desc.supportsACP {
+            activeIDs.insert(desc.id)
+        }
 
         let cleanupToWarm = cleanupDescriptor
-        let interactiveToWarm = interactiveDescriptor
         Task {
             await ACPAgentPool.shared.shutdownExcept(agentIDs: activeIDs)
             if let cleanupToWarm {
                 await ACPAgentPool.shared.warmUpIfSupported(cleanupToWarm, purpose: .cleanup)
-            }
-            if let interactiveToWarm {
-                await ACPAgentPool.shared.warmUpIfSupported(interactiveToWarm, purpose: .interactive)
             }
         }
     }

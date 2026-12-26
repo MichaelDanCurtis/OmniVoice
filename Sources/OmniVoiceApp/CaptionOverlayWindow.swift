@@ -13,6 +13,8 @@ final class CaptionOverlayState {
     var theme: OmniVoiceTheme = .defaultTheme
     var appearanceMode: AppAppearanceMode = .system
     var glassOpacity: Double = 0.05
+    var showCaptionWords: Bool = true
+    var sessionMinTextWidth: CGFloat = CaptionOverlayLayout.captionMinWidth
     var phase: CaptionOverlayPhase = .live
     var appearanceToken = 0
     var isVisible = false
@@ -43,6 +45,10 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
     private let cometTailOverlay = CometTailOverlayWindow()
     private var presentation: Presentation?
     private var commitHideTask: Task<Void, Never>?
+    /// Fixed growth edge for the current dictation session (cleared on hide/commit).
+    private var sessionAnchor: CaptionOverlayPlacement.SessionAnchor?
+    /// High-water mark for window width during a live session so the HUD never shrinks back horizontally.
+    private var sessionMaxWindowWidth: CGFloat = 0
 
     func show(
         text: String,
@@ -52,13 +58,13 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         theme: OmniVoiceTheme,
         appearanceMode: AppAppearanceMode,
         glassOpacity: Double = 0.05,
+        showCaptionWords: Bool = true,
         anchorFrame: CGRect? = nil
     ) {
         commitHideTask?.cancel()
         commitHideTask = nil
 
         let wasLiveAndVisible = window?.isVisible == true && state.phase == .live
-        let previousAnchorFrame = presentation?.anchorFrame
         presentation = Presentation(
             text: text,
             styleName: styleName,
@@ -76,11 +82,19 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         state.theme = theme
         state.appearanceMode = appearanceMode
         state.glassOpacity = glassOpacity
-        state.phase = .live
-        state.isVisible = true
+        state.showCaptionWords = showCaptionWords
         if !wasLiveAndVisible {
+            state.sessionMinTextWidth = CaptionOverlayLayout.captionMinWidth
+            sessionMaxWindowWidth = 0
             state.appearanceToken &+= 1
         }
+        if showCaptionWords {
+            let measured = Self.measuredSingleLineWidth(for: text.isEmpty ? "Listening..." : text)
+            let clamped = min(max(measured, CaptionOverlayLayout.captionMinWidth), CaptionOverlayLayout.captionWidth)
+            state.sessionMinTextWidth = max(state.sessionMinTextWidth, clamped)
+        }
+        state.phase = .live
+        state.isVisible = true
 
         let hosting: DraggableCaptionHostingView
         if let existing = hostingView {
@@ -92,22 +106,37 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         }
 
         hosting.layoutSubtreeIfNeeded()
-        let targetSize = hosting.fittingSize
+        var targetSize = hosting.fittingSize
+        if wasLiveAndVisible, sessionMaxWindowWidth > 0 {
+            targetSize.width = max(targetSize.width, sessionMaxWindowWidth)
+        }
+        sessionMaxWindowWidth = max(sessionMaxWindowWidth, targetSize.width)
         let screenFrame = NSScreen.main?.visibleFrame ?? .zero
-        let currentCenter = previousAnchorFrame == nil ? window?.frame.center ?? savedCenter : savedCenter
         let origin: CGPoint
-        if let anchorFrame {
-            origin = CaptionOverlayPlacement.caretAnchoredOrigin(
-                caretFrame: anchorFrame,
-                screenFrame: screenFrame,
-                overlaySize: targetSize
-            )
+        if wasLiveAndVisible, let sessionAnchor {
+            // Mid-session: grow/shrink from the pinned edge. Never re-center (which made the
+            // caption walk down the screen as lines arrived) and never chase the moving caret.
+            origin = sessionAnchor.origin(for: targetSize, screenFrame: screenFrame)
         } else {
-            origin = CaptionOverlayPlacement.resolvedOrigin(
-                savedCenter: currentCenter,
-                savedOrigin: savedOrigin,
+            let currentCenter = savedCenter
+            if let anchorFrame {
+                origin = CaptionOverlayPlacement.caretAnchoredOrigin(
+                    caretFrame: anchorFrame,
+                    screenFrame: screenFrame,
+                    overlaySize: targetSize
+                )
+            } else {
+                origin = CaptionOverlayPlacement.resolvedOrigin(
+                    savedCenter: currentCenter,
+                    savedOrigin: savedOrigin,
+                    screenFrame: screenFrame,
+                    overlaySize: targetSize
+                )
+            }
+            sessionAnchor = CaptionOverlayPlacement.SessionAnchor(
+                frame: CGRect(origin: origin, size: targetSize),
                 screenFrame: screenFrame,
-                overlaySize: targetSize
+                caretFrame: anchorFrame
             )
         }
 
@@ -150,6 +179,12 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         window?.orderFrontRegardless()
     }
 
+    private static func measuredSingleLineWidth(for text: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 14, weight: .medium)
+        let size = (text as NSString).size(withAttributes: [.font: font])
+        return ceil(size.width) + 6
+    }
+
     private static func resolvedAppearance(for mode: AppAppearanceMode) -> NSAppearance? {
         switch mode {
         case .light: NSAppearance(named: .aqua)
@@ -160,12 +195,21 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
 
     func windowDidMove(_ notification: Notification) {
         guard let movedWindow = notification.object as? NSWindow else { return }
+        // Only save real user drags; ignore programmatic resizes/animations so the resting
+        // position never drifts session to session.
+        guard NSEvent.pressedMouseButtons & 0x1 != 0 else { return }
+        let screenFrame = movedWindow.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        sessionAnchor = CaptionOverlayPlacement.SessionAnchor(frame: movedWindow.frame, screenFrame: screenFrame)
         guard presentation?.anchorFrame == nil else { return }
         saveCenter(movedWindow.frame.center)
     }
 
     func updateGlassOpacity(_ opacity: Double) {
         state.glassOpacity = opacity
+    }
+
+    func updateShowCaptionWords(_ enabled: Bool) {
+        state.showCaptionWords = enabled
     }
 
     /// Lightweight level-only update during active dictation (zero AppKit layout or WindowServer churn).
@@ -180,6 +224,9 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
         cometTailOverlay.hide()
         state.isVisible = false
         state.phase = .live
+        state.sessionMinTextWidth = CaptionOverlayLayout.captionMinWidth
+        sessionAnchor = nil
+        sessionMaxWindowWidth = 0
         window?.orderOut(nil)
     }
 
@@ -202,6 +249,9 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
 
         commitHideTask?.cancel()
         commitHideTask = nil
+        sessionAnchor = nil
+        sessionMaxWindowWidth = 0
+        state.sessionMinTextWidth = CaptionOverlayLayout.captionMinWidth
 
         let originalFrame = window.frame
         let destination = targetPoint ?? presentation.anchorFrame?.center ?? NSEvent.mouseLocation
@@ -253,9 +303,6 @@ final class CaptionOverlayWindow: NSObject, NSWindowDelegate {
                 window.setFrame(originalFrame, display: false)
                 self.state.isVisible = false
                 self.state.phase = .live
-                if self.presentation?.anchorFrame == nil {
-                    self.saveCenter(originalFrame.center)
-                }
                 self.presentation = nil
             }
         }

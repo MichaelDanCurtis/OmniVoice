@@ -136,29 +136,47 @@ final class LocalVoiceBridgeServer: @unchecked Sendable {
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
         for folder in ["OmniCadence", "OmniSpeak"] {
-            let url = home.appendingPathComponent("Library/Application Support/\(folder)/engine-data/engine-token")
-            if let raw = try? String(contentsOf: url, encoding: .utf8) {
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
+            for rel in ["engine-token", "engine-data/engine-token"] {
+                let url = home.appendingPathComponent("Library/Application Support/\(folder)/\(rel)")
+                if let raw = try? String(contentsOf: url, encoding: .utf8) {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
             }
         }
         return nil
+    }
+
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= a[i] ^ b[i] }
+        return diff == 0
     }
 
     // MARK: - Minimal HTTP/1.1 Loopback Framing
 
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        receiveHTTPRequest(on: connection, buffer: Data(), expectedTotalLength: nil)
+        let timeoutTask = Task { [weak connection] in
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            connection?.cancel()
+        }
+        receiveHTTPRequest(on: connection, buffer: Data(), expectedTotalLength: nil, timeout: timeoutTask)
     }
 
     private func receiveHTTPRequest(
         on connection: NWConnection,
         buffer: Data,
-        expectedTotalLength: Int?
+        expectedTotalLength: Int?,
+        timeout: Task<Void, Never>
     ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] chunk, _, isComplete, error in
             guard let self else {
+                timeout.cancel()
                 connection.cancel()
                 return
             }
@@ -169,6 +187,7 @@ final class LocalVoiceBridgeServer: @unchecked Sendable {
 
             // Cap at 64 MB to protect memory
             if accumulated.count > 64 * 1024 * 1024 {
+                timeout.cancel()
                 self.sendResponse(connection: connection, status: "413 Payload Too Large", contentType: "application/json", body: Data("{\"detail\":\"payload too large\"}".utf8))
                 return
             }
@@ -181,11 +200,13 @@ final class LocalVoiceBridgeServer: @unchecked Sendable {
             }
 
             if let targetLen, accumulated.count >= targetLen {
+                timeout.cancel()
                 self.dispatchHTTPRequest(raw: accumulated, connection: connection)
                 return
             }
 
             if isComplete || error != nil {
+                timeout.cancel()
                 if !accumulated.isEmpty {
                     self.dispatchHTTPRequest(raw: accumulated, connection: connection)
                 } else {
@@ -194,7 +215,7 @@ final class LocalVoiceBridgeServer: @unchecked Sendable {
                 return
             }
 
-            self.receiveHTTPRequest(on: connection, buffer: accumulated, expectedTotalLength: targetLen)
+            self.receiveHTTPRequest(on: connection, buffer: accumulated, expectedTotalLength: targetLen, timeout: timeout)
         }
     }
 
@@ -228,7 +249,8 @@ final class LocalVoiceBridgeServer: @unchecked Sendable {
         }
 
         // Strict constant-time bridge token check
-        guard headers["x-omnicadence-bridge-token"] == bridgeToken else {
+        guard let providedToken = headers["x-omnicadence-bridge-token"],
+              Self.constantTimeEquals(providedToken, bridgeToken) else {
             sendResponse(connection: connection, status: "401 Unauthorized", contentType: "application/json", body: Data("{\"detail\":\"unauthorized\"}".utf8))
             return
         }

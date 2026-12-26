@@ -480,6 +480,24 @@ fn apply_spoken_text_commands(text: &str) -> String {
     current.trim().to_string()
 }
 
+fn cached_word_regex(term: &str) -> Option<Regex> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static CACHE: LazyLock<Mutex<HashMap<String, Regex>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = term.to_ascii_lowercase();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(re) = cache.get(&key) {
+        return Some(re.clone());
+    }
+    let compiled = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(term))).ok()?;
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    cache.insert(key, compiled.clone());
+    Some(compiled)
+}
+
 fn apply_dictionary_terms(text: &str, terms: &[String]) -> String {
     let mut current = text.to_string();
     for term in terms {
@@ -487,7 +505,7 @@ fn apply_dictionary_terms(text: &str, terms: &[String]) -> String {
         if cleaned.is_empty() {
             continue;
         }
-        if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&cleaned))) {
+        if let Some(re) = cached_word_regex(&cleaned) {
             current = re.replace_all(&current, regex::NoExpand(&cleaned)).into_owned();
         }
     }
@@ -509,11 +527,11 @@ fn apply_dictionary_entries(text: &str, entries: &[DictionaryEntryInput]) -> Str
             if cleaned_alias.is_empty() {
                 continue;
             }
-            if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&cleaned_alias))) {
+            if let Some(re) = cached_word_regex(&cleaned_alias) {
                 current = re.replace_all(&current, regex::NoExpand(&canonical)).into_owned();
             }
         }
-        if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&canonical))) {
+        if let Some(re) = cached_word_regex(&canonical) {
             current = re.replace_all(&current, regex::NoExpand(&canonical)).into_owned();
         }
     }

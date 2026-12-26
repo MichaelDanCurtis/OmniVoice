@@ -16,7 +16,7 @@ struct OmniVoiceApp: App {
             .task {
                 configureAppDelegateActions()
                 appDelegate.attach(model: model)
-                await model.refreshEngineStatus()
+                await model.refreshEngineStatusIfStale()
             }
         }
         .commands {
@@ -123,7 +123,7 @@ struct OmniVoiceApp: App {
             .task {
                 configureAppDelegateActions()
                 appDelegate.attach(model: model)
-                await model.refreshEngineStatus()
+                await model.refreshEngineStatusIfStale()
             }
         }
         .menuBarExtraStyle(.window)

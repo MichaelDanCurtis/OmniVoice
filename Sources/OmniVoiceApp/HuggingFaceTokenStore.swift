@@ -1,19 +1,25 @@
 import Foundation
+import LocalAuthentication
 import Security
 
-struct HuggingFaceTokenStore {
+struct HuggingFaceTokenStore: Sendable {
     private let service = "com.omnicadence.huggingface"
     private let legacyService = "com.omnispeak.huggingface"
     private let account = "user-token"
 
-    func load() -> String? {
-        load(service: service) ?? load(service: legacyService)
+    func load(allowUI: Bool = false) -> String? {
+        load(service: service, allowUI: allowUI) ?? load(service: legacyService, allowUI: allowUI)
     }
 
-    private func load(service targetService: String) -> String? {
+    private func load(service targetService: String, allowUI: Bool) -> String? {
         var query = baseQuery(service: targetService)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !allowUI {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
+        }
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -34,9 +40,13 @@ struct HuggingFaceTokenStore {
         }
 
         let attributes = [kSecValueData as String: data]
-        let status = SecItemUpdate(baseQuery(service: service) as CFDictionary, attributes as CFDictionary)
+        var status = SecItemUpdate(baseQuery(service: service) as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess {
             return
+        }
+        if status == errSecAuthFailed || status == errSecInteractionNotAllowed {
+            _ = SecItemDelete(baseQuery(service: service) as CFDictionary)
+            status = errSecItemNotFound
         }
 
         if status == errSecItemNotFound {
@@ -55,8 +65,12 @@ struct HuggingFaceTokenStore {
 
     func delete() throws {
         let status = SecItemDelete(baseQuery(service: service) as CFDictionary)
+        let legacyStatus = SecItemDelete(baseQuery(service: legacyService) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.status(status)
+        }
+        guard legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound else {
+            throw KeychainError.status(legacyStatus)
         }
     }
 

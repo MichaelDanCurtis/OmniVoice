@@ -398,6 +398,207 @@ extension SettingsView {
             }
         }
 
+        overviewCard("Ember Voice & Persona", systemImage: "person.wave.2.fill") {
+            let persona = model.emberVoicePersona
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    OmniStatusPill(
+                        title: model.emberVoiceSyncStatus,
+                        tint: model.emberVoiceSyncedWithEmber ? .green : .orange,
+                        systemImage: model.emberVoiceSyncedWithEmber ? "arrow.triangle.2.circlepath.circle.fill" : "internaldrive.fill",
+                        theme: model.activeTheme
+                    )
+
+                    Spacer()
+
+                    Button {
+                        Task { await model.loadAndSyncEmberVoicePersona() }
+                    } label: {
+                        if model.isSyncingEmberVoicePersona {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    .disabled(model.isSyncingEmberVoicePersona)
+
+                    Button {
+                        Task { await model.previewEmberVoicePersona() }
+                    } label: {
+                        Label("Preview Voice", systemImage: "speaker.wave.2.fill")
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+
+                    Button("Stop") {
+                        OmniVoiceSpeaker.shared.stopSpeaking()
+                    }
+                    .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                }
+
+                Text("Ember owns her voice identity & speaking style across devices. OmniCadence executes her 24 kHz LFM3 voice locally and keeps a synced SQLite replica so she sounds identical offline.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                // Quick Presets
+                HStack(spacing: 6) {
+                    Text("Preset:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(EmberVoicePreset.allCases.filter { $0 != .custom }) { preset in
+                        let isSelected = persona.presetKind == preset
+                        Button(preset.displayName) {
+                            Task { await model.applyEmberVoicePreset(preset) }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                        )
+                    }
+                }
+
+                // Voice + Accent/Locale
+                HStack(spacing: 12) {
+                    Picker("Voice", selection: Binding<String>(
+                        get: { model.emberVoicePersona.voice },
+                        set: { newVoice in
+                            var next = model.emberVoicePersona
+                            next.voice = newVoice
+                            Task { await model.saveEmberVoicePersona(next) }
+                        }
+                    )) {
+                        Text("Female").tag("female")
+                        Text("Male").tag("male")
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 210)
+
+                    Picker("Accent / Language", selection: Binding<String>(
+                        get: { model.emberVoicePersona.locale },
+                        set: { newLocale in
+                            var next = model.emberVoicePersona
+                            next.locale = newLocale
+                            Task { await model.saveEmberVoicePersona(next) }
+                        }
+                    )) {
+                        Text("American English (en-US)").tag("en-US")
+                        Text("British English (en-GB)").tag("en-GB")
+                        Text("Spanish (es)").tag("es")
+                        Text("French (fr)").tag("fr")
+                        Text("German (de)").tag("de")
+                        Text("Japanese (ja)").tag("ja")
+                        Text("Portuguese (pt)").tag("pt")
+                    }
+                    .frame(maxWidth: 240)
+                }
+
+                // Expressiveness (Audio Temperature) & Stability (Repetition Penalty)
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Expressiveness")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(String(format: "%.2f", model.emberVoicePersona.audioTemperature))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding<Double>(
+                                get: { model.emberVoicePersona.audioTemperature },
+                                set: { val in
+                                    model.emberVoicePersona.audioTemperature = val
+                                    model.emberVoicePersona.preset = EmberVoicePreset.custom.rawValue
+                                }
+                            ),
+                            in: 0.20...1.15,
+                            step: 0.05,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    Task { await model.saveEmberVoicePersona(model.emberVoicePersona) }
+                                }
+                            }
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Clarity / Stability")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(String(format: "%.2f", model.emberVoicePersona.audioRepetitionPenalty))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(
+                            value: Binding<Double>(
+                                get: { model.emberVoicePersona.audioRepetitionPenalty },
+                                set: { val in
+                                    model.emberVoicePersona.audioRepetitionPenalty = val
+                                    model.emberVoicePersona.preset = EmberVoicePreset.custom.rawValue
+                                }
+                            ),
+                            in: 1.00...1.45,
+                            step: 0.02,
+                            onEditingChanged: { editing in
+                                if !editing {
+                                    Task { await model.saveEmberVoicePersona(model.emberVoicePersona) }
+                                }
+                            }
+                        )
+                    }
+                }
+
+                Stepper(
+                    "Max spoken reply length: \(model.emberVoicePersona.maxSpokenSentences) sentence\(model.emberVoicePersona.maxSpokenSentences == 1 ? "" : "s")",
+                    value: Binding<Int>(
+                        get: { model.emberVoicePersona.maxSpokenSentences },
+                        set: { newVal in
+                            var next = model.emberVoicePersona
+                            next.maxSpokenSentences = newVal
+                            next.preset = EmberVoicePreset.custom.rawValue
+                            Task { await model.saveEmberVoicePersona(next) }
+                        }
+                    ),
+                    in: 1...6
+                )
+                .font(.caption)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("How She Talks (Speaking Style & Personality Prompt)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Save Persona") {
+                            var next = model.emberVoicePersona
+                            next.preset = EmberVoicePreset.custom.rawValue
+                            Task { await model.saveEmberVoicePersona(next) }
+                        }
+                        .buttonStyle(OmniSecondaryButtonStyle(size: .small))
+                    }
+                    TextEditor(text: Binding<String>(
+                        get: { model.emberVoicePersona.speakingStylePrompt },
+                        set: { model.emberVoicePersona.speakingStylePrompt = $0 }
+                    ))
+                    .font(.callout)
+                    .frame(minHeight: 62, maxHeight: 84)
+                    .padding(6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color(nsColor: .textBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                    )
+                }
+            }
+        }
+
         overviewCard("Voice Patterns", systemImage: "text.badge.star") {
             let options = providerOptions
             Text("Bind a spoken keyword to a provider. Say \u{201C}ask <keyword> …\u{201D} to route your question to its provider; the answer appears in a bubble you can insert at the cursor.")

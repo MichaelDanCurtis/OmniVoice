@@ -545,3 +545,169 @@ public enum InfernoCLIParser {
         return InfernoLaunchReceipt(sessionID: sessionID, outcomeKind: outcomeKind, detail: detail)
     }
 }
+
+public enum EmberVoicePreset: String, CaseIterable, Codable, Identifiable, Sendable {
+    case warmTeammate = "warm_teammate"
+    case crispBrief = "crisp_brief"
+    case playfulSpark = "playful_spark"
+    case britishConcise = "british_concise"
+    case custom = "custom"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .warmTeammate: "Warm Teammate"
+        case .crispBrief: "Crisp & Brief"
+        case .playfulSpark: "Playful Spark"
+        case .britishConcise: "British Concise"
+        case .custom: "Custom"
+        }
+    }
+
+    public var defaultSpeakingStylePrompt: String {
+        switch self {
+        case .warmTeammate:
+            "Warm, direct, natural conversational teammate. Use contractions, crisp phrasing, and never read markdown or raw URLs aloud."
+        case .crispBrief:
+            "Executive brief tone: ultra-direct, clear, zero filler, no small talk, never read symbols or URLs aloud."
+        case .playfulSpark:
+            "Upbeat, observant, lightly witty companion who speaks naturally in plain conversational rhythm."
+        case .britishConcise:
+            "Calm, poised, understated British conversational style with dry clarity and tight sentences."
+        case .custom:
+            "Natural, clear spoken assistant."
+        }
+    }
+
+    public var defaultLocale: String {
+        switch self {
+        case .britishConcise: "en-GB"
+        case .warmTeammate, .crispBrief, .playfulSpark, .custom: "en-US"
+        }
+    }
+
+    public var defaultAudioTemperature: Double {
+        switch self {
+        case .warmTeammate: 0.65
+        case .crispBrief: 0.40
+        case .playfulSpark: 0.85
+        case .britishConcise: 0.55
+        case .custom: 0.65
+        }
+    }
+
+    public var defaultRepetitionPenalty: Double {
+        switch self {
+        case .warmTeammate: 1.15
+        case .crispBrief: 1.20
+        case .playfulSpark: 1.12
+        case .britishConcise: 1.18
+        case .custom: 1.15
+        }
+    }
+
+    public var defaultMaxSpokenSentences: Int {
+        switch self {
+        case .crispBrief, .britishConcise: 1
+        case .warmTeammate: 2
+        case .playfulSpark, .custom: 3
+        }
+    }
+}
+
+/// Shared voice & persona contract (`ember-voice-persona-v1`):
+/// Ember owns the canonical profile (`ember-engine` / Fuego), while `omnivoice-engine` caches
+/// a local SQLite replica under `profile_id = "ember"` so 100% offline LFM3 speaks as her.
+public struct EmberVoicePersona: Codable, Equatable, Sendable {
+    public var personaId: String
+    public var preset: String
+    public var speakingStylePrompt: String
+    public var voice: String
+    public var locale: String
+    public var audioTemperature: Double
+    public var audioRepetitionPenalty: Double
+    public var maxSpokenSentences: Int
+    public var syncSource: String
+    public var updatedAt: String
+
+    public static let defaults = EmberVoicePersona(
+        personaId: "ember",
+        preset: EmberVoicePreset.warmTeammate.rawValue,
+        speakingStylePrompt: EmberVoicePreset.warmTeammate.defaultSpeakingStylePrompt,
+        voice: "female",
+        locale: "en-US",
+        audioTemperature: 0.65,
+        audioRepetitionPenalty: 1.15,
+        maxSpokenSentences: 2,
+        syncSource: "omnivoice",
+        updatedAt: ""
+    )
+
+    public init(
+        personaId: String = "ember",
+        preset: String = EmberVoicePreset.warmTeammate.rawValue,
+        speakingStylePrompt: String = EmberVoicePreset.warmTeammate.defaultSpeakingStylePrompt,
+        voice: String = "female",
+        locale: String = "en-US",
+        audioTemperature: Double = 0.65,
+        audioRepetitionPenalty: Double = 1.15,
+        maxSpokenSentences: Int = 2,
+        syncSource: String = "omnivoice",
+        updatedAt: String = ""
+    ) {
+        self.personaId = personaId
+        self.preset = preset
+        self.speakingStylePrompt = speakingStylePrompt
+        self.voice = voice
+        self.locale = locale
+        self.audioTemperature = audioTemperature
+        self.audioRepetitionPenalty = audioRepetitionPenalty
+        self.maxSpokenSentences = maxSpokenSentences
+        self.syncSource = syncSource
+        self.updatedAt = updatedAt
+    }
+
+    public var presetKind: EmberVoicePreset {
+        EmberVoicePreset(rawValue: preset) ?? .custom
+    }
+
+    public mutating func applyPreset(_ kind: EmberVoicePreset) {
+        preset = kind.rawValue
+        if kind != .custom {
+            speakingStylePrompt = kind.defaultSpeakingStylePrompt
+            locale = kind.defaultLocale
+            audioTemperature = kind.defaultAudioTemperature
+            audioRepetitionPenalty = kind.defaultRepetitionPenalty
+            maxSpokenSentences = kind.defaultMaxSpokenSentences
+        }
+    }
+
+    /// Reconciles local SQLite cache against Ember's canonical profile using `updatedAt` (last-write-wins).
+    public static func reconcile(local: EmberVoicePersona, remote: EmberVoicePersona?) -> (winner: EmberVoicePersona, source: String) {
+        guard let remote else { return (local, "local") }
+        let localDate = parseISO8601(local.updatedAt)
+        let remoteDate = parseISO8601(remote.updatedAt)
+        switch (localDate, remoteDate) {
+        case (.some(let l), .some(let r)):
+            return r >= l ? (remote, "remote") : (local, "local")
+        case (.none, .some):
+            return (remote, "remote")
+        case (.some, .none):
+            return (local, "local")
+        case (.none, .none):
+            return remote.syncSource == "ember" ? (remote, "remote") : (local, "local")
+        }
+    }
+
+    private static func parseISO8601(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = frac.date(from: trimmed) { return d }
+        let basic = ISO8601DateFormatter()
+        basic.formatOptions = [.withInternetDateTime]
+        return basic.date(from: trimmed)
+    }
+}

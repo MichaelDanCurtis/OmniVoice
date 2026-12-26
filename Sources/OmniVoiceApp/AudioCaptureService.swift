@@ -622,20 +622,18 @@ final class AudioCaptureService: @unchecked Sendable {
         return (Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate), captured.count)
     }
 
-    /// Async variant that keeps PCM16->16kHz Float32 resampling off `@MainActor`.
+    /// Async variant that copies buffered PCM16 quickly on `queue`, then runs resampling off `queue`
+    /// so incoming audio capture callbacks are never stalled by live partial snapshots.
     func snapshotFloat16kHzAsync() async -> (samples: [Float], rawSampleCount: Int) {
-        await withCheckedContinuation { continuation in
+        let (captured, rate): ([Int16], Double) = await withCheckedContinuation { continuation in
             queue.async {
-                let captured = self.samples
-                let rate = self.captureSampleRate
-                guard !captured.isEmpty else {
-                    continuation.resume(returning: ([], 0))
-                    return
-                }
-                let resampled = Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate)
-                continuation.resume(returning: (resampled, captured.count))
+                continuation.resume(returning: (self.samples, self.captureSampleRate))
             }
         }
+        guard !captured.isEmpty else { return ([], 0) }
+        return await Task.detached(priority: .userInitiated) {
+            (Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate), captured.count)
+        }.value
     }
 
     func stop() {
@@ -661,8 +659,8 @@ final class AudioCaptureService: @unchecked Sendable {
     }
 
     /// Stops active capture and returns both the optional encoded PCM16 WAV payload and
-    /// 16 kHz mono Float32 samples (for <1 ms prosody analysis and local CoreML ASR).
-    func stopCapturingAudio(encodeWAV: Bool = true) throws -> (wavData: Data, samples16kHz: [Float]) {
+    /// 16 kHz mono Float32 samples (for prosody analysis and local CoreML ASR).
+    func stopCapturingAudio(encodeWAV: Bool = true, resample16kHz: Bool = true) throws -> (wavData: Data, samples16kHz: [Float]) {
         teardownEngine()
 
         let (captured, rate) = queue.sync { () -> ([Int16], Double) in
@@ -672,8 +670,26 @@ final class AudioCaptureService: @unchecked Sendable {
             return (copy, currentRate)
         }
         let wavData = encodeWAV ? PCM16WAVEncoder.encode(samples: captured, sampleRate: Int(rate.rounded())) : Data()
-        let samples16kHz = Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate)
+        let samples16kHz = resample16kHz ? Self.resamplePCM16To16kHzFloat(captured, sourceSampleRate: rate) : []
         return (wavData, samples16kHz)
+    }
+
+    /// Non-blocking async stop that runs CoreAudio teardown, buffer extraction, WAV encoding,
+    /// and 16 kHz resampling off `@MainActor`.
+    func stopCapturingAudioAsync(
+        encodeWAV: Bool = true,
+        resample16kHz: Bool = true
+    ) async throws -> (wavData: Data, samples16kHz: [Float]) {
+        try await withCheckedThrowingContinuation { continuation in
+            lifecycleQueue.async {
+                do {
+                    let result = try self.stopCapturingAudio(encodeWAV: encodeWAV, resample16kHz: resample16kHz)
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 
     static func resamplePCM16To16kHzFloat(_ pcm16: [Int16], sourceSampleRate: Double) -> [Float] {
@@ -692,13 +708,49 @@ final class AudioCaptureService: @unchecked Sendable {
             return sourceFloat
         }
 
-        let ratio = Float(rate / 16_000.0)
-        let outputCount = max(1, Int((Double(pcm16.count) / Double(ratio)).rounded(.down)))
+        let ratio = rate / 16_000.0
+        let outputCount = max(1, Int((Double(pcm16.count) / ratio).rounded(.down)))
+        var out = [Float](repeating: 0, count: outputCount)
+
+        if ratio > 1.0 {
+            // Anti-aliased downsampling: box-average each input window (uses vDSP_desamp for
+            // exact integer ratios like 48 kHz -> 16 kHz so high-frequency consonants don't alias).
+            let roundedIntRatio = Int(ratio.rounded())
+            if roundedIntRatio >= 2 && abs(ratio - Double(roundedIntRatio)) < 0.01 {
+                let taps = [Float](repeating: 1.0 / Float(roundedIntRatio), count: roundedIntRatio)
+                let validOut = min(outputCount, (sourceFloat.count - roundedIntRatio) / roundedIntRatio + 1)
+                if validOut > 0 {
+                    sourceFloat.withUnsafeBufferPointer { src in
+                        taps.withUnsafeBufferPointer { filter in
+                            out.withUnsafeMutableBufferPointer { dst in
+                                guard let s = src.baseAddress, let f = filter.baseAddress, let d = dst.baseAddress else { return }
+                                vDSP_desamp(s, vDSP_Stride(roundedIntRatio), f, d, vDSP_Length(validOut), vDSP_Length(roundedIntRatio))
+                            }
+                        }
+                    }
+                    if validOut < outputCount {
+                        out.removeSubrange(validOut..<outputCount)
+                    }
+                    return out
+                }
+            }
+            let total = sourceFloat.count
+            sourceFloat.withUnsafeBufferPointer { src in
+                for i in 0..<outputCount {
+                    let start = Int(Double(i) * ratio)
+                    let end = min(total, max(start + 1, Int(Double(i + 1) * ratio)))
+                    var sum: Float = 0
+                    for j in start..<end { sum += src[j] }
+                    out[i] = sum / Float(max(1, end - start))
+                }
+            }
+            return out
+        }
+
         var control = [Float](repeating: 0, count: outputCount)
         var start: Float = 0
-        var step: Float = ratio
+        var step = Float(ratio)
         let maxIdx = Float(max(0, pcm16.count - 1))
-        var out = [Float](repeating: 0, count: outputCount)
         control.withUnsafeMutableBufferPointer { ctrl in
             sourceFloat.withUnsafeBufferPointer { src in
                 out.withUnsafeMutableBufferPointer { dst in

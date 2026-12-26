@@ -25,7 +25,7 @@ pub fn llm_config_is_ready(cfg: &CleanupLlmConfig) -> bool {
     }
     match cfg.transport.as_str() {
         "openai_compatible" | "anthropic" => !cfg.base_url.trim().is_empty(),
-        "openai_codex_oauth" | "github_copilot_oauth" => !cfg.oauth_access_token.trim().is_empty(),
+        // OAuth transports are handled by Swift/CLI runners, not wired in Rust core.
         _ => false,
     }
 }

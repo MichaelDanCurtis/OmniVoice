@@ -51,6 +51,7 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
     public var instantPasteSilentUpgradeEnabled: Bool
     public var retroCaptureEnabled: Bool
     public var prosodyPunctuationEnabled: Bool
+    public var speechPhrasing: SpeechPhrasing.Mode
     public var codeSpeakEnabled: Bool
     public var codeSpeakWrapBackticks: Bool
     public var speakerVoiceprintsEnabled: Bool
@@ -144,6 +145,7 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
         instantPasteSilentUpgradeEnabled: Bool = true,
         retroCaptureEnabled: Bool = false,
         prosodyPunctuationEnabled: Bool = true,
+        speechPhrasing: SpeechPhrasing.Mode = .off,
         codeSpeakEnabled: Bool = true,
         codeSpeakWrapBackticks: Bool = true,
         speakerVoiceprintsEnabled: Bool = false,
@@ -183,6 +185,7 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
         self.instantPasteSilentUpgradeEnabled = instantPasteSilentUpgradeEnabled
         self.retroCaptureEnabled = retroCaptureEnabled
         self.prosodyPunctuationEnabled = prosodyPunctuationEnabled
+        self.speechPhrasing = speechPhrasing
         self.codeSpeakEnabled = codeSpeakEnabled
         self.codeSpeakWrapBackticks = codeSpeakWrapBackticks
         self.speakerVoiceprintsEnabled = speakerVoiceprintsEnabled
@@ -230,6 +233,7 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
         case instantPasteSilentUpgradeEnabled = "instant_paste_silent_upgrade_enabled"
         case retroCaptureEnabled = "retro_capture_enabled"
         case prosodyPunctuationEnabled = "prosody_punctuation_enabled"
+        case speechPhrasing = "speech_phrasing"
         case codeSpeakEnabled = "code_speak_enabled"
         case codeSpeakWrapBackticks = "code_speak_wrap_backticks"
         case speakerVoiceprintsEnabled = "speaker_voiceprints_enabled"
@@ -271,6 +275,7 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
         case instantPasteSilentUpgradeEnabled
         case retroCaptureEnabled
         case prosodyPunctuationEnabled
+        case speechPhrasing
         case codeSpeakEnabled
         case codeSpeakWrapBackticks
         case speakerVoiceprintsEnabled
@@ -333,6 +338,9 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
             prosodyPunctuationEnabled: (try? snake?.decodeIfPresent(Bool.self, forKey: .prosodyPunctuationEnabled))
                 ?? (try? camel?.decodeIfPresent(Bool.self, forKey: .prosodyPunctuationEnabled))
                 ?? Self.defaults.prosodyPunctuationEnabled,
+            speechPhrasing: (try? snake?.decodeIfPresent(SpeechPhrasing.Mode.self, forKey: .speechPhrasing))
+                ?? (try? camel?.decodeIfPresent(SpeechPhrasing.Mode.self, forKey: .speechPhrasing))
+                ?? .off,
             codeSpeakEnabled: (try? snake?.decodeIfPresent(Bool.self, forKey: .codeSpeakEnabled))
                 ?? (try? camel?.decodeIfPresent(Bool.self, forKey: .codeSpeakEnabled))
                 ?? Self.defaults.codeSpeakEnabled,
@@ -452,6 +460,7 @@ public struct NextGenVoiceConfiguration: Codable, Equatable, Sendable {
         try container.encode(instantPasteSilentUpgradeEnabled, forKey: .instantPasteSilentUpgradeEnabled)
         try container.encode(retroCaptureEnabled, forKey: .retroCaptureEnabled)
         try container.encode(prosodyPunctuationEnabled, forKey: .prosodyPunctuationEnabled)
+        try container.encode(speechPhrasing, forKey: .speechPhrasing)
         try container.encode(codeSpeakEnabled, forKey: .codeSpeakEnabled)
         try container.encode(codeSpeakWrapBackticks, forKey: .codeSpeakWrapBackticks)
         try container.encode(speakerVoiceprintsEnabled, forKey: .speakerVoiceprintsEnabled)

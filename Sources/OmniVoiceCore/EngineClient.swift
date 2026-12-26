@@ -18,9 +18,35 @@ public struct TranscribeResult: Codable, Equatable, Sendable {
     public let text: String
     public let provider: ASRProviderKind
 
+    // Per-utterance only. Keep timing metadata out of persisted transcripts and wire payloads.
+    private enum CodingKeys: String, CodingKey { case text, provider }
+    public var timingWords: [SpeechPhrasing.Word] = []
+
     public init(text: String, provider: ASRProviderKind) {
         self.text = text
         self.provider = provider
+    }
+}
+
+public struct OmniKvMemoryStatus: Codable, Equatable, Sendable {
+    public let enabled: Bool
+    public let autoSync: Bool
+    public let maxTokens: Int
+    public let tokens: Int
+    public let bytes: Int
+    public let layers: Int
+    public let entries: Int
+    public let persistedPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case autoSync = "auto_sync"
+        case maxTokens = "max_tokens"
+        case tokens
+        case bytes
+        case layers
+        case entries
+        case persistedPath = "persisted_path"
     }
 }
 
@@ -35,6 +61,10 @@ public struct OmniRuntimeStatus: Codable, Equatable, Sendable {
     public let missingFiles: [String]
     public let loadTimeMs: Int?
     public let lastUsedSecondsAgo: Int?
+    public let kvMemoryEnabled: Bool?
+    public let kvMemoryTokens: Int?
+    public let kvMemoryBytes: Int?
+    public let kvMemoryEntries: Int?
 
     enum CodingKeys: String, CodingKey {
         case providerID = "provider_id"
@@ -47,6 +77,10 @@ public struct OmniRuntimeStatus: Codable, Equatable, Sendable {
         case missingFiles = "missing_files"
         case loadTimeMs = "load_time_ms"
         case lastUsedSecondsAgo = "last_used_seconds_ago"
+        case kvMemoryEnabled = "kv_memory_enabled"
+        case kvMemoryTokens = "kv_memory_tokens"
+        case kvMemoryBytes = "kv_memory_bytes"
+        case kvMemoryEntries = "kv_memory_entries"
     }
 }
 
@@ -131,9 +165,14 @@ public struct OmniRouteRequest: Encodable, Sendable {
     public let text: String?
     public let vocabulary: [String]
     public let speak: Bool
-    public let voice: String
+    public let voice: String?
+    public let language: String?
+    public let personaPrompt: String?
+    public let audioTemperature: Double?
+    public let audioRepetitionPenalty: Double?
     public let hasActiveContext: Bool
     public let recallMemories: Bool
+    public let useKvMemory: Bool?
 
     public init(
         audioBase64: String? = nil,
@@ -141,9 +180,14 @@ public struct OmniRouteRequest: Encodable, Sendable {
         text: String? = nil,
         vocabulary: [String] = [],
         speak: Bool = false,
-        voice: String = "female",
+        voice: String? = nil,
+        language: String? = nil,
+        personaPrompt: String? = nil,
+        audioTemperature: Double? = nil,
+        audioRepetitionPenalty: Double? = nil,
         hasActiveContext: Bool = false,
-        recallMemories: Bool = true
+        recallMemories: Bool = true,
+        useKvMemory: Bool? = nil
     ) {
         self.audioBase64 = audioBase64
         self.imageBase64 = imageBase64
@@ -151,8 +195,13 @@ public struct OmniRouteRequest: Encodable, Sendable {
         self.vocabulary = vocabulary
         self.speak = speak
         self.voice = voice
+        self.language = language
+        self.personaPrompt = personaPrompt
+        self.audioTemperature = audioTemperature
+        self.audioRepetitionPenalty = audioRepetitionPenalty
         self.hasActiveContext = hasActiveContext
         self.recallMemories = recallMemories
+        self.useKvMemory = useKvMemory
     }
 }
 
@@ -767,7 +816,10 @@ public struct EngineClient: Sendable {
 
     public func health() async throws -> EngineHealth {
         let endpoint = baseURL.appending(path: "health")
-        let (data, response) = try await performGET(endpoint)
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "GET"
+        urlRequest.timeoutInterval = 2.0
+        let (data, response) = try await perform(urlRequest)
         try validate(response, data: data)
         return try EngineCoding.decoder.decode(EngineHealth.self, from: data)
     }
@@ -808,6 +860,7 @@ public struct EngineClient: Sendable {
         let endpoint = baseURL.appending(path: "api").appending(path: "transcripts")
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = 5.0
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try EngineCoding.encoder.encode(request)
 
@@ -1201,7 +1254,7 @@ public struct EngineClient: Sendable {
         let endpoint = baseURL.appending(path: "api").appending(path: "grammar")
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
-        urlRequest.timeoutInterval = 1.5
+        urlRequest.timeoutInterval = 0.35
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try EngineCoding.encoder.encode(
             GrammarCheckRequest(
@@ -1281,22 +1334,58 @@ public struct EngineClient: Sendable {
         return try EngineCoding.decoder.decode(OmniRouteResult.self, from: data)
     }
 
-    public func omniTTS(text: String, language: String = "en-US", voice: String = "female") async throws -> Data {
+    public func omniTTS(
+        text: String,
+        language: String? = nil,
+        voice: String? = nil,
+        audioTemperature: Double? = nil,
+        audioRepetitionPenalty: Double? = nil
+    ) async throws -> Data {
         struct TtsPayload: Encodable {
             let text: String
-            let language: String
-            let voice: String
+            let language: String?
+            let voice: String?
+            let audioTemperature: Double?
+            let audioRepetitionPenalty: Double?
         }
         let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "tts")
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
         urlRequest.timeoutInterval = 45.0
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlRequest.httpBody = try EngineCoding.encoder.encode(TtsPayload(text: text, language: language, voice: voice))
+        urlRequest.httpBody = try EngineCoding.encoder.encode(
+            TtsPayload(
+                text: text,
+                language: language,
+                voice: voice,
+                audioTemperature: audioTemperature,
+                audioRepetitionPenalty: audioRepetitionPenalty
+            )
+        )
 
         let (data, response) = try await perform(urlRequest)
         try validate(response, data: data)
         return data
+    }
+
+    public func emberVoicePersona() async throws -> EmberVoicePersona {
+        let endpoint = baseURL.appending(path: "api").appending(path: "ember").appending(path: "voice-persona")
+        let (data, response) = try await performGET(endpoint)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(EmberVoicePersona.self, from: data)
+    }
+
+    @discardableResult
+    public func saveEmberVoicePersona(_ persona: EmberVoicePersona) async throws -> EmberVoicePersona {
+        let endpoint = baseURL.appending(path: "api").appending(path: "ember").appending(path: "voice-persona")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "PUT"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(persona)
+
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(EmberVoicePersona.self, from: data)
     }
 
     public func omniMemories() async throws -> [OmniMemoryRecord] {
@@ -1359,6 +1448,109 @@ public struct EngineClient: Sendable {
         let (data, response) = try await perform(urlRequest)
         try validate(response, data: data)
         return try JSONDecoder().decode(ClearEnvelope.self, from: data).cleared
+    }
+
+    @discardableResult
+    public func omniWarm(timeoutSeconds: Double = 60.0) async throws -> OmniRuntimeStatus {
+        let endpoint = baseURL.appending(path: "api").appending(path: "omni").appending(path: "warm")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniRuntimeStatus.self, from: data)
+    }
+
+    public func omniKvMemoryStatus() async throws -> OmniKvMemoryStatus {
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        let (data, response) = try await performGET(endpoint)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func configureOmniKvMemory(
+        enabled: Bool? = nil,
+        autoSync: Bool? = nil,
+        maxTokens: Int? = nil
+    ) async throws -> OmniKvMemoryStatus {
+        struct ConfigBody: Encodable {
+            let enabled: Bool?
+            let auto_sync: Bool?
+            let max_tokens: Int?
+        }
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(
+            ConfigBody(enabled: enabled, auto_sync: autoSync, max_tokens: maxTokens)
+        )
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func rememberOmniKvMemory(text: String, timeoutSeconds: Double = 60.0) async throws -> OmniKvMemoryStatus {
+        struct UpsertBody: Encodable {
+            let text: String
+        }
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(UpsertBody(text: text))
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func syncOmniKvMemoryFromStore(timeoutSeconds: Double = 60.0) async throws -> OmniKvMemoryStatus {
+        struct SyncBody: Encodable {
+            let sync_from_store: Bool
+        }
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "POST"
+        urlRequest.timeoutInterval = timeoutSeconds
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.httpBody = try JSONEncoder().encode(SyncBody(sync_from_store: true))
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
+    }
+
+    @discardableResult
+    public func clearOmniKvMemory() async throws -> OmniKvMemoryStatus {
+        let endpoint = baseURL
+            .appending(path: "api")
+            .appending(path: "omni")
+            .appending(path: "memories")
+            .appending(path: "kv")
+        var urlRequest = URLRequest(url: endpoint)
+        urlRequest.httpMethod = "DELETE"
+        let (data, response) = try await perform(urlRequest)
+        try validate(response, data: data)
+        return try JSONDecoder().decode(OmniKvMemoryStatus.self, from: data)
     }
 
     private func performGET(_ url: URL) async throws -> (Data, URLResponse) {

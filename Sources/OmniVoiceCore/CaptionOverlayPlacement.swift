@@ -90,4 +90,44 @@ public enum CaptionOverlayPlacement {
             y: min(max(origin.y, screenFrame.minY), maxY)
         )
     }
+
+    /// Pins the live caption for one dictation session so it grows from a fixed edge
+    /// instead of re-centering (which made it walk down the screen as text arrived) or
+    /// chasing the caret while live-draft typing moves it line by line.
+    public struct SessionAnchor: Equatable, Sendable {
+        public var midX: CGFloat
+        /// Bottom edge when `growsUp`, top edge otherwise.
+        public var edgeY: CGFloat
+        public var growsUp: Bool
+
+        public init(midX: CGFloat, edgeY: CGFloat, growsUp: Bool) {
+            self.midX = midX
+            self.edgeY = edgeY
+            self.growsUp = growsUp
+        }
+
+        /// Captures the session's starting frame. A caption in the lower half of the screen
+        /// (or above the caret) keeps its bottom edge and grows upward; otherwise it keeps
+        /// its top edge and grows downward — always away from the nearest screen edge.
+        public init(frame: CGRect, screenFrame: CGRect, caretFrame: CGRect? = nil) {
+            let growsUp: Bool
+            if let caretFrame {
+                growsUp = frame.minY >= caretFrame.midY
+            } else {
+                growsUp = frame.midY <= screenFrame.midY
+            }
+            self.init(midX: frame.midX, edgeY: growsUp ? frame.minY : frame.maxY, growsUp: growsUp)
+        }
+
+        public func origin(for size: CGSize, screenFrame: CGRect) -> CGPoint {
+            CaptionOverlayPlacement.clamped(
+                origin: CGPoint(
+                    x: midX - size.width / 2,
+                    y: growsUp ? edgeY : edgeY - size.height
+                ),
+                screenFrame: screenFrame,
+                overlaySize: size
+            )
+        }
+    }
 }

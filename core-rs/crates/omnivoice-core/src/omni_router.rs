@@ -276,19 +276,21 @@ pub fn extract_explicit_remember_fact(query: &str) -> Option<String> {
 
 /// Parses LFM3 `<tool_call><function=name><parameter=k>val</parameter></function></tool_call>` blocks.
 pub fn parse_lfm3_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
-    let call_re = Regex::new(
-        r"(?s)<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>",
-    )
-    .expect("valid LFM3 tool_call regex");
-    let param_re = Regex::new(r"(?s)<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>")
-        .expect("valid LFM3 parameter regex");
+    static CALL_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?s)<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>")
+            .expect("valid LFM3 tool_call regex")
+    });
+    static PARAM_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?s)<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>")
+            .expect("valid LFM3 parameter regex")
+    });
 
     let mut calls = Vec::new();
-    for cap in call_re.captures_iter(text) {
+    for cap in CALL_RE.captures_iter(text) {
         let name = cap[1].trim().to_string();
         let body = &cap[2];
         let mut arguments = BTreeMap::new();
-        for p_cap in param_re.captures_iter(body) {
+        for p_cap in PARAM_RE.captures_iter(body) {
             let key = p_cap[1].trim().to_string();
             let raw_val = p_cap[2].trim();
             let parsed = serde_json::from_str::<Value>(raw_val)
@@ -298,7 +300,7 @@ pub fn parse_lfm3_tool_calls(text: &str) -> (String, Vec<ParsedToolCall>) {
         calls.push(ParsedToolCall { name, arguments });
     }
 
-    let stripped = call_re.replace_all(text, "").trim().to_string();
+    let stripped = CALL_RE.replace_all(text, "").trim().to_string();
     (stripped, calls)
 }
 

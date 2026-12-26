@@ -82,6 +82,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
     public var voiceEditSelectionEnabled: Bool
     public var clipboardAskContextEnabled: Bool
     public var captionGlassOpacity: Double
+    public var showLiveCaptionWords: Bool
     public var serviceMode: ServiceModeConfiguration
     public var emberDelegation: EmberDelegationConfiguration
     public var localStreamPolish: LocalStreamPolishConfiguration
@@ -289,6 +290,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         voiceEditSelectionEnabled: Bool = true,
         clipboardAskContextEnabled: Bool = true,
         captionGlassOpacity: Double = 0.05,
+        showLiveCaptionWords: Bool = true,
         serviceMode: ServiceModeConfiguration = .defaults,
         emberDelegation: EmberDelegationConfiguration = .defaults,
         localStreamPolish: LocalStreamPolishConfiguration = .defaults,
@@ -401,6 +403,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         self.voiceEditSelectionEnabled = voiceEditSelectionEnabled
         self.clipboardAskContextEnabled = clipboardAskContextEnabled
         self.captionGlassOpacity = min(max(captionGlassOpacity, 0), 1)
+        self.showLiveCaptionWords = showLiveCaptionWords
         self.serviceMode = serviceMode
         self.emberDelegation = emberDelegation
         self.localStreamPolish = localStreamPolish
@@ -557,6 +560,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
             voiceEditSelectionEnabled: try container.decodeIfPresent(Bool.self, forKey: .voiceEditSelectionEnabled) ?? true,
             clipboardAskContextEnabled: try container.decodeIfPresent(Bool.self, forKey: .clipboardAskContextEnabled) ?? true,
             captionGlassOpacity: try container.decodeIfPresent(Double.self, forKey: .captionGlassOpacity) ?? 0.05,
+            showLiveCaptionWords: try container.decodeIfPresent(Bool.self, forKey: .showLiveCaptionWords) ?? true,
             serviceMode: try container.decodeIfPresent(ServiceModeConfiguration.self, forKey: .serviceMode) ?? .defaults,
             emberDelegation: try container.decodeIfPresent(EmberDelegationConfiguration.self, forKey: .emberDelegation) ?? .defaults,
             localStreamPolish: try container.decodeIfPresent(LocalStreamPolishConfiguration.self, forKey: .localStreamPolish) ?? .defaults,
@@ -673,6 +677,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
             voiceEditSelectionEnabled: try container.decodeIfPresent(Bool.self, forKey: .voiceEditSelectionEnabled) ?? true,
             clipboardAskContextEnabled: try container.decodeIfPresent(Bool.self, forKey: .clipboardAskContextEnabled) ?? true,
             captionGlassOpacity: try container.decodeIfPresent(Double.self, forKey: .captionGlassOpacity) ?? 0.05,
+            showLiveCaptionWords: try container.decodeIfPresent(Bool.self, forKey: .showLiveCaptionWords) ?? true,
             serviceMode: try container.decodeIfPresent(ServiceModeConfiguration.self, forKey: .serviceMode) ?? .defaults,
             emberDelegation: try container.decodeIfPresent(EmberDelegationConfiguration.self, forKey: .emberDelegation) ?? .defaults,
             localStreamPolish: try container.decodeIfPresent(LocalStreamPolishConfiguration.self, forKey: .localStreamPolish) ?? .defaults,
@@ -1071,6 +1076,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         case voiceEditSelectionEnabled = "voice_edit_selection_enabled"
         case clipboardAskContextEnabled = "clipboard_ask_context_enabled"
         case captionGlassOpacity = "caption_glass_opacity"
+        case showLiveCaptionWords = "show_live_caption_words"
         case serviceMode = "service_mode"
         case emberDelegation = "ember_delegation"
         case localStreamPolish = "local_stream_polish"
@@ -1156,6 +1162,7 @@ public struct OmniVoicePreferences: Codable, Equatable, Sendable {
         case voiceEditSelectionEnabled
         case clipboardAskContextEnabled
         case captionGlassOpacity
+        case showLiveCaptionWords
         case serviceMode
         case emberDelegation
         case localStreamPolish

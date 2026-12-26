@@ -113,7 +113,7 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
 
                             OmniStatusPill(
                                 title: model.isServiceModeReady
-                                    ? "Service Mode · Deepgram"
+                                    ? "Service Mode · \(model.cloudTranscriptionShortLabel)"
                                     : model.activeEngineBackendLabel,
                                 tint: model.isServiceModeReady ? .cyan : Color(themeColor: theme.accentColor),
                                 systemImage: model.isServiceModeReady ? "cloud.bolt.fill" : "bolt.horizontal.circle",
@@ -129,7 +129,7 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                             .lineLimit(1)
 
                         Text(model.isServiceModeReady
-                             ? "Cloud voice via Deepgram · LLM via \(model.serviceModeLLMLabel)"
+                             ? "Cloud voice via \(model.cloudTranscriptionShortLabel) · LLM via \(model.serviceModeLLMLabel)"
                              : "\(selectedProviderStatus) · \(model.engineState.detail)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -157,10 +157,10 @@ struct SettingsOverviewView<RecoveryContent: View>: View {
                             Label("Service Mode (Cloud / Outbound)", systemImage: "cloud.bolt.fill")
                                 .font(.caption.weight(.semibold))
                             Text(model.isServiceModeReady
-                                 ? "Voice → Deepgram \(model.preferences.serviceMode.deepgramModel.displayName) · AI → \(model.serviceModeLLMLabel)"
+                                 ? "Voice → \(model.cloudTranscriptionModelLabel) · AI → \(model.serviceModeLLMLabel)"
                                  : (model.isServiceModeEnabled
-                                    ? "Add your Deepgram API key in Models → Service Mode to activate."
-                                    : "Offload voice input to Deepgram and LLM tasks to your existing subscriptions."))
+                                    ? "Add your \(model.cloudTranscriptionShortLabel) API key in Models → Service Mode to activate."
+                                    : "Offload voice input to Deepgram or OpenAI and LLM tasks to your existing subscriptions."))
                                 .font(.caption2)
                                 .foregroundStyle(model.isServiceModeEnabled && !model.isServiceModeReady ? .orange : .secondary)
                         }

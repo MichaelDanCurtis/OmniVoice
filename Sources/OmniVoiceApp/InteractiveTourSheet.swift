@@ -254,7 +254,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable {
                 SettingsTourOptionDetail(
                     "Service Mode (Cloud / Outbound)",
                     icon: "cloud.bolt.fill",
-                    "Optional toggle to offload speech-to-text to Deepgram and LLM tasks to your existing cloud subscriptions instead of running locally."
+                    "Optional toggle to offload speech-to-text to Deepgram or OpenAI and LLM tasks to your existing cloud subscriptions instead of running locally."
                 ),
                 SettingsTourOptionDetail(
                     "Parakeet TDT CoreML (Neural Engine)",
@@ -262,9 +262,9 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable {
                     "Recommended default ASR model: runs natively in-process on Apple Neural Engine (~66 MB active RAM, zero Python) with sub-100 ms dictation."
                 ),
                 SettingsTourOptionDetail(
-                    "Multilingual & Alternative Speech Models (Whisper / Qwen3-ASR / Canary)",
+                    "LiquidAI LFM3 Audio & Apple Speech",
                     icon: "waveform",
-                    "Download Whisper Large v3 Turbo or Qwen3-ASR 1.7B if you regularly dictate in non-English or mixed languages; Canary-Qwen 2.5B offers heavyweight English accuracy."
+                    "Download LiquidAI LFM3 Audio (ONNX) for local end-to-end speech + translation on-device, or switch to built-in Apple Speech Recognition for instant zero-download multilingual dictation."
                 ),
                 SettingsTourOptionDetail(
                     "Smart AI Cleanup & Translation Models (Apple Silicon MLX)",
@@ -272,14 +272,14 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable {
                     "Local Qwen3 models running via MLX-Swift. Qwen3 1.7B (~968 MB) powers fast on-device Live Translation and private Smart AI Cleanup; Qwen3 4B (~2.3 GB) gives richer rewrites."
                 ),
                 SettingsTourOptionDetail(
-                    "Conversation Diarization (FP16 / FP32)",
+                    "Dual-Track Meeting Recording & Voiceprint Memory",
                     icon: "person.2.wave.2",
-                    "Separates who spoke when during meetings and calls. FP16 is faster and lighter on RAM; FP32 maximizes accuracy in noisy multi-speaker rooms."
+                    "Captures your microphone and system audio on separate tracks so local Parakeet CoreML, Deepgram, or OpenAI automatically separates You vs. Remote speakers, with opt-in local voiceprint labeling."
                 ),
                 SettingsTourOptionDetail(
-                    "External Local Models & ? Info Icons",
+                    "Managed Model Storage & ? Info Icons",
                     icon: "folder.fill",
-                    "Leave External Local Models blank for managed downloads, or point to custom local model folders. Click any ? icon on a card anytime for a quick plain-English refresher."
+                    "Models download directly into your managed local cache with one-click cleanup and automatic idle RAM unloading. Click any ? icon on a card anytime for a quick plain-English refresher."
                 ),
             ]
 

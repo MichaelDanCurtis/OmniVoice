@@ -198,16 +198,17 @@ enum EmberClient {
     }
 
     /// Full async Ember auto-discovery: combines filesystem/manifest detection with live
-    /// `/health` and authenticated `/api/ember/status` probes against local `ember-engine`,
-    /// falling back to Bonjour mDNS (`_ember._tcp.`) if loopback is not running.
-    static func discoverEnvironment() async -> EmberInfernoEnvironmentStatus {
+    /// `/health` and authenticated `/api/ember/status` probes against local `ember-engine`.
+    /// Bonjour mDNS scanning (`_ember._tcp.`) is strictly opt-in (`allowBonjour: true`) so
+    /// app startup never triggers an unexpected macOS Local Network TCC prompt.
+    static func discoverEnvironment(allowBonjour: Bool = false) async -> EmberInfernoEnvironmentStatus {
         var status = detectLocalInstallations()
 
         // Probe resolved local/manifest endpoint first
         if let probed = await probeHealth(baseURL: status.localEngineURL) {
             status.localEngineRunning = true
             status.localEngineVersion = probed.version
-        } else {
+        } else if allowBonjour {
             // Clear stale Bonjour cache and try live Bonjour `_ember._tcp.` discovery
             bonjourCache.set(nil)
             if let bonjour = await EmberBonjourScanner.discoverFirst(serviceType: bonjourServiceType, timeoutSeconds: 1.2),
@@ -295,6 +296,42 @@ enum EmberClient {
             try? await Task.sleep(for: .milliseconds(250))
         }
         return await isLocalEngineHealthy()
+    }
+
+    static func fetchVoicePersona() async -> EmberVoicePersona? {
+        guard let token = readLocalEngineToken(),
+              let url = URL(string: "\(localEngineBaseURL)/api/ember/voice-persona") else {
+            return nil
+        }
+        guard let (data, http) = try? await performLocalEngineRequest(
+            url: url,
+            method: "GET",
+            body: nil,
+            engineToken: token,
+            timeoutSeconds: 2.0
+        ), (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(EmberVoicePersona.self, from: data)
+    }
+
+    @discardableResult
+    static func pushVoicePersona(_ persona: EmberVoicePersona) async -> Bool {
+        guard let token = readLocalEngineToken(),
+              let url = URL(string: "\(localEngineBaseURL)/api/ember/voice-persona"),
+              let body = try? JSONEncoder().encode(persona) else {
+            return false
+        }
+        guard let (_, http) = try? await performLocalEngineRequest(
+            url: url,
+            method: "PUT",
+            body: body,
+            engineToken: token,
+            timeoutSeconds: 2.0
+        ) else {
+            return false
+        }
+        return (200...299).contains(http.statusCode)
     }
 
     /// Brings up or launches standalone `Ember.app` (`com.ember.standalone`),
@@ -599,6 +636,9 @@ private final class EmberBonjourScanner: NSObject, NetServiceBrowserDelegate, Ne
     private var continuation: CheckedContinuation<Match?, Never>?
     private var finished = false
     private var timeoutWorkItem: DispatchWorkItem?
+    /// Strongly retains the scanner across async NetServiceBrowser delegate callbacks
+    /// until `finish(with:)` runs (since `NetServiceBrowser.delegate` is weak).
+    private var selfRetain: EmberBonjourScanner?
 
     static func discoverFirst(serviceType: String, timeoutSeconds: Double = 1.2) async -> Match? {
         await withCheckedContinuation { cont in
@@ -611,6 +651,7 @@ private final class EmberBonjourScanner: NSObject, NetServiceBrowserDelegate, Ne
 
     private func start(serviceType: String, timeoutSeconds: Double, continuation: CheckedContinuation<Match?, Never>) {
         self.continuation = continuation
+        self.selfRetain = self
         browser.delegate = self
         browser.searchForServices(ofType: serviceType, inDomain: "local.")
 
@@ -653,6 +694,7 @@ private final class EmberBonjourScanner: NSObject, NetServiceBrowserDelegate, Ne
         pendingServices.removeAll()
         let cont = continuation
         continuation = nil
+        selfRetain = nil
         cont?.resume(returning: match)
     }
 }

@@ -12,8 +12,14 @@ final class RecordingCuePlayer {
 
     static let shared = RecordingCuePlayer()
 
+    private struct CacheKey: Hashable {
+        let cueSet: RecordingCueSet
+        let kind: CueKind
+    }
+
     private let sampleRate = 44_100
     private var currentSound: NSSound?
+    private var cachedWaveData: [CacheKey: Data] = [:]
 
     @discardableResult
     func playStartCue(preferences: OmniVoicePreferences) -> TimeInterval {
@@ -56,7 +62,15 @@ final class RecordingCuePlayer {
         guard !tones.isEmpty, duration > 0 else { return 0 }
 
         currentSound?.stop()
-        guard let sound = NSSound(data: waveData(for: tones)) else { return 0 }
+        let key = CacheKey(cueSet: preferences.recordingCueSet, kind: kind)
+        let data: Data
+        if let cached = cachedWaveData[key] {
+            data = cached
+        } else {
+            data = waveData(for: tones)
+            cachedWaveData[key] = data
+        }
+        guard let sound = NSSound(data: data) else { return 0 }
         sound.volume = Float(OmniVoicePreferences.clampedRecordingCueVolume(preferences.recordingCueVolume))
         currentSound = sound
         sound.play()

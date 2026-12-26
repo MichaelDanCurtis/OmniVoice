@@ -81,8 +81,8 @@ final class NativeComputerUseDriver {
         var focusedWindowRef: CFTypeRef?
         let rootElement: AXUIElement
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
-           let win = focusedWindowRef {
-            rootElement = (win as! AXUIElement)
+           let win = AXSafeCast.element(focusedWindowRef) {
+            rootElement = win
             if let winTitle = Self.stringAttribute(kAXTitleAttribute, of: rootElement), !winTitle.isEmpty {
                 lines.append("Focused window: \(winTitle)")
             }
@@ -461,14 +461,14 @@ final class NativeComputerUseDriver {
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posVal = posRef,
-              let sizeVal = sizeRef else {
+              let posVal = AXSafeCast.value(posRef),
+              let sizeVal = AXSafeCast.value(sizeRef) else {
             return nil
         }
         var pos = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
-              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
+        guard AXValueGetValue(posVal, .cgPoint, &pos),
+              AXValueGetValue(sizeVal, .cgSize, &size),
               size.width > 1, size.height > 1 else {
             return nil
         }

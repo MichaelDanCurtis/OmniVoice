@@ -56,6 +56,110 @@ extension AppModel {
     func refreshEmberInfernoEnvironment() async {
         let envStatus = await EmberClient.discoverEnvironment()
         emberInfernoEnvironment = envStatus
+        await loadAndSyncEmberVoicePersona()
+    }
+
+    @MainActor
+    func loadAndSyncEmberVoicePersona() async {
+        guard !isSyncingEmberVoicePersona else { return }
+        isSyncingEmberVoicePersona = true
+        defer { isSyncingEmberVoicePersona = false }
+
+        let local = (try? await engineClient.emberVoicePersona()) ?? emberVoicePersona
+        let remote = emberInfernoEnvironment.localEngineRunning
+            ? await EmberClient.fetchVoicePersona()
+            : nil
+
+        let (winner, source) = EmberVoicePersona.reconcile(local: local, remote: remote)
+        emberVoicePersona = winner
+
+        if source == "remote", remote != local {
+            if let saved = try? await engineClient.saveEmberVoicePersona(winner) {
+                emberVoicePersona = saved
+            }
+        }
+
+        if let remote {
+            if source == "local" && local != remote {
+                let pushed = await EmberClient.pushVoicePersona(winner)
+                emberVoiceSyncedWithEmber = pushed
+                emberVoiceSyncStatus = pushed
+                    ? "Synced with Ember"
+                    : "Cached locally · sync pending"
+            } else {
+                emberVoiceSyncedWithEmber = true
+                emberVoiceSyncStatus = "Synced with Ember"
+            }
+        } else {
+            emberVoiceSyncedWithEmber = false
+            emberVoiceSyncStatus = emberInfernoEnvironment.emberAppPath != nil
+                ? "Cached locally · syncs when Ember starts"
+                : "Local Ember Voice Cache (Ember offline)"
+        }
+    }
+
+    @MainActor
+    func saveEmberVoicePersona(_ updated: EmberVoicePersona) async {
+        var next = updated
+        next.personaId = "ember"
+        next.syncSource = "omnivoice"
+        next.updatedAt = ISO8601DateFormatter().string(from: Date())
+        emberVoicePersona = next
+
+        do {
+            let saved = try await engineClient.saveEmberVoicePersona(next)
+            emberVoicePersona = saved
+        } catch {
+            emberVoiceSyncStatus = "Failed updating local engine cache"
+            return
+        }
+
+        if emberInfernoEnvironment.localEngineRunning {
+            let pushed = await EmberClient.pushVoicePersona(emberVoicePersona)
+            emberVoiceSyncedWithEmber = pushed
+            emberVoiceSyncStatus = pushed
+                ? "Synced with Ember"
+                : "Cached locally · Ember mirror pending"
+        } else {
+            emberVoiceSyncedWithEmber = false
+            emberVoiceSyncStatus = "Cached locally · syncs when Ember connects"
+        }
+        statusText = "Saved Ember voice persona (\(emberVoicePersona.presetKind.displayName))"
+    }
+
+    @MainActor
+    func applyEmberVoicePreset(_ preset: EmberVoicePreset) async {
+        var next = emberVoicePersona
+        next.applyPreset(preset)
+        await saveEmberVoicePersona(next)
+    }
+
+    @MainActor
+    func previewEmberVoicePersona(sampleText: String? = nil) async {
+        var next = emberVoicePersona
+        next.personaId = "ember"
+        _ = try? await engineClient.saveEmberVoicePersona(next)
+        let text = sampleText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let line: String
+        if let text, !text.isEmpty {
+            line = text
+        } else if emberVoicePersona.locale.lowercased().hasPrefix("en-gb") {
+            line = "Right then, Ember's local voice is tuned and ready whenever you are."
+        } else {
+            line = "Hey, Ember's voice is tuned and running locally right here on your Mac."
+        }
+        OmniVoiceSpeaker.shared.speak(
+            line,
+            engineClient: engineClient,
+            preferLfm3: isLfm3AudioInstalled,
+            language: emberVoicePersona.locale,
+            voice: emberVoicePersona.voice,
+            audioTemperature: emberVoicePersona.audioTemperature,
+            audioRepetitionPenalty: emberVoicePersona.audioRepetitionPenalty
+        )
+        statusText = isLfm3AudioInstalled
+            ? "Previewing Ember (24 kHz LFM3)"
+            : "Previewing with system voice (install LFM3 for neural voice)"
     }
 
     func setEmberDelegationEnabled(_ enabled: Bool) {

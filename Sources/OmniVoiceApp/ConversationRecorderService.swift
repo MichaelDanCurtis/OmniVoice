@@ -25,15 +25,15 @@ final class ConversationRecorderService {
         }
     }
 
-    struct DeepgramStreamConfig {
-        let config: ServiceModeConfiguration
-        let apiKey: String
+    /// Vendor-neutral cloud stream (Deepgram or OpenAI) for Service Mode conversations.
+    struct CloudStreamConfig {
+        let makeSession: () -> any CloudStreamingTranscriber
         let diarize: Bool
     }
 
     private let audioCapture: any ConversationAudioCapturing
     private let streamingClient: EngineStreamingClient
-    private var deepgramSession: DeepgramStreamingSession?
+    private var deepgramSession: (any CloudStreamingTranscriber)?
     private var startedAt = Date()
     /// Fixed lane identity for two-track capture. When set, every segment is
     /// stamped with this speaker and model diarization is skipped — the lane's
@@ -74,7 +74,7 @@ final class ConversationRecorderService {
         microphoneID: String?,
         liveDiarizationEnabled: Bool,
         speakerOverride: TwoTrackSpeaker? = nil,
-        deepgram: DeepgramStreamConfig? = nil,
+        cloud: CloudStreamConfig? = nil,
         referenceDate: Date = Date(),
         onBeforeAudioStart: (() -> TimeInterval)? = nil,
         onSegment: @escaping (ConversationSegmentCreateRequest) async -> Void,
@@ -91,8 +91,8 @@ final class ConversationRecorderService {
         transcriptAccumulator = ConversationTranscriptAccumulator()
         audioBuffer.reset()
         segmentTiming = ConversationSegmentTiming()
-        // A lane with a fixed speaker or Deepgram cloud diarization never consults local model diarization.
-        self.liveDiarizationEnabled = liveDiarizationEnabled && speakerOverride == nil && deepgram == nil
+        // A lane with a fixed speaker or cloud diarization never consults local model diarization.
+        self.liveDiarizationEnabled = liveDiarizationEnabled && speakerOverride == nil && cloud == nil
         self.speakerOverride = speakerOverride
         lastLiveDiarizationRequestMs = nil
         lastLiveSegmentRequest = nil
@@ -104,11 +104,11 @@ final class ConversationRecorderService {
         isStopping = false
         pendingUpdates.start(generation: generation)
 
-        if let deepgram {
+        if let cloud {
             do {
                 let sampleRate = Int(audioCapture.inputSampleRate(deviceUID: microphoneID).rounded())
                 activeSampleRate = sampleRate
-                let dg = DeepgramStreamingSession()
+                let dg = cloud.makeSession()
                 dg.onDiarizedSegments = { [weak self, pendingUpdates] segments in
                     guard let self else { return }
                     guard let token = pendingUpdates.begin(generation: generation) else { return }
@@ -118,10 +118,9 @@ final class ConversationRecorderService {
                     }
                 }
                 try dg.start(
-                    config: deepgram.config,
                     sampleRate: sampleRate,
-                    apiKey: deepgram.apiKey,
-                    diarize: deepgram.diarize && speakerOverride == nil
+                    diarize: cloud.diarize && speakerOverride == nil,
+                    keyterms: []
                 )
                 deepgramSession = dg
                 audioCapture.onPCMChunk = { [weak dg] float32Data in

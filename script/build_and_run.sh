@@ -220,16 +220,22 @@ ensure_engine() {
       echo "$!" >"$ENGINE_PID_FILE"
     fi
   else
-    local rust_bin="${OMNIVOICE_RUST_ENGINE_BINARY:-$ROOT_DIR/core-rs/target/release/omnivoice-engine}"
+    local bundled_bin="$RUN_APP_BUNDLE/Contents/Resources/Engine/omnivoice-engine"
+    local rust_bin="${OMNIVOICE_RUST_ENGINE_BINARY:-$bundled_bin}"
+    if [[ ! -x "$rust_bin" ]]; then
+      rust_bin="$ROOT_DIR/core-rs/target/release/omnivoice-engine"
+    fi
     if [[ ! -x "$rust_bin" ]]; then
       (cd "$ROOT_DIR/core-rs" && cargo build --release --bin omnivoice-engine)
       rust_bin="$ROOT_DIR/core-rs/target/release/omnivoice-engine"
     fi
+    local support_dir="$HOME/Library/Application Support/OmniCadence"
+    mkdir -p "$support_dir/engine-data" "$support_dir/models"
     nohup env \
       OMNIVOICE_ENGINE_PORT=8765 \
-      OMNIVOICE_MODEL_ROOT="${OMNIVOICE_MODEL_ROOT:-$ROOT_DIR/models}" \
-      OMNIVOICE_ENGINE_DATA_DIR="${OMNIVOICE_ENGINE_DATA_DIR:-$DIST_DIR/engine-data}" \
-      "$rust_bin" >"$DIST_DIR/engine.log" 2>&1 &
+      OMNIVOICE_MODEL_ROOT="${OMNIVOICE_MODEL_ROOT:-$support_dir/models}" \
+      OMNIVOICE_ENGINE_DATA_DIR="${OMNIVOICE_ENGINE_DATA_DIR:-$support_dir/engine-data}" \
+      "$rust_bin" >>"$support_dir/engine.log" 2>&1 &
     echo "$!" >"$ENGINE_PID_FILE"
   fi
   echo "$RUN_APP_BUNDLE" >"$ENGINE_APP_PATH_FILE"
@@ -415,7 +421,7 @@ protect_python_runtime() {
 bundle_rust_engine() {
   local rust_bin="${OMNIVOICE_RUST_ENGINE_BINARY:-}"
   if [[ -z "$rust_bin" || ! -x "$rust_bin" ]]; then
-    (cd "$ROOT_DIR/core-rs" && cargo build --release --bin omnivoice-engine)
+    (cd "$ROOT_DIR/core-rs" && MACOSX_DEPLOYMENT_TARGET="$MIN_SYSTEM_VERSION" cargo build --release --bin omnivoice-engine)
     rust_bin="$ROOT_DIR/core-rs/target/release/omnivoice-engine"
   fi
   if [[ ! -x "$rust_bin" ]]; then
@@ -516,9 +522,12 @@ bundle_support_files() {
   mkdir -p "$DOCS_BUNDLE_DIR" "$INTEGRATIONS_BUNDLE_DIR"
 
   cp "$ROOT_DIR/README.md" "$DOCS_BUNDLE_DIR/"
-  cp "$ROOT_DIR/docs/LOCAL_DISTRIBUTION.md" "$DOCS_BUNDLE_DIR/"
-  cp "$ROOT_DIR/docs/OMNIVOICE_QUICK_REFERENCE.md" "$DOCS_BUNDLE_DIR/"
-  cp "$ROOT_DIR/docs/INTEGRATIONS.md" "$DOCS_BUNDLE_DIR/"
+  if [[ -f "$ROOT_DIR/docs/OMNIVOICE_QUICK_REFERENCE.md" ]]; then
+    cp "$ROOT_DIR/docs/OMNIVOICE_QUICK_REFERENCE.md" "$DOCS_BUNDLE_DIR/"
+  fi
+  if [[ -f "$ROOT_DIR/docs/INTEGRATIONS.md" ]]; then
+    cp "$ROOT_DIR/docs/INTEGRATIONS.md" "$DOCS_BUNDLE_DIR/"
+  fi
 
   if [[ -d "$ROOT_DIR/integrations/raycast" ]]; then
     mkdir -p "$INTEGRATIONS_BUNDLE_DIR/raycast"
@@ -555,7 +564,11 @@ sign_app_bundle() {
   resolve_codesign_identity
 
   reset_app_signature_artifacts
-  if run_with_timeout "$LOCAL_CODESIGN_TIMEOUT_SECONDS" /usr/bin/codesign --force --deep --sign "$CODESIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"; then
+  local entitlements_args=()
+  if [[ -f "$ROOT_DIR/script/OmniCadence.entitlements" ]]; then
+    entitlements_args=(--entitlements "$ROOT_DIR/script/OmniCadence.entitlements")
+  fi
+  if run_with_timeout "$LOCAL_CODESIGN_TIMEOUT_SECONDS" /usr/bin/codesign --force --deep --sign "$CODESIGN_IDENTITY" --identifier "$BUNDLE_ID" "${entitlements_args[@]}" "$APP_BUNDLE"; then
     return
   fi
 
@@ -620,6 +633,12 @@ cat >"$INFO_PLIST" <<PLIST
   <string>OmniCadence exports meeting action items and promises directly into Apple Reminders when you click Push to Reminders.</string>
   <key>NSRemindersUsageDescription</key>
   <string>OmniCadence exports meeting action items and promises directly into Apple Reminders when you click Push to Reminders.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>OmniCadence uses Apple Events when you export meeting wrap-up notes directly to Apple Notes.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>OmniCadence can use Apple's on-device Speech recognizer when you select Apple Speech as your transcription engine.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>OmniCadence captures screen context only when you explicitly invoke Scrawl screen capture or Meeting Screen Context.</string>
   <key>SUFeedURL</key>
   <string>https://github.com/MichaelDanCurtis/OmniCadence/releases/latest/download/appcast.xml</string>
   <key>SUPublicEDKey</key>
@@ -753,7 +772,8 @@ open_app() {
   if [[ "${OMNIVOICE_RESTART_ENGINE:-1}" != "0" ]]; then
     stop_engine
   fi
-  ensure_engine
+  # Let OmniCadence.app's EngineSupervisor launch its bundled internal-SSD engine with
+  # per-session auth token, discovery.json, and ~/Library/Application Support/OmniCadence.
   /usr/bin/open -n "$RUN_APP_BUNDLE"
 }
 

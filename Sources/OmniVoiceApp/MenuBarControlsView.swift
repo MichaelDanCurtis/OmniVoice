@@ -56,36 +56,46 @@ struct MenuBarControlsView: View {
                 )
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    model.onToggleEmberWalkieTalkie?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "flame.fill")
-                            .foregroundStyle(model.isEmberWalkieTalkieActive ? .red : .orange)
-                        Text(model.isEmberWalkieTalkieActive ? "End Ember Loop" : "Ember Walkie")
-                            .lineLimit(1)
+            let showEmberButton = model.isEmberWalkieTalkieActive
+                || model.emberInfernoEnvironment.isEmberOrFuegoDetectedLocally
+                || model.emberInfernoEnvironment.cloudConnected
+                || !model.emberAPIToken.isEmpty
+            let showRetroButton = model.preferences.nextGenVoice.retroCaptureEnabled
+            if showEmberButton || showRetroButton {
+                HStack(spacing: 8) {
+                    if showEmberButton {
+                        Button {
+                            model.onToggleEmberWalkieTalkie?()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "flame.fill")
+                                    .foregroundStyle(model.isEmberWalkieTalkieActive ? .red : .orange)
+                                Text(model.isEmberWalkieTalkieActive ? "End Ember Loop" : "Ember Walkie")
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
                     }
-                    .frame(maxWidth: .infinity)
-                }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
 
-                Button {
-                    model.onTriggerRetroCapture?()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "clock.arrow.circlepath")
-                        Text("Last 15s (\(model.preferences.nextGenVoice.retroCaptureHotkey.displayName))")
-                            .lineLimit(1)
+                    if showRetroButton {
+                        Button {
+                            model.onTriggerRetroCapture?()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                Text("Last 15s (\(model.preferences.nextGenVoice.retroCaptureHotkey.displayName))")
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
                     }
-                    .frame(maxWidth: .infinity)
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
-                .disabled(!model.preferences.nextGenVoice.retroCaptureEnabled)
+                .font(.caption)
             }
-            .font(.caption)
 
             if model.preferences.nextGenVoice.retroCaptureEnabled {
                 HStack(spacing: 6) {

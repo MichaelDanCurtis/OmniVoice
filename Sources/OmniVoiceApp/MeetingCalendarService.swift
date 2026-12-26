@@ -6,7 +6,7 @@ import OmniVoiceCore
 /// Meeting Co-Pilot with the real meeting title, attendees, and agenda notes.
 @MainActor
 final class MeetingCalendarService {
-    private let eventStore = EKEventStore()
+    private lazy var eventStore = EKEventStore()
 
     var isAuthorized: Bool {
         let status = EKEventStore.authorizationStatus(for: .event)

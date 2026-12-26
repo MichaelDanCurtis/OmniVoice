@@ -18,8 +18,28 @@ struct LocalDictationCleanupOutcome: Equatable, Sendable {
 ///    code/URL masks, and the user's Personal Dictionary.
 @MainActor
 enum LocalDictationCleanupService {
+    private static let harperBackoffLock = NSLock()
+    private nonisolated(unsafe) static var harperSkipUntil = Date.distantPast
+
+    private static func shouldSkipHarper() -> Bool {
+        harperBackoffLock.withLock { Date() < harperSkipUntil }
+    }
+
+    private static func recordHarperFailure() {
+        harperBackoffLock.withLock { harperSkipUntil = Date().addingTimeInterval(30) }
+    }
+
+    private static func recordHarperSuccess() {
+        harperBackoffLock.withLock { harperSkipUntil = .distantPast }
+    }
+
     private static let multiSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]{2,}"#, options: [])
-    private static let spaceBeforePunctRegex = try! NSRegularExpression(pattern: #"\s+([,.;:!?])"#, options: [])
+    private static let spaceBeforePunctRegex = try! NSRegularExpression(pattern: #"[ \t]+([,.;:!?])"#, options: [])
+    private static let periodThenCommaRegex = try! NSRegularExpression(pattern: #"\.,+"#, options: [])
+    private static let commaThenPeriodRegex = try! NSRegularExpression(pattern: #",+\."#, options: [])
+    private static let repeatedCommaRegex = try! NSRegularExpression(pattern: #"(?:,[ \t]*){2,}"#, options: [])
+    private static let repeatedSemicolonRegex = try! NSRegularExpression(pattern: #"(?:;[ \t]*){2,}"#, options: [])
+    private static let repeatedColonRegex = try! NSRegularExpression(pattern: #"(?::[ \t]*){2,}"#, options: [])
     private static let trailingMultiSpaceRegex = try! NSRegularExpression(pattern: #"[ \t]{2,}"#, options: [])
     private static let spokenPunctuationRules: [(regex: NSRegularExpression, replacement: String)] = [
         // Guard against talking ABOUT punctuation ("put a period at the end", "a comma after", "the question mark")
@@ -167,15 +187,22 @@ enum LocalDictationCleanupService {
         var grammarFixCount = 0
 
         if polishConfig.grammarEngine == .harperRust || polishConfig.grammarEngine == .harperAndMacOS,
-           let engineClient
+           let engineClient,
+           !shouldSkipHarper()
         {
-            if let harper = try? await engineClient.checkGrammar(
-                text: text,
-                protectedTerms: Array(protectedTerms),
-                ruleOverrides: polishConfig.harperRuleOverrides
-            ), !harper.text.isEmpty {
-                text = harper.text
-                grammarFixCount += harper.appliedCount
+            do {
+                let harper = try await engineClient.checkGrammar(
+                    text: text,
+                    protectedTerms: Array(protectedTerms),
+                    ruleOverrides: polishConfig.harperRuleOverrides
+                )
+                recordHarperSuccess()
+                if !harper.text.isEmpty {
+                    text = harper.text
+                    grammarFixCount += harper.appliedCount
+                }
+            } catch {
+                recordHarperFailure()
             }
         }
 
@@ -239,17 +266,11 @@ enum LocalDictationCleanupService {
 
         let effectiveDictionaryTerms = mergeVocabularyTerms(dictionaryTerms, ephemeralVocabulary)
         var text = collapseDoubledWords(sanitized)
-        switch polishConfig.punctuationEngine {
-        case .off:
-            break
-        case .fastRules:
+        // Always use sub-ms deterministic punctuation for live partials to avoid contending
+        // with Parakeet on CoreML/ANE while the user is still speaking; CoreML punctuation
+        // still runs on the final pass.
+        if polishConfig.punctuationEngine != .off {
             text = StreamPunctuator.punctuate(text, isFinal: false)
-        case .coreMLAuto:
-            if let neural = await CoreMLPunctuationService.shared.restorePunctuation(text, isFinal: false) {
-                text = neural
-            } else {
-                text = StreamPunctuator.punctuate(text, isFinal: false)
-            }
         }
         text = applyDictionaryCanonicalization(
             text,
@@ -583,6 +604,19 @@ enum LocalDictationCleanupService {
         )
     }
 
+    private static func replaceAll(
+        _ regex: NSRegularExpression,
+        in text: String,
+        with template: String
+    ) -> String {
+        regex.stringByReplacingMatches(
+            in: text,
+            options: [],
+            range: NSRange(location: 0, length: (text as NSString).length),
+            withTemplate: template
+        )
+    }
+
     private static func normalizeSpacingAndTerminalPunctuation(_ text: String, applyTerminalPeriod: Bool = true) -> String {
         var cleaned = text
         // Insert missing space when ASR/segment joins produce "intuitive.It's" (never touches domains/files/decimals).
@@ -607,14 +641,13 @@ enum LocalDictationCleanupService {
             }
             cleaned = mutable as String
         }
-        cleaned = cleaned
-            .replacingOccurrences(of: #"[ \t]+([,.;:!?])"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: #"\.,+"#, with: ".", options: .regularExpression)
-            .replacingOccurrences(of: #",+\."#, with: ".", options: .regularExpression)
-            .replacingOccurrences(of: #"(?:,[ \t]*){2,}"#, with: ",", options: .regularExpression)
-            .replacingOccurrences(of: #"(?:;[ \t]*){2,}"#, with: ";", options: .regularExpression)
-            .replacingOccurrences(of: #"(?::[ \t]*){2,}"#, with: ":", options: .regularExpression)
-            .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+        cleaned = replaceAll(spaceBeforePunctRegex, in: cleaned, with: "$1")
+        cleaned = replaceAll(periodThenCommaRegex, in: cleaned, with: ".")
+        cleaned = replaceAll(commaThenPeriodRegex, in: cleaned, with: ".")
+        cleaned = replaceAll(repeatedCommaRegex, in: cleaned, with: ",")
+        cleaned = replaceAll(repeatedSemicolonRegex, in: cleaned, with: ";")
+        cleaned = replaceAll(repeatedColonRegex, in: cleaned, with: ":")
+        cleaned = replaceAll(trailingMultiSpaceRegex, in: cleaned, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "" }
         // Don't force a period onto single-word/two-word snippets, already-punctuated text, or when punctuation is off

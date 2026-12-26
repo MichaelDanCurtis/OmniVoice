@@ -11,17 +11,48 @@ actor CoreMLParakeetTranscriber {
     private var manager: AsrManager?
     private var cachedDecoderLayerCount: Int?
     private var loadingTask: Task<AsrManager, Error>?
+    private var idleUnloadTask: Task<Void, Never>?
+    private var activeTranscriptions = 0
+    private var idleUnloadSeconds: TimeInterval = 20 * 60
     private let converter = AudioConverter(sampleRate: 16_000)
 
     var isLoadedInMemory: Bool {
         manager != nil
     }
 
+    func setIdleAutoUnload(minutes: Int) {
+        idleUnloadSeconds = minutes > 0 ? TimeInterval(minutes * 60) : 0
+        if idleUnloadSeconds <= 0 {
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+        } else if manager != nil && activeTranscriptions == 0 {
+            scheduleIdleUnload()
+        }
+    }
+
     func unload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
         loadingTask?.cancel()
         loadingTask = nil
         manager = nil
         cachedDecoderLayerCount = nil
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        guard idleUnloadSeconds > 0 else { return }
+        let waitSeconds = idleUnloadSeconds
+        idleUnloadTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(waitSeconds))
+            guard !Task.isCancelled, let self else { return }
+            await self.performIdleUnloadIfUnused()
+        }
+    }
+
+    private func performIdleUnloadIfUnused() {
+        guard activeTranscriptions == 0 else { return }
+        unload()
     }
 
     nonisolated var isModelCached: Bool {
@@ -84,10 +115,10 @@ actor CoreMLParakeetTranscriber {
                     let sampleCount = byteCount / 2
                     guard sampleCount > 0 else { return [] }
                     var pcm16 = [Int16](repeating: 0, count: sampleCount)
-                    for i in 0..<sampleCount {
-                        let lo = UInt16(base[offset + i * 2])
-                        let hi = UInt16(base[offset + i * 2 + 1])
-                        pcm16[i] = Int16(bitPattern: lo | (hi << 8))
+                    pcm16.withUnsafeMutableBytes { dst in
+                        if let dstBase = dst.baseAddress {
+                            memcpy(dstBase, base.advanced(by: offset), sampleCount * 2)
+                        }
                     }
                     return AudioCaptureService.resamplePCM16To16kHzFloat(pcm16, sourceSampleRate: Double(sampleRate))
                 }
@@ -98,14 +129,28 @@ actor CoreMLParakeetTranscriber {
     }
 
     func transcribe(samples16kHz: [Float], contextBiasTerms: [String] = []) async throws -> String {
+        try await transcribeTimed(samples16kHz: samples16kHz, contextBiasTerms: contextBiasTerms).text
+    }
+
+    func transcribeTimed(samples16kHz: [Float], contextBiasTerms: [String] = []) async throws -> TranscribeResult {
+        let empty = TranscribeResult(text: "", provider: .parakeetCoreMLANE)
         // Short-circuit ultra-short taps (< 0.15s) or digital silence before invoking ANE.
-        guard samples16kHz.count >= 2_400 else { return "" }
+        guard samples16kHz.count >= 2_400 else { return empty }
         var peakAmplitude: Float = 0
         samples16kHz.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             vDSP_maxmgv(base, 1, &peakAmplitude, vDSP_Length(buf.count))
         }
-        guard peakAmplitude >= 0.0015 else { return "" }
+        guard peakAmplitude >= 0.0015 else { return empty }
+
+        idleUnloadTask?.cancel()
+        activeTranscriptions += 1
+        defer {
+            activeTranscriptions = max(0, activeTranscriptions - 1)
+            if activeTranscriptions == 0 {
+                scheduleIdleUnload()
+            }
+        }
 
         let asrManager = try await loadedManager()
         let layerCount: Int
@@ -116,11 +161,25 @@ actor CoreMLParakeetTranscriber {
             cachedDecoderLayerCount = resolved
             layerCount = resolved
         }
+        // Pad 80 ms leading + 320 ms trailing silence so Parakeet's Conformer-TDT
+        // right-context window flushes the final word cleanly when push-to-talk ends
+        // right on the last syllable.
+        let leadPad = 1_280
+        let tailPad = 5_120
+        let leadPadSeconds = Double(leadPad) / 16_000.0
+        var padded = [Float](repeating: 0, count: leadPad + samples16kHz.count + tailPad)
+        padded.replaceSubrange(leadPad..<(leadPad + samples16kHz.count), with: samples16kHz)
+
         var decoderState = try TdtDecoderState(decoderLayers: layerCount)
-        let result = try await asrManager.transcribe(samples16kHz, decoderState: &decoderState)
+        let result = try await asrManager.transcribe(padded, decoderState: &decoderState)
         let raw = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !contextBiasTerms.isEmpty else { return raw }
-        return ContextualTermTrie(terms: contextBiasTerms).snapTranscript(raw)
+        let text = raw.isEmpty || contextBiasTerms.isEmpty
+            ? raw : ContextualTermTrie(terms: contextBiasTerms).snapTranscript(raw)
+        var transcript = TranscribeResult(text: text, provider: .parakeetCoreMLANE)
+        transcript.timingWords = buildWordTimings(from: result.tokenTimings ?? []).map {
+            SpeechPhrasing.Word($0.word, start: max(0, $0.startTime - leadPadSeconds))
+        }
+        return transcript
     }
 
     private func loadedManager() async throws -> AsrManager {
